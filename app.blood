@@ -50,6 +50,8 @@ pub enum Msg {
     OpenSettingsFolder,
     OpenDataFolder,
     CheckForUpdates,
+    RetryUpdateDownload,
+    RestartForUpdate,
     OpenUpdatePage,
     DismissNotice,
 }
@@ -111,6 +113,14 @@ pub struct AppState {
     pub update_auto_pending: bool = true,
     pub update_auto_retries: u64 = 0u64,
     pub update_retry_at: u64 = 0u64,
+    pub update_downloading: bool = false,
+    pub update_ready: bool = false,
+    pub update_ready_version: str = "",
+    pub update_ready_path: str = "",
+    pub update_stage_dir: str = "",
+    pub update_download_error: str = "",
+    pub update_download_attempts: u64 = 0u64,
+    pub update_restart_requested: bool = false,
 }
 
 pub fn find_thumb_index(s: AppState, id: str) -> Option<u64> {

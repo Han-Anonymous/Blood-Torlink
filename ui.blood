@@ -1088,7 +1088,7 @@ fn draw_update_card(s: AppState, mut v: ui.View<Msg>) {
         card_style(mut v)
     }
     v.col("card_updates", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
-        card_header(mut v, "cu_head", "arrow.down.circle", "Updates", "Checks public GitHub Releases for the latest Torlink Desktop build.")
+        card_header(mut v, "cu_head", "arrow.down.circle", "Updates", "Checks public GitHub Releases, downloads new builds in the background and installs them automatically.")
         v.row("cu_ver_row", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
             let ver_txt = "Installed: v${APP_VERSION}".clone()
             v.text("cu_ver", ver_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
@@ -1107,36 +1107,66 @@ fn draw_update_card(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         if s.update_available {
+            let ready_c = if s.update_ready { c_good() } else if !s.update_download_error.is_empty() { c_warn() } else { c_accent2() }
             let avail_st = v.style(ui.Style {
-                bg: .Some(c_accent().scale_alpha(0.10)),
+                bg: .Some(ready_c.scale_alpha(0.09)),
                 border_w: 1.0,
-                border: .Some(c_accent().scale_alpha(0.35)),
+                border: .Some(ready_c.scale_alpha(0.38)),
                 radius: 10.0,
                 pad: ui.Insets.xy(12.0, 10.0),
                 animate: true,
             })
-            v.col("cu_avail", ui.Box { h: .Hug, gap: 6.0, style: avail_st }) { mut v =>
+            v.col("cu_avail", ui.Box { h: .Hug, gap: 7.0, style: avail_st }) { mut v =>
                 v.row("cu_avail_top", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                    icon_pill(mut v, "cu_newpill", "bolt.fill", "Update available", c_accent2(), 10.5)
+                    if s.update_ready {
+                        icon_pill(mut v, "cu_newpill", "checkmark.circle.fill", "Update ready", c_good(), 10.5)
+                    } else if s.update_downloading {
+                        icon_pill(mut v, "cu_newpill", "arrow.down.circle", "Downloading update", c_accent2(), 10.5)
+                    } else if !s.update_download_error.is_empty() {
+                        icon_pill(mut v, "cu_newpill", "exclamationmark.triangle.fill", "Update needs attention", c_warn(), 10.5)
+                    } else {
+                        icon_pill(mut v, "cu_newpill", "bolt.fill", "Update available", c_accent2(), 10.5)
+                    }
                     let rel_title = if s.update_release.name.is_empty() { "Torlink Desktop v${s.update_release.version}".clone() } else { s.update_release.name.clone() }
                     v.text("cu_avail_title", truncate(rel_title, 52u64), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
                     v.space()
                     let dt = release_date(s.update_release.published_at.clone())
                     if !dt.is_empty() { v.text("cu_date", dt, small_st) }
                 }
+                if s.update_ready {
+                    let ready_msg = "v${s.update_ready_version} was downloaded, verified and is ready to install. It installs automatically the next time Torlink closes - no manual download or leftover files."
+                    v.text("cu_ready_txt", ready_msg, ts(mut v, 12.0, ui.FACE_MEDIUM, c_good()))
+                } else if s.update_downloading {
+                    let dl_msg = "Downloading v${s.update_release.version} (${format_bytes(s.update_release.asset_size)}) in the background. Installation will be automatic."
+                    v.row("cu_dl_row", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                        ui.kit.spinner(mut v, "cu_dl_spin", 14.0, c_accent2())
+                        v.text("cu_dl_txt", dl_msg, ts(mut v, 12.0, ui.FACE_MEDIUM, c_accent2()))
+                    }
+                } else if !s.update_download_error.is_empty() {
+                    let err_msg = "Automatic update failed: ${truncate(clean_text(s.update_download_error.clone()), 96u64)}".clone()
+                    v.text("cu_dl_err", err_msg, ts(mut v, 12.0, ui.FACE_REGULAR, c_warn()))
+                } else {
+                    let prep_msg = "Preparing automatic download of v${s.update_release.version}...".clone()
+                    v.text("cu_prep_txt", prep_msg, ts(mut v, 12.0, ui.FACE_MEDIUM, c_accent2()))
+                }
                 let note = release_summary(s.update_release.notes.clone())
                 if !note.is_empty() { v.text("cu_notes", note, desc_st) }
-                if !s.update_release.asset_name.is_empty() {
-                    let asset_txt = "Release asset: ${s.update_release.asset_name} (${format_bytes(s.update_release.asset_size)})".clone()
-                    v.row("cu_asset_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                        v.system_symbol("cu_asset_ic", "doc", 14.0, 11.0, 1u8, ui.IconTint.Color { color: c_faint() })
-                        v.text("cu_asset", truncate(asset_txt, 96u64), small_st)
-                    }
-                }
                 v.row("cu_actions", ui.Box { h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
-                    action_button(mut v, "cu_open", "arrow.up.right.square", "Open release page", .Hug, 34.0, 0u64, .OpenUpdatePage)
-                    let hint = "Download the new build from GitHub Releases and replace torlink.exe.".clone()
-                    v.text("cu_hint", hint, small_st)
+                    if s.update_ready {
+                        action_button(mut v, "cu_restart", "arrow.clockwise", "Restart & install now", .Hug, 34.0, 0u64, .RestartForUpdate)
+                        let hint = "Or simply close Torlink - the update is applied after exit.".clone()
+                        v.text("cu_hint", hint, small_st)
+                    } else if !s.update_download_error.is_empty() {
+                        action_button(mut v, "cu_retry", "arrow.clockwise", "Retry update", .Hug, 34.0, 0u64, .RetryUpdateDownload)
+                        action_button(mut v, "cu_open", "arrow.up.right.square", "Release page", .Hug, 34.0, 1u64, .OpenUpdatePage)
+                        if s.update_release.asset_is_exe {
+                            let asset_txt = "Asset: ${s.update_release.asset_name} (${format_bytes(s.update_release.asset_size)})".clone()
+                            v.text("cu_asset", truncate(asset_txt, 64u64), small_st)
+                        }
+                    } else {
+                        let hint = "No action needed - keep using Torlink while the update downloads.".clone()
+                        v.text("cu_hint", hint, small_st)
+                    }
                 }
             }
         } else if s.update_checked && s.update_error.is_empty() {

@@ -155,13 +155,17 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
             if generation != s.search_gen { return }
             s.searching = false
             if s.results.is_empty() {
-                if s.update_available {
-                    set_notice(mut s, "No results found  ·  Update v${s.update_release.version} is available in Settings", 2u64)
+                if s.update_ready {
+                    set_notice(mut s, "No results found  ·  Update v${s.update_ready_version} ready - installs automatically on exit", 2u64)
+                } else if s.update_available {
+                    set_notice(mut s, "No results found  ·  Update v${s.update_release.version} downloading in background", 2u64)
                 } else {
                     set_notice(mut s, "No results found. Try another search or check the source chips above.", 3u64)
                 }
+            } else if s.update_ready {
+                set_notice(mut s, "${s.results.len()} torrents ready  ·  Update v${s.update_ready_version} ready - installs automatically on exit", 2u64)
             } else if s.update_available {
-                set_notice(mut s, "${s.results.len()} torrents ready  ·  Update v${s.update_release.version} is available in Settings", 2u64)
+                set_notice(mut s, "${s.results.len()} torrents ready  ·  Update v${s.update_release.version} downloading automatically", 2u64)
             } else {
                 set_notice(mut s, "${s.results.len()} torrents ready  ·  ${progress_done(s)} / ${s.progress.len()} sources answered", 1u64)
             }
@@ -279,7 +283,22 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 s.update_release = release.clone()
                 s.update_available = !release.version.is_empty() && version_newer(release.version.clone(), APP_VERSION.clone())
                 if s.update_available {
-                    set_notice(mut s, "Update v${release.version} is available - open Settings to get it.", 2u64)
+                    if s.update_ready && s.update_ready_version != release.version {
+                        s.update_ready = false
+                        s.update_ready_version = "".clone()
+                        s.update_ready_path = "".clone()
+                        s.update_download_attempts = 0u64
+                        s.update_download_error = "".clone()
+                    }
+                    if !s.update_ready && !s.update_downloading {
+                        s.update_download_attempts = 0u64
+                        s.update_download_error = "".clone()
+                    }
+                    if s.update_ready {
+                        set_notice(mut s, "Update v${release.version} is ready - installs automatically when Torlink closes.", 2u64)
+                    } else {
+                        set_notice(mut s, "Update v${release.version} found - downloading it automatically...", 2u64)
+                    }
                 } else if manual {
                     if release.version.is_empty() {
                         set_notice(mut s, "No Torlink Desktop releases have been published yet.", 0u64)
@@ -299,6 +318,46 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                     s.update_checked = false
                     s.update_error = "".clone()
                 }
+            }
+        }
+        AppEvent.UpdateDownloaded { version, ok, bytes, error } => {
+            s.update_downloading = false
+            if version != s.update_release.version { return }
+            let staged_ok = ok
+            let staged_err = error.clone()
+            let stage_dir = update_stage_dir()
+            let stage_path = update_stage_path()
+            if staged_ok {
+                match (try std.sys.Fs.make_dir_all(stage_dir.clone())) {
+                    .Ok(_) => (),
+                    .Err(_) => {
+                        staged_ok = false
+                        staged_err = "could not create the update folder".clone()
+                    },
+                }
+            }
+            if staged_ok {
+                match (try std.sys.Fs.write(stage_path.clone(), bytes)) {
+                    .Ok(_) => (),
+                    .Err(_) => {
+                        staged_ok = false
+                        staged_err = "could not write the staged update".clone()
+                    },
+                }
+            }
+            if staged_ok {
+                s.update_ready = true
+                s.update_ready_version = version.clone()
+                s.update_ready_path = stage_path
+                s.update_stage_dir = stage_dir
+                s.update_download_error = "".clone()
+                set_notice(mut s, "Update v${version} ready - installs automatically when Torlink closes.", 2u64)
+            } else {
+                s.update_ready = false
+                s.update_ready_version = "".clone()
+                s.update_ready_path = "".clone()
+                s.update_download_error = if staged_err.is_empty() { "could not download the update".clone() } else { staged_err.clone() }
+                set_notice(mut s, "Automatic update failed: ${truncate(s.update_download_error.clone(), 54u64)} - retry in Settings.", 3u64)
             }
         }
     }
@@ -372,7 +431,7 @@ fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std
 fn handle_msg(
     mut s: AppState,
     move msg: Msg,
-    mut _cmds: ui.Cmds<Msg>,
+    mut cmds: ui.Cmds<Msg>,
     net_sink: std.sync.Sink<NetReq>,
     eng_sink: std.sync.Sink<EngineReq>,
     thumb_sink: std.sync.Sink<ThumbReq>,
@@ -398,6 +457,25 @@ fn handle_msg(
                     s.update_checking = false
                     s.update_checked = true
                     s.update_error = "update worker unavailable".clone()
+                }
+            }
+            // Once a newer release with a standalone exe is known, download it automatically.
+            if s.update_available && !s.update_downloading && !s.update_ready && s.update_download_attempts == 0u64 && s.update_download_error.is_empty() {
+                if s.update_release.asset_is_exe && !s.update_release.asset_url.is_empty() {
+                    s.update_downloading = true
+                    s.update_download_attempts = 1u64
+                    let sent_dl = upd_sink.try_send(UpdateReq.Download {
+                        version: s.update_release.version.clone(),
+                        url: s.update_release.asset_url.clone(),
+                        size: s.update_release.asset_size,
+                    })
+                    if sent_dl is .Err(_) {
+                        s.update_downloading = false
+                        s.update_download_error = "update worker unavailable".clone()
+                    }
+                } else {
+                    s.update_download_attempts = 1u64
+                    s.update_download_error = "this release has no standalone .exe update asset".clone()
                 }
             }
             if s.ticks % 8u64 == 0u64 || !s.engine_ready {
@@ -695,6 +773,28 @@ fn handle_msg(
                 }
             }
         }
+        Msg.RetryUpdateDownload => {
+            if !s.update_available {
+                set_notice(mut s, "There is no pending update to download.", 0u64)
+            } else if s.update_downloading {
+                set_notice(mut s, "Update download is already in progress...", 2u64)
+            } else if s.update_ready {
+                set_notice(mut s, "Update v${s.update_ready_version} is already downloaded - it installs when Torlink closes.", 2u64)
+            } else {
+                s.update_download_error = "".clone()
+                s.update_download_attempts = 0u64
+                set_notice(mut s, "Retrying automatic update download...", 2u64)
+            }
+        }
+        Msg.RestartForUpdate => {
+            if s.update_ready {
+                s.update_restart_requested = true
+                set_notice(mut s, "Restarting to install v${s.update_ready_version}...", 2u64)
+                cmds.quit()
+            } else {
+                set_notice(mut s, "The update is not downloaded yet.", 3u64)
+            }
+        }
         Msg.OpenUpdatePage => {
             let url = if s.update_release.url.is_empty() { RELEASES_PAGE_URL.clone() } else { s.update_release.url.clone() }
             match open_url_safe(url.clone()) {
@@ -715,13 +815,16 @@ pub fn main() -> u8 {
         ui.desktop.DesktopSys,
         ui.desktop.Host.Live,
         ClipboardSys,
+        UpdateSys,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
         tls.Unaudited,
         http.Client.Reactor(net_cfg),
     } {
-        let exe_path = if std.os.args().len() > 0u64 { std.os.args()[0u64].clone() } else { "".clone() }
+        let args = std.os.args()
+        if args.len() >= 1u64 && args[0u64] == "--apply-update" { return apply_update_mode(args) }
+        let exe_path = if args.len() > 0u64 { args[0u64].clone() } else { "".clone() }
         let exe_dir = exe_dir_of(exe_path)
         let state = new_state()
         let dl_dir = state.config.download_dir.clone()
@@ -823,6 +926,9 @@ pub fn main() -> u8 {
             std.sync.Channel.release(move net_ch)
             std.sync.Channel.release(move thumb_ch)
             std.sync.Channel.release(move upd_ch)
+            // If a newer build is staged, hand off to it now: after this process exits it
+            // verifies its digest, replaces the exe and optionally relaunches (Restart now).
+            launch_update_helper(state)
             0u8
         }
 

@@ -1,14 +1,20 @@
-/// Update checking against public GitHub Releases for Torlink Desktop.
+/// Update checking and unattended self-updates via public GitHub Releases for Torlink Desktop.
 namespace torlink
 
-pub const APP_VERSION: str = "0.2.0"
+pub const APP_VERSION: str = "0.2.1"
 pub const UPDATE_REPO: str = "Han-Anonymous/Blood-Torlink"
 pub const RELEASES_PAGE_URL: str = "https://github.com/Han-Anonymous/Blood-Torlink/releases"
 pub const LATEST_RELEASE_API: str = "https://api.github.com/repos/Han-Anonymous/Blood-Torlink/releases/latest"
 
-@derive(Copy)
+pub extern service UpdateSys {
+    fn spawn_helper(staged: [u8], stage_dir: [u8], relaunch: i32, digest: [u8]) -> i32 = "torlink_update_spawn_helper"
+    fn wait_parent(pid: u64, timeout_ms: u32) -> i32 = "torlink_update_wait_parent"
+    fn swap(target: [u8], stage_dir: [u8], relaunch: i32, digest: [u8]) -> i32 = "torlink_update_swap"
+}
+
 pub enum UpdateReq {
     Check { manual: bool },
+    Download { version: str, url: str, size: u64 },
     Shutdown,
 }
 
@@ -21,6 +27,9 @@ pub struct UpdateRelease {
     pub published_at: str = "",
     pub asset_name: str = "",
     pub asset_size: u64 = 0u64,
+    pub asset_url: str = "",
+    pub asset_digest: str = "",
+    pub asset_is_exe: bool = false,
 }
 
 @derive(std.Json)
@@ -28,6 +37,7 @@ struct GhAsset {
     name: str = "",
     browser_download_url: str = "",
     size: u64 = 0u64,
+    digest: str = "",
 }
 
 @derive(std.Json)
@@ -174,16 +184,27 @@ pub fn check_latest_release() -> Result<UpdateRelease, str> needs { http.Client 
     let url = if parsed.html_url.is_empty() { RELEASES_PAGE_URL.clone() } else { parsed.html_url.clone() }
     let asset_name = ""
     let asset_size: u64 = 0u64
+    let asset_url = ""
+    let asset_digest = ""
+    let asset_is_exe = false
     let preferred = false
     for a in parsed.assets {
         let low = std.text.ascii_lower_str(a.name.clone())
-        let archive = low.ends_with(".zip") || low.ends_with(".7z") || low.ends_with(".rar") || low.ends_with(".exe")
-        if !archive { continue }
-        let win = low.contains("win") || low.contains("windows")
-        if asset_name.is_empty() || (win && !preferred) {
+        let is_exe = low.ends_with(".exe")
+        let is_archive = low.ends_with(".zip") || low.ends_with(".7z") || low.ends_with(".rar")
+        if !is_exe && !is_archive { continue }
+        let win = low.contains("win") || low.contains("windows") || low.contains("torlink")
+        // Prefer a standalone Windows .exe (used for unattended self-update), then a Windows archive.
+        let better = asset_name.is_empty()
+            || (is_exe && !asset_is_exe)
+            || (is_exe == asset_is_exe && win && !preferred)
+        if better {
             asset_name = a.name.clone()
             asset_size = a.size
-            if win { preferred = true }
+            asset_url = a.browser_download_url.clone()
+            asset_digest = a.digest.clone()
+            asset_is_exe = is_exe
+            preferred = win
         }
     }
     .Ok(UpdateRelease {
@@ -195,7 +216,95 @@ pub fn check_latest_release() -> Result<UpdateRelease, str> needs { http.Client 
         published_at: parsed.published_at,
         asset_name,
         asset_size,
+        asset_url,
+        asset_digest,
+        asset_is_exe,
     })
+}
+
+// ---------------- unattended download + self-replace ----------------
+
+pub fn update_stage_dir() -> str needs { std.sys.Env } {
+    "${data_dir()}\\updates"
+}
+
+pub fn update_stage_path() -> str needs { std.sys.Env } {
+    "${update_stage_dir()}\\torlink-update.exe"
+}
+
+/// Checks DOS/PE signatures, the PE64 optional header and Windows GUI subsystem.
+pub fn update_pe_ok(bytes: [u8]) -> bool {
+    if bytes.len() < 128u64 { return false }
+    if bytes[0u64] != 'M' || bytes[1u64] != 'Z' { return false }
+    let pe = std.bytes.load_u32_le(bytes, 60u64).to_u64()
+    if pe + 96u64 > bytes.len() { return false }
+    if bytes[pe] != 'P' || bytes[pe + 1u64] != 'E' || bytes[pe + 2u64] != 0u8 || bytes[pe + 3u64] != 0u8 { return false }
+    // Optional header magic 0x20B (PE32+) and Subsystem 2 (Windows GUI).
+    if bytes[pe + 24u64] != 11u8 || bytes[pe + 25u64] != 2u8 { return false }
+    let sub = bytes[pe + 24u64 + 68u64].to_u64() + bytes[pe + 24u64 + 69u64].to_u64() * 256u64
+    sub == 2u64
+}
+
+fn update_download_exe(version: str, url: str, expected_size: u64) -> Result<DownloadedUpdate, str> needs { http.Client } {
+    let raw = http.ClientRequest.get(url)
+    let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header"),
+    }
+    let h2 = match (try h1.with_header("Accept", "application/octet-stream")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header"),
+    }
+    let req = h2
+        .with_timeout(http.ClientTimeout { total_ms: 30_000u64, connect_ms: 6_000u64, headers_ms: 12_000u64, idle_ms: 15_000u64 })
+        .with_max_response_bytes(32u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("HTTP ${resp.status}")
+    }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(resp.bytes())
+    let got = bytes.len()
+    if got < 128u64 { return .Err("downloaded file is too small") }
+    if expected_size > 0u64 && got != expected_size { return .Err("downloaded size does not match release asset") }
+    if !update_pe_ok(bytes.view_of()) { return .Err("downloaded file is not a Windows GUI executable") }
+    .Ok(DownloadedUpdate { version: version.clone(), bytes, size: got })
+}
+
+pub struct DownloadedUpdate {
+    pub version: str = "",
+    pub bytes: Vec<u8> = [],
+    pub size: u64 = 0u64,
+}
+
+/// Entry point for the staged executable (`--apply-update ...`): waits for the old
+/// process to exit, verifies the digest, replaces the target exe and optionally relaunches it.
+pub fn apply_update_mode(args: Vec<str>) -> u8 needs { UpdateSys } {
+    // std.os.args() excludes argv[0]: [--apply-update, pid, target, stage_dir, relaunch, digest]
+    if args.len() < 5u64 { return 2u8 }
+    let parent_pid = parse_u64_loose(args[1u64].clone())
+    let target = args[2u64].clone()
+    let stage_dir = args[3u64].clone()
+    let relaunch: i32 = if args[4u64] == "1" { 1i32 } else { 0i32 }
+    let digest = if args.len() >= 6u64 { args[5u64].clone() } else { "".clone() }
+    let _ = UpdateSys.wait_parent(parent_pid, 60_000u32)
+    let tb = std.bytes.of_str(target.clone())
+    let sb = std.bytes.of_str(stage_dir.clone())
+    let db = std.bytes.of_str(digest.clone())
+    let rc = UpdateSys.swap(tb.view_of(), sb.view_of(), relaunch, db.view_of())
+    if rc == 1i32 { 0u8 } else { 1u8 }
+}
+
+pub fn launch_update_helper(s: AppState) needs { UpdateSys } {
+    if !s.update_ready || s.update_ready_path.is_empty() || s.update_stage_dir.is_empty() { return }
+    let staged = std.bytes.of_str(s.update_ready_path.clone())
+    let stage = std.bytes.of_str(s.update_stage_dir.clone())
+    let digest = std.bytes.of_str(s.update_release.asset_digest.clone())
+    let relaunch: i32 = if s.update_restart_requested { 1i32 } else { 0i32 }
+    let _ = UpdateSys.spawn_helper(staged.view_of(), stage.view_of(), relaunch, digest.view_of())
 }
 
 pub fn update_worker(reqs: std.sync.Channel<UpdateReq>, move evts: std.sync.Sink<AppEvent>) needs { http.Client } {
@@ -215,6 +324,16 @@ pub fn update_worker(reqs: std.sync.Channel<UpdateReq>, move evts: std.sync.Sink
                     }
                     .Err(error) => {
                         let _ = evts.send(AppEvent.UpdateChecked { manual, ok: false, release: UpdateRelease {}, error })
+                    }
+                }
+            }
+            UpdateReq.Download { version, url, size } => {
+                match update_download_exe(version.clone(), url, size) {
+                    .Ok(d) => {
+                        let _ = evts.send(AppEvent.UpdateDownloaded { version, ok: true, bytes: d.bytes, error: "".clone() })
+                    }
+                    .Err(error) => {
+                        let _ = evts.send(AppEvent.UpdateDownloaded { version, ok: false, bytes: [], error })
                     }
                 }
             }

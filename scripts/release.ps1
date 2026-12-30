@@ -31,8 +31,9 @@ try {
     }
     $tag = "v$Version"
     $assetName = "Blood-Torlink-$Version-win64.zip"
+    $exeAssetName = "Blood-Torlink-$Version-win64.exe"
     if (-not $Notes) {
-        $Notes = "## Torlink Desktop $tag`n`nPortable Windows x64 build. Download **$assetName**, extract it, and run ``torlink.exe``.`n`nTorlink Desktop checks this release feed on launch; you can also press **Check for updates** in Settings."
+        $Notes = "## Torlink Desktop $tag`n`nExisting Torlink Desktop 0.2.1+ installations update automatically in the background; the standalone ``$exeAssetName`` is the asset the in-app updater downloads and verifies. Portable users can also download **$assetName**, extract it, and run ``torlink.exe``."
     }
 
     if (-not $Token) {
@@ -83,6 +84,12 @@ try {
     $bytes = [System.IO.File]::ReadAllBytes($zip)
     $asset = Invoke-RestMethod -Method Post -Uri $uploadUrl -Headers $headers -ContentType "application/zip" -Body $bytes
     Write-Host "Uploaded $($asset.name) ($([math]::Round($asset.size / 1MB, 2)) MB)"
+
+    # Standalone exe asset: downloaded and verified by the in-app automatic updater.
+    $exeUploadUrl = "https://uploads.github.com/repos/$Repo/releases/$($release.id)/assets?name=$([uri]::EscapeDataString($exeAssetName))"
+    $exeBytes = [System.IO.File]::ReadAllBytes((Join-Path $root "dist\torlink.exe"))
+    $exeAsset = Invoke-RestMethod -Method Post -Uri $exeUploadUrl -Headers $headers -ContentType "application/octet-stream" -Body $exeBytes
+    Write-Host "Uploaded $($exeAsset.name) ($([math]::Round($exeAsset.size / 1MB, 2)) MB, $($exeAsset.digest))"
     Write-Host "Release page: $($release.html_url)"
 }
 finally {

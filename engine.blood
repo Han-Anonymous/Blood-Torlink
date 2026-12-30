@@ -106,6 +106,7 @@ pub enum AppEvent {
     EngineAdded { id: str, ok: bool, gid: str, message: str },
     EngineActionResult { id: str, action: u64, ok: bool, gid: str, message: str },
     ThumbReady { generation: u64, id: str, ok: bool, w: u32, h: u32, pixels: Vec<u8> },
+    UpdateChecked { manual: bool, ok: bool, release: UpdateRelease, error: str },
 }
 
 // ---------------- aria2 JSON-RPC ----------------

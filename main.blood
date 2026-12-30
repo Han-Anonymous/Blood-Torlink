@@ -131,7 +131,7 @@ fn queue_download(mut s: AppState, id: str, name: str, magnet: str, source: str,
     true
 }
 
-fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs } {
+fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     match ev {
         AppEvent.SourceDone { generation, idx, source_id: _, label: _, tag: _, groups: _, reports_health: _, results, error } => {
             if generation != s.search_gen { return }
@@ -155,7 +155,13 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs } 
             if generation != s.search_gen { return }
             s.searching = false
             if s.results.is_empty() {
-                set_notice(mut s, "No results found. Try another search or check the source chips above.", 3u64)
+                if s.update_available {
+                    set_notice(mut s, "No results found  ·  Update v${s.update_release.version} is available in Settings", 2u64)
+                } else {
+                    set_notice(mut s, "No results found. Try another search or check the source chips above.", 3u64)
+                }
+            } else if s.update_available {
+                set_notice(mut s, "${s.results.len()} torrents ready  ·  Update v${s.update_release.version} is available in Settings", 2u64)
             } else {
                 set_notice(mut s, "${s.results.len()} torrents ready  ·  ${progress_done(s)} / ${s.progress.len()} sources answered", 1u64)
             }
@@ -261,6 +267,40 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs } 
                 .None => (),
             }
         }
+        AppEvent.UpdateChecked { manual, ok, release, error } => {
+            s.update_checking = false
+            s.update_checked = true
+            s.update_manual = manual
+            s.update_auto_pending = false
+            s.update_retry_at = 0u64
+            s.update_last_checked = now_secs_now()
+            if ok {
+                s.update_error = "".clone()
+                s.update_release = release.clone()
+                s.update_available = !release.version.is_empty() && version_newer(release.version.clone(), APP_VERSION.clone())
+                if s.update_available {
+                    set_notice(mut s, "Update v${release.version} is available - open Settings to get it.", 2u64)
+                } else if manual {
+                    if release.version.is_empty() {
+                        set_notice(mut s, "No Torlink Desktop releases have been published yet.", 0u64)
+                    } else {
+                        set_notice(mut s, "Torlink Desktop is up to date (v${APP_VERSION}).", 1u64)
+                    }
+                }
+            } else {
+                s.update_available = false
+                s.update_error = if error.is_empty() { "could not reach GitHub Releases".clone() } else { error.clone() }
+                if manual {
+                    set_notice(mut s, "Update check failed: ${truncate(s.update_error.clone(), 60u64)}", 3u64)
+                } else if s.update_auto_retries < 1u64 {
+                    // One quiet retry a few seconds later smooths over a transient startup timeout.
+                    s.update_auto_retries += 1u64
+                    s.update_retry_at = s.ticks + 30u64
+                    s.update_checked = false
+                    s.update_error = "".clone()
+                }
+            }
+        }
     }
 }
 
@@ -320,7 +360,7 @@ fn keep_history_without(list: Vec<HistoryItem>, id: str) -> Vec<HistoryItem> {
     kept
 }
 
-fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std.sys.Env, std.sys.Fs } {
+fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     loop {
         match evt_ch.try_recv() {
             .Ok(ev) => apply_event(mut s, ev),
@@ -336,6 +376,7 @@ fn handle_msg(
     net_sink: std.sync.Sink<NetReq>,
     eng_sink: std.sync.Sink<EngineReq>,
     thumb_sink: std.sync.Sink<ThumbReq>,
+    upd_sink: std.sync.Sink<UpdateReq>,
     evt_ch: std.sync.Channel<AppEvent>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys } {
     match move msg {
@@ -344,6 +385,21 @@ fn handle_msg(
             s.now_secs = now_secs_now()
             drain_events(mut s, evt_ch)
             schedule_thumbs(mut s, thumb_sink)
+            // Quiet startup update check: runs after the initial search settles (or at 8 s),
+            // with one automatic retry if the first request fails.
+            let want_check = (s.update_auto_pending && !s.update_checking && (!s.searching || s.ticks >= 80u64))
+                || (s.update_retry_at > 0u64 && s.ticks >= s.update_retry_at && !s.update_checking)
+            if want_check {
+                s.update_auto_pending = false
+                s.update_retry_at = 0u64
+                s.update_checking = true
+                let sent = upd_sink.try_send(UpdateReq.Check { manual: false })
+                if sent is .Err(_) {
+                    s.update_checking = false
+                    s.update_checked = true
+                    s.update_error = "update worker unavailable".clone()
+                }
+            }
             if s.ticks % 8u64 == 0u64 || !s.engine_ready {
                 let _ = eng_sink.try_send(EngineReq.Poll)
             }
@@ -620,6 +676,32 @@ fn handle_msg(
                 .Err(e) => set_notice(mut s, "Could not open folder: ${truncate(e, 60u64)}", 3u64),
             }
         }
+        Msg.CheckForUpdates => {
+            if s.update_checking {
+                set_notice(mut s, "Already checking GitHub Releases for updates...", 2u64)
+            } else {
+                s.update_checking = true
+                s.update_manual = true
+                s.update_auto_pending = false
+                s.update_retry_at = 0u64
+                let sent = upd_sink.try_send(UpdateReq.Check { manual: true })
+                if sent is .Ok(_) {
+                    set_notice(mut s, "Checking GitHub Releases for updates...", 2u64)
+                } else {
+                    s.update_checking = false
+                    s.update_checked = true
+                    s.update_error = "update worker unavailable".clone()
+                    set_notice(mut s, "Could not start the update check.", 3u64)
+                }
+            }
+        }
+        Msg.OpenUpdatePage => {
+            let url = if s.update_release.url.is_empty() { RELEASES_PAGE_URL.clone() } else { s.update_release.url.clone() }
+            match open_url_safe(url.clone()) {
+                .Ok(_) => set_notice(mut s, "Opened the release page in your browser.", 0u64),
+                .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
+            }
+        }
         Msg.DismissNotice => {
             s.notice = "".clone()
         }
@@ -654,6 +736,8 @@ pub fn main() -> u8 {
         let eng_sink = eng_ch.sink()
         let thumb_ch = std.sync.Channel.new<ThumbReq>(64u64)
         let thumb_sink = thumb_ch.sink()
+        let upd_ch = std.sync.Channel.new<UpdateReq>(8u64)
+        let upd_sink = upd_ch.sink()
         let evt_ch = std.sync.Channel.unbounded<AppEvent>()
         let evt_sink = evt_ch.sink()
 
@@ -671,6 +755,11 @@ pub fn main() -> u8 {
             let thumb_task = fork {
                 let ws = evt_sink.share()
                 thumb_worker(thumb_ch, ws)
+                0u8
+            }
+            let update_task = fork {
+                let ws = evt_sink.share()
+                update_worker(upd_ch, ws)
                 0u8
             }
 
@@ -707,7 +796,7 @@ pub fn main() -> u8 {
                     },
                     |_wid, s, mut v| { draw_app(s, mut v) },
                     |mut s, move msg, mut cmds| {
-                        handle_msg(mut s, move msg, mut cmds, net_sink, eng_sink, thumb_sink, evt_ch)
+                        handle_msg(mut s, move msg, mut cmds, net_sink, eng_sink, thumb_sink, upd_sink, evt_ch)
                     },
                 )
                 flush_thumb_work(mut state, mut r)
@@ -726,9 +815,14 @@ pub fn main() -> u8 {
             std.sync.Sink.close(thumb_sink)
             std.sync.Sink.release(move thumb_sink)
             let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move thumb_task)
+            let _ = upd_sink.try_send(UpdateReq.Shutdown)
+            std.sync.Sink.close(upd_sink)
+            std.sync.Sink.release(move upd_sink)
+            let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move update_task)
             std.sync.Channel.release(move eng_ch)
             std.sync.Channel.release(move net_ch)
             std.sync.Channel.release(move thumb_ch)
+            std.sync.Channel.release(move upd_ch)
             0u8
         }
 

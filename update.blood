@@ -1,0 +1,243 @@
+/// Update checking against public GitHub Releases for Torlink Desktop.
+namespace torlink
+
+pub const APP_VERSION: str = "0.2.0"
+pub const UPDATE_REPO: str = "Han-Anonymous/Blood-Torlink"
+pub const RELEASES_PAGE_URL: str = "https://github.com/Han-Anonymous/Blood-Torlink/releases"
+pub const LATEST_RELEASE_API: str = "https://api.github.com/repos/Han-Anonymous/Blood-Torlink/releases/latest"
+
+@derive(Copy)
+pub enum UpdateReq {
+    Check { manual: bool },
+    Shutdown,
+}
+
+pub struct UpdateRelease {
+    pub version: str = "",
+    pub tag: str = "",
+    pub name: str = "",
+    pub url: str = "",
+    pub notes: str = "",
+    pub published_at: str = "",
+    pub asset_name: str = "",
+    pub asset_size: u64 = 0u64,
+}
+
+@derive(std.Json)
+struct GhAsset {
+    name: str = "",
+    browser_download_url: str = "",
+    size: u64 = 0u64,
+}
+
+@derive(std.Json)
+struct GhRelease {
+    tag_name: str = "",
+    name: str = "",
+    html_url: str = "",
+    body: str = "",
+    published_at: str = "",
+    assets: Vec<GhAsset> = [],
+}
+
+pub fn normalize_version_tag(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.starts_with("v") || s.starts_with("V") { s = s[1u64..s.len()].clone() }
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '-' || b == '+' || b == ' ' || b == '\t' || b == '\r' || b == '\n' { break }
+        out.push(s[i..i + 1u64].clone())
+    }
+    out.trim().clone()
+}
+
+fn version_has_digit(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { return true }
+    }
+    false
+}
+
+fn version_numbers(raw: str) -> Vec<u64> {
+    let core = normalize_version_tag(raw.clone())
+    let out: Vec<u64> = []
+    for part in core.split(".") {
+        let p = part.trim()
+        let value: u64 = 0u64
+        let any = false
+        for i in 0..p.len() {
+            let b = p.byte(i)
+            if b >= '0' && b <= '9' {
+                value = value * 10u64 + (b - '0').to_u64()
+                any = true
+            } else if any {
+                break
+            }
+        }
+        out.push(value)
+    }
+    out
+}
+
+/// True when release tag `latest` names a newer semantic version than `current`.
+pub fn version_newer(latest: str, current: str) -> bool {
+    let core = normalize_version_tag(latest.clone())
+    if !version_has_digit(core.clone()) { return false }
+    let a = version_numbers(core)
+    let b = version_numbers(current.clone())
+    if a.is_empty() { return false }
+    for i in 0..3u64 {
+        let av = if i < a.len() { a[i] } else { 0u64 }
+        let bv = if i < b.len() { b[i] } else { 0u64 }
+        if av > bv { return true }
+        if av < bv { return false }
+    }
+    false
+}
+
+/// First meaningful non-heading line of a release body, stripped of light Markdown.
+pub fn release_summary(body: str) -> str {
+    for line in body.split("\n") {
+        let t = line.trim().clone()
+        if t.is_empty() || t.starts_with("#") { continue }
+        let i: u64 = 0u64
+        while i < t.len() {
+            let b = t.byte(i)
+            if b == '-' || b == '*' || b == ' ' || b == '\t' || b == '\r' || b == '>' { i += 1u64 } else { break }
+        }
+        if i >= t.len() { continue }
+        let s = t[i..t.len()].trim().clone()
+        if s.is_empty() { continue }
+        return truncate(s, 160u64)
+    }
+    "".clone()
+}
+
+/// Extracts `YYYY-MM-DD` from an ISO-8601 timestamp.
+pub fn release_date(published_at: str) -> str {
+    let t = published_at.trim()
+    if t.len() < 10u64 { return "".clone() }
+    if t.byte(4u64) != '-' || t.byte(7u64) != '-' { return "".clone() }
+    t[0u64..10u64].clone()
+}
+
+fn update_get_text(url: str) -> Result<str, str> needs { http.Client } {
+    let raw_req = http.ClientRequest.get(url)
+    let h1 = match (try raw_req.with_header("User-Agent", USER_AGENT)) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header"),
+    }
+    let h2 = match (try h1.with_header("Accept", "application/vnd.github+json")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header"),
+    }
+    let h3 = match (try h2.with_header("X-GitHub-Api-Version", "2022-11-28")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header"),
+    }
+    let req = h3
+        .with_timeout(http.ClientTimeout { total_ms: 15_000u64, connect_ms: 8_000u64, headers_ms: 12_000u64, idle_ms: 12_000u64 })
+        .with_max_response_bytes(1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status == 404u16 { return .Err("HTTP 404") }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("HTTP ${resp.status}")
+    }
+    match (try resp.text()) {
+        .Ok(t) => .Ok(t),
+        .Err(e) => .Err(http_error_text(e)),
+    }
+}
+
+/// Queries the latest public GitHub Release. An empty `UpdateRelease.version` means
+/// the repository has no published releases yet.
+pub fn check_latest_release() -> Result<UpdateRelease, str> needs { http.Client } {
+    let text = match update_get_text(LATEST_RELEASE_API.clone()) {
+        .Ok(t) => t,
+        .Err(e) => {
+            if e == "HTTP 404" { return .Ok(UpdateRelease {}) }
+            return .Err(e)
+        },
+    }
+    let parsed: GhRelease = match json_decode<GhRelease>(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let version = normalize_version_tag(parsed.tag_name.clone())
+    if version.is_empty() { return .Err("unsupported release tag".clone()) }
+    let name = if parsed.name.is_empty() { "Torlink Desktop v${version}".clone() } else { parsed.name.clone() }
+    let url = if parsed.html_url.is_empty() { RELEASES_PAGE_URL.clone() } else { parsed.html_url.clone() }
+    let asset_name = ""
+    let asset_size: u64 = 0u64
+    let preferred = false
+    for a in parsed.assets {
+        let low = std.text.ascii_lower_str(a.name.clone())
+        let archive = low.ends_with(".zip") || low.ends_with(".7z") || low.ends_with(".rar") || low.ends_with(".exe")
+        if !archive { continue }
+        let win = low.contains("win") || low.contains("windows")
+        if asset_name.is_empty() || (win && !preferred) {
+            asset_name = a.name.clone()
+            asset_size = a.size
+            if win { preferred = true }
+        }
+    }
+    .Ok(UpdateRelease {
+        version,
+        tag: parsed.tag_name,
+        name,
+        url,
+        notes: parsed.body,
+        published_at: parsed.published_at,
+        asset_name,
+        asset_size,
+    })
+}
+
+pub fn update_worker(reqs: std.sync.Channel<UpdateReq>, move evts: std.sync.Sink<AppEvent>) needs { http.Client } {
+    defer std.sync.Sink.release(move evts)
+    let running = true
+    while running {
+        let req = match (try reqs.recv()) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        match move req {
+            UpdateReq.Shutdown => break,
+            UpdateReq.Check { manual } => {
+                match check_latest_release() {
+                    .Ok(release) => {
+                        let _ = evts.send(AppEvent.UpdateChecked { manual, ok: true, release, error: "".clone() })
+                    }
+                    .Err(error) => {
+                        let _ = evts.send(AppEvent.UpdateChecked { manual, ok: false, release: UpdateRelease {}, error })
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "update versions compare numerically" {
+    assert version_newer("v0.2.0", "0.1.0")
+    assert version_newer("0.10.0", "0.9.9")
+    assert version_newer("1.0", "0.2.0")
+    assert version_newer("v0.2.1", "0.2.0")
+    assert !version_newer("0.2.0", "0.2.0")
+    assert !version_newer("0.1.9", "0.2.0")
+    assert !version_newer("", "0.2.0")
+    assert !version_newer("nightly", "0.2.0")
+    assert normalize_version_tag(" v0.2.0-beta ") == "0.2.0"
+}
+
+test "release metadata helpers" {
+    assert release_date("2026-12-30T19:00:00Z") == "2026-12-30"
+    assert release_date("unknown") == ""
+    let body = "## What's new\n\n- Movie poster thumbnails\n- Automatic update checks\n"
+    assert release_summary(body.clone()) == "Movie poster thumbnails"
+    assert release_summary("".clone()) == ""
+}

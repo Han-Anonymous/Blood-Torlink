@@ -49,8 +49,13 @@ The executable is linked as a Windows GUI-subsystem app (`/SUBSYSTEM:WINDOWS`) a
 - Pause/resume seeding, remove from history, open folder.
 - On launch, history entries are shown as Ready and are **not** re-announced automatically; press Resume to seed again. This avoids accidentally re-downloading a torrent whose files were removed. Active downloads (queued/downloading/paused) are restored into the engine queue on launch.
 
+**Updates**
+- Torlink Desktop checks the public GitHub Releases feed (`Han-Anonymous/Blood-Torlink`) automatically on launch and on demand from **Settings → Updates**.
+- Release tags are compared as semantic versions (`v0.2.0`, `v0.10.0`, ...) with the installed version. When a newer release exists, an `UPDATE` badge appears on Settings, the footer mentions the update, and the Updates card shows release notes, date, attached Windows build, and an **Open release page** button.
+- Manual checks report “up to date”, “no releases yet” or the network/API error. No GitHub account, token or telemetry is involved; only the public GitHub API is queried.
+
 **Settings & persistence**
-- Download folder with text input, native Windows folder picker, and Save; extra announce URLs for magnets; source/engine status; clear history; open data folder.
+- Download folder with text input, native Windows folder picker, and Save; extra announce URLs for magnets; update status and check button; source/engine status; clear history; open data folder.
 - Config is compatible with torlink’s `config.json` at `%LOCALAPPDATA%\torlink\config\config.json` (`downloadDir`, `trackers`, and hand-written `indexers` RSS feeds with `{query}` placeholders and optional `categories`).
 - Queue and history live at `%LOCALAPPDATA%\torlink\data\downloads.json` and `history.json`.
 - “Copy magnet” uses a tiny native Win32 helper (`native/torlink_win.c`).
@@ -59,6 +64,7 @@ The executable is linked as a Windows GUI-subsystem app (`/SUBSYSTEM:WINDOWS`) a
 
 - **Bittorrented** currently answers `HTTP 401` from its API without credentials; the app reports it as offline while the other seven sources work. The source is kept so it starts working again if the upstream API reopens.
 - **Poster lookups** are best-effort and use public endpoints (YTS cover images, Wikipedia page summaries/search for films, TVmaze for shows). Up to 20 visible results per search get artwork, with the selected row prioritised; ambiguous or missing titles, games and anime quietly keep their source-icon tile.
+- **Update checks** use the unauthenticated GitHub REST API (`/repos/Han-Anonymous/Blood-Torlink/releases/latest`), which is rate-limited by GitHub per IP address (60 requests/hour). Automatic checks are silent when offline; a manual check shows the failure in Settings. Updates are downloaded manually from the release page - the app does not self-replace or auto-install.
 - **BitTorrent engine:** Blood’s standard library has no BitTorrent stack, so the UI/search/persistence/orchestration are native Blood while the transfer protocol itself runs in bundled [aria2 1.37.0](https://github.com/aria2/aria2) (GPLv2, see `tools/aria2c-COPYING.txt`). This is the one non-Blood component; it is a separate process and can be swapped by implementing the same small RPC worker.
 - Seeding is active only while the app is running. Auto-resume of seeding on launch is intentionally opt-in per item (press Resume).
 - Custom `indexers` from `config.json` are read at startup and searched as RSS/Atom feeds, but there is no in-app indexer editor yet (edit `config.json` and restart).
@@ -84,6 +90,16 @@ blood build torlink.main -o torlink.exe
 
 The script also refreshes the portable `dist\` folder (`torlink.exe` + `tools\`).
 
+### Publishing a release
+
+`scripts\release.ps1` builds the app, zips the portable `dist\` contents as `Blood-Torlink-<version>-win64.zip`, creates the GitHub Release `v<version>` and uploads the zip asset. The version comes from `package.blood`; bump it there and in `APP_VERSION` (`update.blood`) before releasing. The token is read from `-Token`, `GITHUB_TOKEN`, or Git Credential Manager.
+
+```powershell
+pwsh -File scripts\release.ps1 -Notes "## What's new`n- Faster search"
+```
+
+Users on older versions will then see the update in **Settings → Updates** on their next launch or manual check.
+
 ## Source map
 
 | File | Role |
@@ -94,11 +110,13 @@ The script also refreshes the portable `dist\` folder (`torlink.exe` + `tools\`)
 | `engine.blood` | aria2 process supervision, JSON-RPC client, transfer polling, seed/download actions |
 | `sources.blood` | HTTP fetching, JSON/RSS parsing and per-source logic for all built-in indexers + custom feeds |
 | `thumb.blood` | Release-title parsing, poster lookup (YTS / Wikipedia / TVmaze), image decode/resize and background thumbnail worker |
+| `update.blood` | App version, GitHub Releases update checker, semantic-version comparison and background update worker |
 | `model.blood` | Data types, magnet/infohash helpers, formatting, filtering/sorting, dedupe, pure unit tests |
 | `storage.blood` | `config.json`, `downloads.json`, `history.json` load/save and torlink-compatible config parsing |
 | `native/torlink_win.c` | Native Win32 clipboard helper (UTF-8 → CF_UNICODETEXT) |
 | `assets/torlink.ico` | Multi-resolution app icon embedded in the executable (PNG source: `assets/torlink.png`) |
 | `scripts/make-icon.ps1` | Regenerates the app icon (gradient tile + "t" wordmark + download badge) with System.Drawing |
+| `scripts/release.ps1` | Builds, packages the portable zip and publishes a GitHub Release with the asset attached |
 | `tools/aria2c.exe` | Bundled aria2 1.37.0 engine (GPLv2; licenses alongside) |
 
 ## Credits

@@ -332,7 +332,7 @@ fn screen_style(mut v: ui.View<Msg>) -> ui.StyleId {
 
 // ---------------- sidebar ----------------
 
-fn nav_item(mut v: ui.View<Msg>, key: str, label: str, nav: u64, selected: bool, badge: u64) {
+priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, nav: u64, selected: bool, badge: u64, update_flag: bool) {
     let st = if selected {
         v.style(ui.Style {
             bg: .Some(c_selected()),
@@ -368,6 +368,13 @@ fn nav_item(mut v: ui.View<Msg>, key: str, label: str, nav: u64, selected: bool,
                 v.text("badge", "${badge}", bdg_st)
             }
         }
+        if update_flag && badge == 0u64 {
+            let upd_st = ts(mut v, 9.0, ui.FACE_SEMIBOLD, c_on_accent())
+            let upd_box = v.style(ui.Style { bg: .Some(c_accent()), radius: 8.0, pad: ui.Insets.xy(6.0, 2.0), animate: true })
+            v.row("update_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: upd_box }) { mut v =>
+                v.text("t", "UPDATE", upd_st)
+            }
+        }
     }
 }
 
@@ -391,18 +398,18 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
         }
         v.spacer("sp1", .Fill, .Fixed { pt: 14.0 })
         v.text("browse_lbl", "BROWSE", section_st)
-        nav_item(mut v, "nav_all", "All torrents", CAT_ALL, s.screen == CAT_ALL, 0u64)
-        nav_item(mut v, "nav_games", "Games", CAT_GAMES, s.screen == CAT_GAMES, 0u64)
-        nav_item(mut v, "nav_movies", "Movies", CAT_MOVIES, s.screen == CAT_MOVIES, 0u64)
-        nav_item(mut v, "nav_tv", "TV shows", CAT_TV, s.screen == CAT_TV, 0u64)
-        nav_item(mut v, "nav_anime", "Anime", CAT_ANIME, s.screen == CAT_ANIME, 0u64)
+        nav_item(mut v, "nav_all", "All torrents", CAT_ALL, s.screen == CAT_ALL, 0u64, false)
+        nav_item(mut v, "nav_games", "Games", CAT_GAMES, s.screen == CAT_GAMES, 0u64, false)
+        nav_item(mut v, "nav_movies", "Movies", CAT_MOVIES, s.screen == CAT_MOVIES, 0u64, false)
+        nav_item(mut v, "nav_tv", "TV shows", CAT_TV, s.screen == CAT_TV, 0u64, false)
+        nav_item(mut v, "nav_anime", "Anime", CAT_ANIME, s.screen == CAT_ANIME, 0u64, false)
         v.spacer("sp2", .Fill, .Fixed { pt: 10.0 })
         v.text("library_lbl", "LIBRARY", section_st)
-        nav_item(mut v, "nav_dl", "Downloads", CAT_DOWNLOADS, s.screen == CAT_DOWNLOADS, active_download_count(s))
-        nav_item(mut v, "nav_seed", "Seeding", CAT_SEEDING, s.screen == CAT_SEEDING, active_seed_count(s))
+        nav_item(mut v, "nav_dl", "Downloads", CAT_DOWNLOADS, s.screen == CAT_DOWNLOADS, active_download_count(s), false)
+        nav_item(mut v, "nav_seed", "Seeding", CAT_SEEDING, s.screen == CAT_SEEDING, active_seed_count(s), false)
         v.space()
         v.rect("divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
-        nav_item(mut v, "nav_settings", "Settings", CAT_SETTINGS, s.screen == CAT_SETTINGS, 0u64)
+        nav_item(mut v, "nav_settings", "Settings", CAT_SETTINGS, s.screen == CAT_SETTINGS, 0u64, s.update_available)
         let eng_c = if s.engine_ready { c_good() } else { c_warn() }
         let eng_txt = ts(mut v, 10.5, ui.FACE_MEDIUM, eng_c)
         let eng_box = v.style(ui.Style {
@@ -1065,6 +1072,98 @@ fn src_state_icon(st_idx: u64) -> str {
     else { "clock".clone() }
 }
 
+fn draw_update_card(s: AppState, mut v: ui.View<Msg>) {
+    let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
+    let small_st = ts(mut v, 11.0, ui.FACE_REGULAR, c_faint())
+    let card = if s.update_available {
+        v.style(ui.Style {
+            bg: .Some(c_panel()),
+            border_w: 1.0,
+            border: .Some(c_accent().scale_alpha(0.55)),
+            radius: 14.0,
+            pad: ui.Insets.all(18.0),
+            animate: true,
+        })
+    } else {
+        card_style(mut v)
+    }
+    v.col("card_updates", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
+        card_header(mut v, "cu_head", "arrow.down.circle", "Updates", "Checks public GitHub Releases for the latest Torlink Desktop build.")
+        v.row("cu_ver_row", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            let ver_txt = "Installed: v${APP_VERSION}".clone()
+            v.text("cu_ver", ver_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+            if !s.update_release.version.is_empty() {
+                v.text("cu_dot", "·", ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
+                let latest_txt = "Latest release: v${s.update_release.version}".clone()
+                v.text("cu_latest", latest_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, if s.update_available { c_accent2() } else { c_good() }))
+            }
+            v.space()
+            if s.update_checking {
+                ui.kit.spinner(mut v, "cu_spin", 14.0, c_accent2())
+                v.text("cu_checking", "Checking GitHub Releases...", small_st)
+            } else {
+                let check_lbl = if s.update_checked { "Check again" } else { "Check for updates" }
+                action_button(mut v, "cu_check", "arrow.clockwise", check_lbl, .Hug, 32.0, 1u64, .CheckForUpdates)
+            }
+        }
+        if s.update_available {
+            let avail_st = v.style(ui.Style {
+                bg: .Some(c_accent().scale_alpha(0.10)),
+                border_w: 1.0,
+                border: .Some(c_accent().scale_alpha(0.35)),
+                radius: 10.0,
+                pad: ui.Insets.xy(12.0, 10.0),
+                animate: true,
+            })
+            v.col("cu_avail", ui.Box { h: .Hug, gap: 6.0, style: avail_st }) { mut v =>
+                v.row("cu_avail_top", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    icon_pill(mut v, "cu_newpill", "bolt.fill", "Update available", c_accent2(), 10.5)
+                    let rel_title = if s.update_release.name.is_empty() { "Torlink Desktop v${s.update_release.version}".clone() } else { s.update_release.name.clone() }
+                    v.text("cu_avail_title", truncate(rel_title, 52u64), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                    v.space()
+                    let dt = release_date(s.update_release.published_at.clone())
+                    if !dt.is_empty() { v.text("cu_date", dt, small_st) }
+                }
+                let note = release_summary(s.update_release.notes.clone())
+                if !note.is_empty() { v.text("cu_notes", note, desc_st) }
+                if !s.update_release.asset_name.is_empty() {
+                    let asset_txt = "Release asset: ${s.update_release.asset_name} (${format_bytes(s.update_release.asset_size)})".clone()
+                    v.row("cu_asset_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        v.system_symbol("cu_asset_ic", "doc", 14.0, 11.0, 1u8, ui.IconTint.Color { color: c_faint() })
+                        v.text("cu_asset", truncate(asset_txt, 96u64), small_st)
+                    }
+                }
+                v.row("cu_actions", ui.Box { h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                    action_button(mut v, "cu_open", "arrow.up.right.square", "Open release page", .Hug, 34.0, 0u64, .OpenUpdatePage)
+                    let hint = "Download the new build from GitHub Releases and replace torlink.exe.".clone()
+                    v.text("cu_hint", hint, small_st)
+                }
+            }
+        } else if s.update_checked && s.update_error.is_empty() {
+            let no_rel = s.update_release.version.is_empty()
+            let sc = if no_rel { c_muted() } else { c_good() }
+            let msg = if no_rel { "No releases have been published yet.".clone() } else { "You're up to date - v${APP_VERSION} is the latest release.".clone() }
+            v.row("cu_state", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.system_symbol("cu_state_ic", if no_rel { "info.circle" } else { "checkmark.circle.fill" }, 16.0, 12.5, 1u8, ui.IconTint.Color { color: sc })
+                v.text("cu_state_txt", msg, ts(mut v, 12.0, ui.FACE_MEDIUM, sc))
+                v.space()
+                if s.update_last_checked > 0u64 {
+                    let when = "checked ${format_relative(s.update_last_checked, s.now_secs)}".clone()
+                    v.text("cu_when", when, small_st)
+                }
+            }
+        } else if s.update_checked && !s.update_error.is_empty() {
+            v.row("cu_err", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.system_symbol("cu_err_ic", "exclamationmark.triangle.fill", 16.0, 12.5, 1u8, ui.IconTint.Color { color: c_warn() })
+                let etxt = "Update check failed: ${truncate(clean_text(s.update_error.clone()), 88u64)}".clone()
+                v.text("cu_err_txt", etxt, ts(mut v, 12.0, ui.FACE_REGULAR, c_warn()))
+            }
+        } else if !s.update_checking {
+            v.text("cu_idle", "Not checked yet. Press Check for updates to query GitHub Releases.", desc_st)
+        }
+    }
+}
+
 fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let title_st = ts(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
     let sub_st = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
@@ -1075,10 +1174,12 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
             icon_tile(mut v, "set_head_ic", "gearshape", c_accent().scale_alpha(0.13), c_accent2(), 40.0, 11.0)
             v.col("set_titles", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
                 v.text("set_h", "Settings", title_st)
-                v.text("set_sub", "Download folder, trackers and engine — saved to config.json in your Torlink data directory.", sub_st)
+                v.text("set_sub", "Download folder, trackers, updates and engine — saved to config.json in your Torlink data directory.", sub_st)
             }
         }
         v.scroll("set_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            // Updates
+            draw_update_card(s, mut v)
             // Download folder
             v.col("card_folder", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
                 card_header(mut v, "cf_head", "folder", "Download folder", "New downloads are saved here. Subfolders are created automatically for multi-file torrents.")

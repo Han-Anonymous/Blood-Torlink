@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/torlink
+!/torlink.exe
+!/tools/aria2c.exe
+!/dist/
+!/dist/**

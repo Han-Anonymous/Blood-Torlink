@@ -1,0 +1,1223 @@
+/// Native UI drawing for Torlink Desktop (Blood pkg/ui).
+namespace torlink
+
+fn c_bg() -> ui.Color { ui.Color.srgb(11u8, 9u8, 18u8, 1.0) }
+fn c_sidebar() -> ui.Color { ui.Color.srgb(15u8, 12u8, 24u8, 1.0) }
+fn c_panel() -> ui.Color { ui.Color.srgb(20u8, 16u8, 32u8, 1.0) }
+fn c_card() -> ui.Color { ui.Color.srgb(24u8, 20u8, 38u8, 1.0) }
+fn c_card_hover() -> ui.Color { ui.Color.srgb(33u8, 27u8, 52u8, 1.0) }
+fn c_selected() -> ui.Color { ui.Color.srgb(43u8, 34u8, 68u8, 1.0) }
+fn c_field() -> ui.Color { ui.Color.srgb(19u8, 15u8, 30u8, 1.0) }
+fn c_border() -> ui.Color { ui.Color.srgb(42u8, 35u8, 60u8, 1.0) }
+fn c_border_hi() -> ui.Color { ui.Color.srgb(74u8, 59u8, 112u8, 1.0) }
+fn c_accent() -> ui.Color { ui.Color.srgb(167u8, 139u8, 250u8, 1.0) }
+fn c_accent2() -> ui.Color { ui.Color.srgb(196u8, 181u8, 253u8, 1.0) }
+fn c_on_accent() -> ui.Color { ui.Color.srgb(19u8, 14u8, 32u8, 1.0) }
+fn c_text() -> ui.Color { ui.Color.srgb(236u8, 232u8, 246u8, 1.0) }
+fn c_muted() -> ui.Color { ui.Color.srgb(164u8, 156u8, 184u8, 1.0) }
+fn c_faint() -> ui.Color { ui.Color.srgb(108u8, 100u8, 130u8, 1.0) }
+fn c_good() -> ui.Color { ui.Color.srgb(134u8, 214u8, 162u8, 1.0) }
+fn c_warn() -> ui.Color { ui.Color.srgb(240u8, 197u8, 96u8, 1.0) }
+fn c_bad() -> ui.Color { ui.Color.srgb(238u8, 125u8, 146u8, 1.0) }
+fn c_cyan() -> ui.Color { ui.Color.srgb(95u8, 208u8, 197u8, 1.0) }
+fn c_purple() -> ui.Color { ui.Color.srgb(185u8, 167u8, 230u8, 1.0) }
+fn c_blue() -> ui.Color { ui.Color.srgb(125u8, 184u8, 240u8, 1.0) }
+
+fn source_color(id: str) -> ui.Color {
+    match id {
+        "fitgirl" => c_accent(),
+        "yts" => c_good(),
+        "eztv" => c_warn(),
+        "nyaa" => c_accent2(),
+        "subsplease" => c_purple(),
+        "tpb-movies" | "tpb-tv" => c_cyan(),
+        "bittorrented" => c_blue(),
+        _ => c_purple(),
+    }
+}
+
+fn source_bg(id: str) -> ui.Color {
+    let c = source_color(id.clone())
+    c.scale_alpha(0.16)
+}
+
+fn ts(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+fn text_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    ts(mut v, 13.5, ui.FACE_REGULAR, c_text())
+}
+
+fn btn_primary(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_accent()),
+        hover_bg: .Some(c_accent2()),
+        pressed_bg: .Some(c_accent2()),
+        color: .Some(c_on_accent()),
+        radius: 9.0,
+        pad: ui.Insets.xy(16.0, 9.0),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+    })
+}
+
+fn btn_secondary(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        pressed_bg: .Some(c_selected()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        hover_border: .Some(c_border_hi()),
+        color: .Some(c_text()),
+        radius: 9.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM),
+    })
+}
+
+fn btn_danger(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_bad().scale_alpha(0.12)),
+        hover_bg: .Some(c_bad().scale_alpha(0.22)),
+        pressed_bg: .Some(c_bad().scale_alpha(0.28)),
+        border_w: 1.0,
+        border: .Some(c_bad().scale_alpha(0.35)),
+        color: .Some(c_bad()),
+        radius: 9.0,
+        pad: ui.Insets.xy(11.0, 7.0),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+}
+
+fn btn_small(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        pressed_bg: .Some(c_selected()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        color: .Some(c_muted()),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+    })
+}
+
+fn btn_small_active(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_accent().scale_alpha(0.18)),
+        hover_bg: .Some(c_accent().scale_alpha(0.26)),
+        pressed_bg: .Some(c_accent().scale_alpha(0.32)),
+        border_w: 1.0,
+        border: .Some(c_accent().scale_alpha(0.45)),
+        color: .Some(c_accent2()),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+    })
+}
+
+fn field_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_field()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        hover_border: .Some(c_border_hi()),
+        color: .Some(c_text()),
+        radius: 10.0,
+        pad: ui.Insets.xy(12.0, 7.0),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        animate: true,
+    })
+}
+
+fn pill_style(mut v: ui.View<Msg>, bg: ui.Color, fg: ui.Color, size: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(bg),
+        color: .Some(fg),
+        radius: 6.0,
+        pad: ui.Insets.xy(7.0, 2.0),
+        font: ui.Font.sized(size, ui.FACE_SEMIBOLD),
+    })
+}
+
+fn placeholder_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c_faint()), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+}
+
+fn card_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 14.0,
+        pad: ui.Insets.all(18.0),
+        animate: true,
+    })
+}
+
+// ---------------- iconography helpers ----------------
+
+fn source_icon(id: str) -> str {
+    match id {
+        "fitgirl" => "bolt.fill".clone(),
+        "yts" => "video.fill".clone(),
+        "eztv" => "display".clone(),
+        "nyaa" => "star.fill".clone(),
+        "subsplease" => "play.circle".clone(),
+        "tpb-movies" | "tpb-tv" => "globe".clone(),
+        "bittorrented" => "globe".clone(),
+        _ => "globe".clone(),
+    }
+}
+
+fn nav_icon(nav: u64) -> str {
+    match nav {
+        CAT_ALL => "sparkles".clone(),
+        CAT_GAMES => "bolt.fill".clone(),
+        CAT_MOVIES => "video.fill".clone(),
+        CAT_TV => "display".clone(),
+        CAT_ANIME => "star.fill".clone(),
+        CAT_DOWNLOADS => "arrow.down.circle".clone(),
+        CAT_SEEDING => "arrow.up.to.line".clone(),
+        CAT_SETTINGS => "gearshape".clone(),
+        _ => "tray".clone(),
+    }
+}
+
+fn icon_tile(mut v: ui.View<Msg>, key: str, symbol: str, bg: ui.Color, fg: ui.Color, size: f32, radius: f32) {
+    let st = v.style(ui.Style { bg: .Some(bg), radius, animate: true })
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.system_symbol("ic", symbol, size * 0.64, size * 0.46, 1u8, ui.IconTint.Color { color: fg })
+    }
+}
+
+fn source_tile(mut v: ui.View<Msg>, key: str, id: str, size: f32) {
+    icon_tile(mut v, key, source_icon(id.clone()), source_bg(id.clone()), source_color(id.clone()), size, 10.0)
+}
+
+/// Uploaded poster art clipped to a rounded frame with a hairline border.
+fn poster_card(mut v: ui.View<Msg>, key: str, image: ui.ImageId, w: f32, h: f32, radius: f32) {
+    let frame = v.style(ui.Style {
+        bg: .Some(c_field()),
+        border_w: 1.0,
+        border: .Some(c_border_hi().scale_alpha(0.7)),
+        radius: radius,
+        pad: ui.Insets.all(1.0),
+        clip_children: true,
+        animate: true,
+    })
+    let inner_r = if radius > 2.0 { radius - 1.0 } else { radius }
+    let img_st = v.style(ui.Style { radius: inner_r, clip_children: true })
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: frame }) { mut v =>
+        v.image_styled("img", ui.Size { w: w - 2.0, h: h - 2.0 }, image, img_st)
+    }
+}
+
+/// Tall source-coloured fallback used while a poster loads or when none exists.
+fn poster_fallback(mut v: ui.View<Msg>, key: str, id: str, w: f32, h: f32, radius: f32) {
+    let bg = source_bg(id.clone())
+    let fg = source_color(id.clone())
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        border_w: 1.0,
+        border: .Some(fg.scale_alpha(0.28)),
+        radius: radius,
+    })
+    let icon_box = w * 0.62
+    let icon_pt = w * 0.46
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.system_symbol("ic", source_icon(id.clone()), icon_box, icon_pt, 1u8, ui.IconTint.Color { color: fg })
+    }
+}
+
+fn result_poster(s: AppState, r: TorrentResult, w: f32, h: f32, radius: f32, key: str, mut v: ui.View<Msg>) {
+    match thumb_ready_image(s, r.info_hash.clone()) {
+        .Some(img) => poster_card(mut v, key, img, w, h, radius),
+        .None => poster_fallback(mut v, key, r.source.clone(), w, h, radius),
+    }
+}
+
+fn item_poster(s: AppState, id: str, source: str, w: f32, h: f32, radius: f32, key: str, mut v: ui.View<Msg>) {
+    match thumb_ready_image(s, id) {
+        .Some(img) => poster_card(mut v, key, img, w, h, radius),
+        .None => poster_fallback(mut v, key, source, w, h, radius),
+    }
+}
+
+fn icon_pill(mut v: ui.View<Msg>, key: str, symbol: str, label: str, fg: ui.Color, size: f32) {
+    let st = v.style(ui.Style {
+        bg: .Some(fg.scale_alpha(0.14)),
+        corners: .Capsule,
+        radius: 12.0,
+        pad: ui.Insets.xy(9.0, 4.0),
+    })
+    let lbl_st = ts(mut v, size, ui.FACE_SEMIBOLD, fg)
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0, style: st }) { mut v =>
+        v.system_symbol("ic", symbol, 14.0, 11.5, 1u8, ui.IconTint.Color { color: fg })
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+fn action_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, w: ui.Sizing, h: f32, kind: u64, move msg: Msg) {
+    // kind: 0 primary, 1 secondary, 2 danger, 3 small, 4 small active
+    let fg = if kind == 0u64 { c_on_accent() } else if kind == 2u64 { c_bad() } else if kind == 4u64 { c_accent2() } else if kind == 3u64 { c_muted() } else { c_text() }
+    let st = if kind == 0u64 {
+        v.style(ui.Style {
+            bg: .Some(c_accent()),
+            hover_bg: .Some(c_accent2()),
+            pressed_bg: .Some(c_accent2()),
+            radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), animate: true,
+        })
+    } else if kind == 2u64 {
+        v.style(ui.Style {
+            bg: .Some(c_bad().scale_alpha(0.12)),
+            hover_bg: .Some(c_bad().scale_alpha(0.24)),
+            pressed_bg: .Some(c_bad().scale_alpha(0.3)),
+            border_w: 1.0, border: .Some(c_bad().scale_alpha(0.35)),
+            radius: 9.0, pad: ui.Insets.xy(10.0, 6.0), animate: true,
+        })
+    } else if kind == 4u64 {
+        v.style(ui.Style {
+            bg: .Some(c_accent().scale_alpha(0.18)),
+            hover_bg: .Some(c_accent().scale_alpha(0.28)),
+            pressed_bg: .Some(c_accent().scale_alpha(0.34)),
+            border_w: 1.0, border: .Some(c_accent().scale_alpha(0.45)),
+            radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), animate: true,
+        })
+    } else if kind == 3u64 {
+        v.style(ui.Style {
+            bg: .Some(c_card()),
+            hover_bg: .Some(c_card_hover()),
+            pressed_bg: .Some(c_selected()),
+            border_w: 1.0, border: .Some(c_border()), hover_border: .Some(c_border_hi()),
+            radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), animate: true,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(c_card()),
+            hover_bg: .Some(c_card_hover()),
+            pressed_bg: .Some(c_selected()),
+            border_w: 1.0, border: .Some(c_border()), hover_border: .Some(c_border_hi()),
+            radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), animate: true,
+        })
+    }
+    let fsize: f32 = if kind >= 3u64 { 11.5 } else { 13.0 }
+    let face = if kind == 0u64 || kind == 4u64 { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let lbl_st = ts(mut v, fsize, face, fg)
+    let ic_pt: f32 = if kind >= 3u64 { 11.5 } else { 13.0 }
+    v.row(key, ui.Box { w, h: .Fixed { pt: h }, align: .Center, justify: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(msg)
+        v.system_symbol("ic", symbol, 14.0, ic_pt, 1u8, ui.IconTint.Color { color: fg })
+        v.text("lbl", label, lbl_st)
+    }
+}
+
+fn card_header(mut v: ui.View<Msg>, key: str, symbol: str, title: str, subtitle: str) {
+    let title_st = ts(mut v, 15.0, ui.FACE_SEMIBOLD, c_text())
+    let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+        icon_tile(mut v, "tile", symbol, c_accent().scale_alpha(0.13), c_accent2(), 36.0, 10.0)
+        v.col("txt", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("title", title, title_st)
+            v.text("sub", subtitle, desc_st)
+        }
+    }
+}
+
+fn screen_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { fade_enter: true })
+}
+
+// ---------------- sidebar ----------------
+
+fn nav_item(mut v: ui.View<Msg>, key: str, label: str, nav: u64, selected: bool, badge: u64) {
+    let st = if selected {
+        v.style(ui.Style {
+            bg: .Some(c_selected()),
+            hover_bg: .Some(c_selected()),
+            pressed_bg: .Some(c_selected()),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+            animate: true,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .None,
+            hover_bg: .Some(c_card()),
+            pressed_bg: .Some(c_card_hover()),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+            animate: true,
+        })
+    }
+    let ic_c = if selected { c_accent2() } else { c_faint() }
+    let lbl_c = if selected { c_text() } else { c_muted() }
+    let lbl_face = if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let lbl_st = ts(mut v, 13.5, lbl_face, lbl_c)
+    let bdg_st = ts(mut v, 10.5, ui.FACE_SEMIBOLD, c_accent2())
+    let bdg_box = v.style(ui.Style { bg: .Some(c_accent().scale_alpha(0.18)), radius: 8.0, pad: ui.Insets.xy(6.0, 1.0) })
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(Msg.PickNav(nav))
+        v.system_symbol("nav_ic", nav_icon(nav), 18.0, 15.0, 1u8, ui.IconTint.Color { color: ic_c })
+        v.text("label", label, lbl_st)
+        v.space()
+        if badge > 0u64 {
+            v.row("badge_box", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: bdg_box }) { mut v =>
+                v.text("badge", "${badge}", bdg_st)
+            }
+        }
+    }
+}
+
+fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(c_sidebar()), pad: ui.Insets.xy(12.0, 16.0) })
+    let mark_box = v.style(ui.Style { bg: .Some(c_accent()), radius: 11.0 })
+    let t_st = ts(mut v, 22.0, ui.FACE_BOLD, c_on_accent())
+    let brand_st = ts(mut v, 20.0, ui.FACE_SEMIBOLD, c_text())
+    let sub_st = ts(mut v, 9.0, ui.FACE_SEMIBOLD, c_faint())
+    let section_st = ts(mut v, 9.5, ui.FACE_SEMIBOLD, c_faint())
+    let div_st = v.style(ui.Style { bg: .Some(c_border()) })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 194.0 }, h: .Fill, style: root, gap: 5.0 }) { mut v =>
+        v.row("brand", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.row("mark", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: mark_box }) { mut v =>
+                v.text("letter", "t", t_st)
+            }
+            v.col("wordmark", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("name", "torlink", brand_st)
+                v.text("sub", "DESKTOP · BLOOD", sub_st)
+            }
+        }
+        v.spacer("sp1", .Fill, .Fixed { pt: 14.0 })
+        v.text("browse_lbl", "BROWSE", section_st)
+        nav_item(mut v, "nav_all", "All torrents", CAT_ALL, s.screen == CAT_ALL, 0u64)
+        nav_item(mut v, "nav_games", "Games", CAT_GAMES, s.screen == CAT_GAMES, 0u64)
+        nav_item(mut v, "nav_movies", "Movies", CAT_MOVIES, s.screen == CAT_MOVIES, 0u64)
+        nav_item(mut v, "nav_tv", "TV shows", CAT_TV, s.screen == CAT_TV, 0u64)
+        nav_item(mut v, "nav_anime", "Anime", CAT_ANIME, s.screen == CAT_ANIME, 0u64)
+        v.spacer("sp2", .Fill, .Fixed { pt: 10.0 })
+        v.text("library_lbl", "LIBRARY", section_st)
+        nav_item(mut v, "nav_dl", "Downloads", CAT_DOWNLOADS, s.screen == CAT_DOWNLOADS, active_download_count(s))
+        nav_item(mut v, "nav_seed", "Seeding", CAT_SEEDING, s.screen == CAT_SEEDING, active_seed_count(s))
+        v.space()
+        v.rect("divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+        nav_item(mut v, "nav_settings", "Settings", CAT_SETTINGS, s.screen == CAT_SETTINGS, 0u64)
+        let eng_c = if s.engine_ready { c_good() } else { c_warn() }
+        let eng_txt = ts(mut v, 10.5, ui.FACE_MEDIUM, eng_c)
+        let eng_box = v.style(ui.Style {
+            bg: .Some(eng_c.scale_alpha(0.08)),
+            border_w: 1.0,
+            border: .Some(eng_c.scale_alpha(0.2)),
+            radius: 8.0,
+            pad: ui.Insets.xy(9.0, 5.0),
+            animate: true,
+        })
+        let pulse_phase = s.ticks % 16u64
+        let pulse: f32 = if s.engine_ready {
+            if pulse_phase < 8u64 { 0.45 + pulse_phase.to_f32() * 0.065 } else { 0.97 - (pulse_phase - 8u64).to_f32() * 0.065 }
+        } else { 1.0 }
+        let live_dot = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(eng_c, pulse)), radius: 3.0 })
+        v.row("engine_state", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: eng_box }) { mut v =>
+            v.system_symbol("eng_ic", "bolt.fill", 14.0, 11.5, 1u8, ui.IconTint.Color { color: eng_c })
+            let lbl = if s.engine_ready { "Engine online".clone() } else if s.engine_message.contains("starting") { "Engine starting".clone() } else { "Engine offline".clone() }
+            v.text("etxt", lbl, eng_txt)
+            v.space()
+            v.rect("live_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: live_dot })
+        }
+    }
+}
+
+// ---------------- top bar ----------------
+
+fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.xy(20.0, 12.0) })
+    v.col("topbar_outer", ui.Box { h: .Hug, style: bar, gap: 10.0 }) { mut v =>
+        v.row("search_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            let field_st = field_style(mut v)
+            let spec = ui.FieldSpec { h: .Fixed { pt: 42.0 }, style: field_st, font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)) }
+            v.field("search_q", "Search torrents, or paste a magnet link / info hash", s.query.clone(), spec, |move text| Msg.QueryChanged(text))
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SearchSubmit)
+            action_button(mut v, "search_btn", "magnifyingglass", "Search", .Fixed { pt: 108.0 }, 42.0, 0u64, .SearchSubmit)
+            action_button(mut v, "clear_btn", "arrow.clockwise", "Latest", .Fixed { pt: 86.0 }, 42.0, 1u64, .BrowseLatest)
+        }
+    }
+}
+
+// ---------------- search & results ----------------
+
+fn progress_done(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    for p in s.progress {
+        if p.state == 2u64 || p.state == 3u64 { n += 1u64 }
+    }
+    n
+}
+
+fn draw_source_chips(s: AppState, mut v: ui.View<Msg>) {
+    let total = s.sources.len() + s.custom.len()
+    let rows = (total + 3u64) / 4u64
+    for row in 0..rows {
+        v.row("src_chips_${row}", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            for col in 0..4u64 {
+                let idx = row * 4u64 + col
+                if idx >= total { break }
+                let label = if idx < s.sources.len() { s.sources[idx].label.clone() } else { s.custom[idx - s.sources.len()].name.clone() }
+                let st_idx: u64 = 0u64
+                let cnt: u64 = 0u64
+                let msg: str = "".clone()
+                if idx < s.progress.len() {
+                    let p = s.progress[idx].clone()
+                    st_idx = p.state
+                    cnt = p.count
+                    msg = p.message
+                }
+                let dot_c = if st_idx == 2u64 { c_good() } else if st_idx == 1u64 { c_warn() } else if st_idx == 3u64 { c_bad() } else { c_faint() }
+                let dot_st = v.style(ui.Style { bg: .Some(dot_c), radius: 3.0 })
+                let border_c = if st_idx == 3u64 { c_bad().scale_alpha(0.28) } else if st_idx == 1u64 { c_warn().scale_alpha(0.3) } else if st_idx == 2u64 { c_border() } else { c_border() }
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if st_idx == 1u64 { c_card_hover() } else { c_card() }),
+                    border_w: 1.0,
+                    border: .Some(border_c),
+                    radius: 9.0,
+                    pad: ui.Insets.xy(9.0, 6.0),
+                    animate: true,
+                })
+                let src_id = if idx < s.sources.len() { s.sources[idx].id.clone() } else { "custom".clone() }
+                let ic_c = source_color(src_id.clone())
+                let lbl_st = ts(mut v, 11.0, ui.FACE_MEDIUM, if st_idx == 2u64 { c_text() } else { c_muted() })
+                let val_c = if st_idx == 3u64 { c_bad() } else if st_idx == 2u64 { c_good() } else if st_idx == 1u64 { c_warn() } else { c_faint() }
+                let val_st = ts(mut v, 10.5, ui.FACE_SEMIBOLD, val_c)
+                let val_txt = if st_idx == 1u64 { "searching".clone() }
+                    else if st_idx == 2u64 { "${cnt} hits".clone() }
+                    else if st_idx == 3u64 { if msg.is_empty() { "offline".clone() } else { truncate(msg.clone(), 18u64) } }
+                    else { "idle".clone() }
+                v.row("chip_${idx}", ui.Box { h: .Hug, align: .Center, gap: 7.0, style: row_st }) { mut v =>
+                    v.system_symbol("src_ic", source_icon(src_id.clone()), 16.0, 12.5, 1u8, ui.IconTint.Color { color: ic_c })
+                    v.text("name", truncate(label, 13u64), lbl_st)
+                    v.space()
+                    v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
+                    v.text("val", val_txt, val_st)
+                }
+            }
+        }
+    }
+}
+
+fn draw_result_row(s: AppState, r: TorrentResult, i: u64, mut v: ui.View<Msg>) {
+    let sel = i == s.selected
+    let row_st = v.style(ui.Style {
+        bg: .Some(if sel { c_selected() } else { c_card() }),
+        hover_bg: .Some(if sel { c_selected() } else { c_card_hover() }),
+        pressed_bg: .Some(c_selected()),
+        border_w: 1.0,
+        border: .Some(if sel { c_accent().scale_alpha(0.55) } else { c_border() }),
+        hover_border: .Some(if sel { c_accent().scale_alpha(0.75) } else { c_border_hi() }),
+        radius: 12.0,
+        pad: ui.Insets.xy(9.0, 9.0),
+        animate: true,
+    })
+    let bar_st = v.style(ui.Style { bg: .Some(if sel { c_accent() } else { ui.Color.clear() }), radius: 2.0 })
+    let src_fg = source_color(r.source.clone())
+    let title_st = ts(mut v, 14.0, if sel { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, c_text())
+    let meta_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_muted())
+    let src_st = ts(mut v, 11.5, ui.FACE_SEMIBOLD, src_fg)
+    let dot_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_faint())
+    let add_txt = format_relative(r.added, s.now_secs)
+    let health_known = r.reports_health
+    let seeds_c = if !health_known { c_faint() } else if r.seeders > 0u64 { c_good() } else { c_bad() }
+    let seeds_st = ts(mut v, 12.5, ui.FACE_SEMIBOLD, seeds_c)
+    let leech_st = ts(mut v, 11.5, ui.FACE_MEDIUM, c_muted())
+    let up_st = v.style(ui.Style { bg: .Some(if health_known { seeds_c } else { c_faint() }), radius: 3.0 })
+    let down_st = v.style(ui.Style { bg: .Some(c_faint()), radius: 3.0 })
+    v.row("res_${i}", ui.Box { h: .Hug, align: .Center, gap: 9.0, style: row_st }) { mut v =>
+        v.on_click(Msg.SelectResult(i))
+        v.rect("res_bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 49.0 }, style: bar_st })
+        result_poster(s, r.clone(), 38.0, 57.0, 8.0, "tag", mut v)
+        v.col("res_main", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("res_title", truncate(r.name.clone(), 44u64), title_st)
+            v.row("res_meta", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                v.text("src", truncate(source_label_of(r.source.clone()), 16u64), src_st)
+                v.text("d1", "·", dot_st)
+                v.text("sz", format_bytes(r.size_bytes), meta_st)
+                if !add_txt.is_empty() {
+                    v.text("d2", "·", dot_st)
+                    v.text("age", add_txt, meta_st)
+                }
+            }
+        }
+        v.col("res_stats", ui.Box { w: .Fixed { pt: 68.0 }, h: .Hug, gap: 4.0, align: .End }) { mut v =>
+            if health_known {
+                v.row("res_seeds", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 5.0 }) { mut v =>
+                    v.rect("up_dot", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: up_st })
+                    v.text("seeds_txt", format_count(r.seeders), seeds_st)
+                }
+                v.row("res_leech", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 5.0 }) { mut v =>
+                    v.rect("dn_dot", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: down_st })
+                    v.text("leech_txt", format_count(r.leechers), leech_st)
+                }
+            } else {
+                v.system_symbol("health_na_ic", "info.circle", 16.0, 12.0, 1u8, ui.IconTint.Color { color: c_faint() })
+                v.text("health_na", "no health", ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+            }
+        }
+    }
+}
+
+fn info_row(mut v: ui.View<Msg>, key: str, symbol: str, label: str, value: str, value_color: ui.Color) {
+    let k_st = ts(mut v, 11.0, ui.FACE_REGULAR, c_faint())
+    let v_st = ts(mut v, 11.5, ui.FACE_MEDIUM, value_color)
+    v.row(key, ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+        v.row("kl", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+            v.system_symbol("ki", symbol, 14.0, 11.0, 1u8, ui.IconTint.Color { color: c_faint() })
+            v.text("k", label, k_st)
+        }
+        v.text("v", value, v_st)
+    }
+}
+
+fn meta_chip(mut v: ui.View<Msg>, key: str, symbol: str, text: str) {
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        v.system_symbol("ic", symbol, 13.5, 10.5, 1u8, ui.IconTint.Color { color: c_faint() })
+        v.text("t", text, ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+    }
+}
+
+fn draw_detail(s: AppState, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 14.0,
+        pad: ui.Insets.all(12.0),
+        animate: true,
+    })
+    v.col("detail", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fill, style: card, gap: 5.0 }) { mut v =>
+        match selected_result(s) {
+            .None => {
+                let tt = ts(mut v, 16.0, ui.FACE_SEMIBOLD, c_text())
+                let mm = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
+                v.spacer("sp_a", .Fill, .Fixed { pt: 8.0 })
+                icon_tile(mut v, "empty_ic", "magnifyingglass", c_accent().scale_alpha(0.13), c_accent2(), 44.0, 12.0)
+                v.text("empty_t", "No torrent selected", tt)
+                v.text("empty_m", "Pick a result from the list to see its details, or paste a magnet link into the search box to download it directly.", mm)
+            }
+            .Some(r) => {
+                let tag_fg = source_color(r.source.clone())
+                let src_st = ts(mut v, 12.0, ui.FACE_SEMIBOLD, tag_fg)
+                let src_sub = ts(mut v, 10.5, ui.FACE_REGULAR, c_faint())
+                let st_code = find_result_status(s, r.info_hash.clone())
+                v.row("d_hero", ui.Box { h: .Hug, align: .Start, gap: 10.0 }) { mut v =>
+                    item_poster(s, r.info_hash.clone(), r.source.clone(), 68.0, 102.0, 9.0, "d_poster", mut v)
+                    v.col("d_hero_info", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                        v.row("d_srcrow", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                            icon_tile(mut v, "d_tag", source_icon(r.source.clone()), source_bg(r.source.clone()), tag_fg, 24.0, 7.0)
+                            v.col("d_srccol", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                                v.text("d_src", truncate(source_label_of(r.source.clone()), 14u64), src_st)
+                                let sub_idx = "${groups_label(r.groups)}  ·  ${s.selected + 1u64} of ${s.visible.len()}".clone()
+                                v.text("d_srcsub", sub_idx, src_sub)
+                            }
+                        }
+                        let title_st = ts(mut v, 13.5, ui.FACE_SEMIBOLD, c_text())
+                        v.text("d_title", truncate(clean_text(r.name.clone()), 46u64), title_st)
+                        if st_code == 1u64 {
+                            icon_pill(mut v, "d_instatus", "arrow.down.circle", "In your downloads", c_accent2(), 9.5)
+                        } else if st_code == 2u64 {
+                            icon_pill(mut v, "d_donestatus", "checkmark.circle.fill", "Completed - seeding", c_good(), 9.5)
+                        } else if st_code == 3u64 {
+                            icon_pill(mut v, "d_failstatus", "exclamationmark.triangle.fill", "Last attempt failed", c_bad(), 9.5)
+                        }
+                    }
+                }
+                let div_st = v.style(ui.Style { bg: .Some(c_border()) })
+                v.rect("d_div1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                v.row("d_facts", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                    meta_chip(mut v, "f_size", "doc", format_bytes(r.size_bytes))
+                    let added_txt = format_relative(r.added, s.now_secs)
+                    if !added_txt.is_empty() { meta_chip(mut v, "f_added", "clock", added_txt) }
+                    if r.num_files > 0u64 {
+                        let files_txt = if r.num_files == 1u64 { "1 file".clone() } else { "${r.num_files} files".clone() }
+                        meta_chip(mut v, "f_files", "doc.on.doc", files_txt)
+                    }
+                }
+                let health_txt = if r.reports_health { "${format_count(r.seeders)} seeds  ·  ${format_count(r.leechers)} leech".clone() } else { "not reported".clone() }
+                info_row(mut v, "i_health", "bolt.fill", "Health", health_txt, if r.reports_health && r.seeders > 0u64 { c_good() } else { c_muted() })
+                let short_hash = truncate(r.info_hash.clone(), 18u64)
+                info_row(mut v, "i_hash", "link", "Info hash", short_hash, c_muted())
+                v.rect("d_div2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+                let dl_label = if st_code == 2u64 { "Download again" } else { "Download torrent" }
+                action_button(mut v, "d_download", "arrow.down.to.line", dl_label, .Fill, 34.0, 0u64, .DownloadSelected)
+                v.row("d_btnrow", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                    action_button(mut v, "d_copy", "doc.on.doc", "Copy magnet", .Fill, 30.0, 1u64, .CopyMagnet)
+                    action_button(mut v, "d_source", "arrow.up.right.square", "Source site", .Fill, 30.0, 1u64, .OpenSource)
+                }
+                v.row("d_dirrow", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    v.system_symbol("d_dir_ic", "folder", 13.0, 10.5, 1u8, ui.IconTint.Color { color: c_faint() })
+                    let dir_txt = "Saves to  ${truncate(s.config.download_dir.clone(), 30u64)}".clone()
+                    v.text("d_dir", dir_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                }
+            }
+        }
+    }
+}
+
+fn draw_search(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = ts(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
+    let sub_st = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
+    let head_cat = if s.screen <= CAT_ANIME { s.screen } else { s.cat }
+    let head_title = category_label(head_cat)
+    let sub_txt = if s.searching {
+        "Searching ${progress_done(s)} / ${s.progress.len()} sources  ·  ${s.visible.len()} shown"
+    } else if s.submitted.is_empty() {
+        "${s.visible.len()} torrents in the curated library"
+    } else {
+        "${s.visible.len()} torrents for \"${truncate(s.submitted.clone(), 36u64)}\""
+    }
+    let screen_st = screen_style(mut v)
+    v.col("search_screen", ui.Box { h: .Fill, gap: 10.0, style: screen_st }) { mut v =>
+        v.col("search_head", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
+            v.row("head_row", ui.Box { h: .Hug, align: .Center, gap: 11.0 }) { mut v =>
+                icon_tile(mut v, "head_cat_ic", nav_icon(head_cat), c_accent().scale_alpha(0.13), c_accent2(), 40.0, 11.0)
+                v.col("head_titles", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("head_title", head_title, title_st)
+                    v.row("head_subrow", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                        if s.searching {
+                            ui.kit.spinner(mut v, "search_spin", 12.0, c_accent2())
+                        }
+                        v.text("head_sub", sub_txt, sub_st)
+                    }
+                }
+                v.space()
+                let sort_lbl = "Sort: ${sort_label(s.sort_mode)}".clone()
+                action_button(mut v, "sort_btn", "arrow.up.and.down", sort_lbl, .Hug, 32.0, 3u64, .CycleSort)
+                let hide_lbl = if s.hide_dead { "Hide dead: on".clone() } else { "Hide dead: off".clone() }
+                action_button(mut v, "hide_btn", if s.hide_dead { "checkmark.circle.fill" } else { "eye.slash" }, hide_lbl, .Hug, 32.0, if s.hide_dead { 4u64 } else { 3u64 }, .ToggleHideDead)
+                action_button(mut v, "refresh_btn", "arrow.clockwise", "Refresh", .Hug, 32.0, 3u64, .RefreshSearch)
+            }
+            draw_source_chips(s, mut v)
+        }
+        v.row("search_body", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            v.col("results_panel", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                if s.visible.is_empty() {
+                    let empty_card = card_style(mut v)
+                    v.col("results_empty", ui.Box { h: .Fill, style: empty_card, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+                        if s.searching {
+                            ui.kit.spinner(mut v, "empty_spin", 30.0, c_accent2())
+                            let spin_st = ts(mut v, 20.0, ui.FACE_SEMIBOLD, c_text())
+                            v.text("empty_searching", "Searching the curated sources...", spin_st)
+                            let mm = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
+                            v.text("empty_searching_m", "Results stream in as each indexer answers. The chips above show live progress.", mm)
+                        } else {
+                            icon_tile(mut v, "empty_ic", "magnifyingglass", c_accent().scale_alpha(0.13), c_accent2(), 52.0, 14.0)
+                            let et = ts(mut v, 20.0, ui.FACE_SEMIBOLD, c_text())
+                            let em = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
+                            v.text("empty_title", "Nothing here yet", et)
+                            v.text("empty_msg", "Try a different search, switch category, or press Browse latest to explore what's trending.", em)
+                            action_button(mut v, "empty_browse", "arrow.clockwise", "Browse latest", .Hug, 38.0, 0u64, .BrowseLatest)
+                        }
+                    }
+                } else {
+                    v.scroll("results_scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                        for i in 0..s.visible.len() {
+                            let r = s.visible[i].clone()
+                            draw_result_row(s, r, i, mut v)
+                        }
+                    }
+                }
+            }
+            draw_detail(s, mut v)
+        }
+    }
+}
+
+// ---------------- downloads ----------------
+
+fn dl_status_label(status: u64) -> str {
+    if status == DL_DOWNLOADING { "Downloading".clone() }
+    else if status == DL_PAUSED { "Paused".clone() }
+    else if status == DL_FAILED { "Failed".clone() }
+    else { "Queued".clone() }
+}
+
+fn dl_status_color(status: u64) -> ui.Color {
+    if status == DL_FAILED { c_bad() }
+    else if status == DL_PAUSED { c_muted() }
+    else if status == DL_DOWNLOADING { c_accent2() }
+    else { c_warn() }
+}
+
+fn seed_status_label(status: u64) -> str {
+    if status == SEED_ACTIVE { "Seeding".clone() }
+    else if status == SEED_PAUSED { "Paused".clone() }
+    else if status == SEED_MISSING { "File missing".clone() }
+    else { "Ready".clone() }
+}
+
+fn seed_status_color(status: u64) -> ui.Color {
+    if status == SEED_ACTIVE { c_good() }
+    else if status == SEED_PAUSED { c_muted() }
+    else if status == SEED_MISSING { c_warn() }
+    else { c_faint() }
+}
+
+fn seed_status_icon(status: u64) -> str {
+    if status == SEED_ACTIVE { "arrow.up.to.line".clone() }
+    else if status == SEED_PAUSED { "pause.fill".clone() }
+    else if status == SEED_MISSING { "exclamationmark.triangle.fill".clone() }
+    else { "clock".clone() }
+}
+
+fn dl_status_icon(status: u64) -> str {
+    if status == DL_FAILED { "exclamationmark.triangle.fill".clone() }
+    else if status == DL_PAUSED { "pause.fill".clone() }
+    else if status == DL_DOWNLOADING { "arrow.down.to.line".clone() }
+    else { "clock".clone() }
+}
+
+fn draw_download_card(s: AppState, d: DownloadItem, i: u64, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        hover_border: .Some(c_border_hi()),
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 11.0),
+        animate: true,
+    })
+    let stc = dl_status_color(d.status)
+    let src_fg = source_color(d.source.clone())
+    let src_lbl = if d.source.is_empty() { "MAGNET".clone() } else { source_label_of(d.source.clone()) }
+    let title_st = ts(mut v, 14.0, ui.FACE_SEMIBOLD, c_text())
+    let meta_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_muted())
+    let dot_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_faint())
+    let frac: f32 = if d.total_bytes > 0u64 { (d.done_bytes.to_f32() / d.total_bytes.to_f32()).clamp(0.0, 1.0) } else { 0.0 }
+    let stats = if d.status == DL_DOWNLOADING {
+        if d.eta > 0u64 && d.done_bytes > 0u64 {
+            "${format_bytes(d.done_bytes)} of ${format_bytes(d.total_bytes)}  ·  ${format_speed(d.speed)}  ·  ${d.peers} peers  ·  ETA ${format_eta(d.eta)}".clone()
+        } else if d.total_bytes > 0u64 {
+            "${format_bytes(d.done_bytes)} of ${format_bytes(d.total_bytes)}  ·  ${format_speed(d.speed)}  ·  ${d.peers} peers".clone()
+        } else {
+            "Fetching torrent metadata from peers...".clone()
+        }
+    } else if d.status == DL_PAUSED {
+        "Paused at ${format_bytes(d.done_bytes)} of ${format_bytes(d.total_bytes)}".clone()
+    } else if d.status == DL_QUEUED {
+        if d.total_bytes > 0u64 { "Waiting for a slot  ·  ${format_bytes(d.total_bytes)}".clone() } else { "Fetching torrent metadata from peers...".clone() }
+    } else {
+        if d.error.is_empty() { "Download failed".clone() } else { truncate(clean_text(d.error.clone()), 84u64) }
+    }
+    v.row("dl_${i}", ui.Box { h: .Hug, align: .Start, gap: 12.0, style: card }) { mut v =>
+        if thumb_ready_image(s, d.id.clone()) is .Some(img) {
+            poster_card(mut v, "dl_tile", img, 42.0, 63.0, 9.0)
+        } else {
+            icon_tile(mut v, "dl_tile", dl_status_icon(d.status), stc.scale_alpha(0.13), stc, 42.0, 11.0)
+        }
+        v.col("dl_body", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            v.row("dl_top", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.text("dl_src", truncate(src_lbl, 14u64), ts(mut v, 11.5, ui.FACE_SEMIBOLD, src_fg))
+                v.text("dl_d1", "·", dot_st)
+                v.text("dl_title", truncate(clean_text(d.name.clone()), 52u64), title_st)
+                v.space()
+                let sz = if d.total_bytes > 0u64 { format_bytes(d.total_bytes) } else { "-".clone() }
+                v.text("dl_size", sz, meta_st)
+                icon_pill(mut v, "dl_status", dl_status_icon(d.status), dl_status_label(d.status), stc, 10.5)
+            }
+            v.row("dl_mid", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                ui.kit.progress_bar(mut v, "dl_bar_${i}", frac, 330.0, .Dark)
+                v.text("dl_stats", stats, meta_st)
+            }
+            v.row("dl_actions", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.system_symbol("dl_dir_ic", "folder", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+                let dir_txt = truncate(d.dir.clone(), 44u64)
+                v.text("dl_dir", dir_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                v.space()
+                if d.status == DL_FAILED {
+                    action_button(mut v, "dl_retry_${i}", "arrow.clockwise", "Retry", .Hug, 30.0, 3u64, .RetryDownload(i))
+                } else if d.status == DL_PAUSED {
+                    action_button(mut v, "dl_resume_${i}", "play.fill", "Resume", .Hug, 30.0, 3u64, .ResumeDownload(i))
+                } else {
+                    action_button(mut v, "dl_pause_${i}", "pause.fill", "Pause", .Hug, 30.0, 3u64, .PauseDownload(i))
+                }
+                action_button(mut v, "dl_open_${i}", "folder", "Open folder", .Hug, 30.0, 3u64, .OpenDownloadFolder(i))
+                action_button(mut v, "dl_cancel_${i}", "trash", "Remove", .Hug, 30.0, 2u64, .CancelDownload(i))
+            }
+        }
+    }
+}
+
+fn draw_recent_row(s: AppState, h: HistoryItem, i: u64, mut v: ui.View<Msg>) {
+    let row_st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 10.0, pad: ui.Insets.xy(11.0, 8.0), animate: true })
+    let title_st = ts(mut v, 12.5, ui.FACE_MEDIUM, c_text())
+    let meta_st = ts(mut v, 11.0, ui.FACE_REGULAR, c_muted())
+    let sc = seed_status_color(h.seed_status)
+    v.row("recent_${i}", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+        if thumb_ready_image(s, h.id.clone()) is .Some(img) {
+            poster_card(mut v, "r_tag", img, 28.0, 42.0, 6.0)
+        } else {
+            source_tile(mut v, "r_tag", h.source.clone(), 28.0)
+        }
+        v.col("r_main", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("r_title", truncate(clean_text(h.name.clone()), 46u64), title_st)
+            let sub = if h.completed_at > 0u64 { "Completed ${format_relative(h.completed_at, s.now_secs)}".clone() } else { "In your library".clone() }
+            v.text("r_sub", sub, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+        }
+        v.space()
+        v.text("r_size", format_bytes(h.size_bytes), meta_st)
+        icon_pill(mut v, "r_seed", seed_status_icon(h.seed_status), seed_status_label(h.seed_status), sc, 10.5)
+    }
+}
+
+fn draw_downloads(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = ts(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
+    let sub_st = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
+    let section_st = ts(mut v, 10.5, ui.FACE_SEMIBOLD, c_faint())
+    let active = active_download_count(s)
+    let sub = if s.downloads.is_empty() { "No active transfers".clone() } else { "${active} active  ·  ${s.downloads.len()} total".clone() }
+    let screen_st = screen_style(mut v)
+    v.col("downloads_screen", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
+        v.row("dl_head", ui.Box { h: .Hug, align: .Center, gap: 11.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+            icon_tile(mut v, "dl_head_ic", "arrow.down.circle", c_accent().scale_alpha(0.13), c_accent2(), 40.0, 11.0)
+            v.col("dl_titles", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("dl_h", "Downloads", title_st)
+                v.text("dl_sub", sub, sub_st)
+            }
+            v.space()
+            action_button(mut v, "dl_open_default", "folder", "Open download folder", .Hug, 36.0, 1u64, .OpenSettingsFolder)
+        }
+        v.scroll("dl_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            if s.downloads.is_empty() {
+                let ec = card_style(mut v)
+                v.col("dl_empty", ui.Box { h: .Hug, gap: 11.0, align: .Center, style: ec }) { mut v =>
+                    v.spacer("sp", .Fill, .Fixed { pt: 10.0 })
+                    icon_tile(mut v, "dl_empty_ic", "arrow.down.circle", c_accent().scale_alpha(0.13), c_accent2(), 50.0, 14.0)
+                    v.text("dl_empty_t", "Nothing downloading right now", ts(mut v, 18.0, ui.FACE_SEMIBOLD, c_text()))
+                    v.text("dl_empty_m", "Find something in Search and press Download. Transfers keep running in the background while you browse.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
+                    action_button(mut v, "dl_empty_btn", "magnifyingglass", "Browse torrents", .Hug, 38.0, 0u64, .PickNav(CAT_ALL))
+                    v.spacer("sp2", .Fill, .Fixed { pt: 10.0 })
+                }
+            } else {
+                for i in 0..s.downloads.len() {
+                    let d = s.downloads[i].clone()
+                    draw_download_card(s, d, i, mut v)
+                }
+            }
+            if !s.history.is_empty() {
+                v.spacer("rec_gap", .Fill, .Fixed { pt: 4.0 })
+                v.row("rec_lbl_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.system_symbol("rec_lbl_ic", "clock.arrow.circlepath", 15.0, 12.0, 1u8, ui.IconTint.Color { color: c_faint() })
+                    v.text("rec_lbl", "RECENTLY DOWNLOADED  ·  ${s.history.len()}", section_st)
+                }
+                let limit = if s.history.len() < 5u64 { s.history.len() } else { 5u64 }
+                for i in 0..limit {
+                    let h = s.history[i].clone()
+                    draw_recent_row(s, h, i, mut v)
+                }
+            }
+            v.spacer("dl_bottom", .Fill, .Fixed { pt: 10.0 })
+        }
+    }
+}
+
+// ---------------- seeding ----------------
+
+fn draw_seed_card(s: AppState, h: HistoryItem, i: u64, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        hover_border: .Some(c_border_hi()),
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 11.0),
+        animate: true,
+    })
+    let stc = seed_status_color(h.seed_status)
+    let src_fg = source_color(h.source.clone())
+    let src_lbl = if h.source.is_empty() { "MAGNET".clone() } else { source_label_of(h.source.clone()) }
+    let title_st = ts(mut v, 14.0, ui.FACE_SEMIBOLD, c_text())
+    let meta_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_muted())
+    let dot_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_faint())
+    let done_txt = format_relative(h.completed_at, s.now_secs)
+    let lead_txt = if h.seed_status == SEED_ACTIVE {
+        "+ ${format_speed(h.upload_speed)}".clone()
+    } else if h.seed_status == SEED_PAUSED { "Seeding paused".clone() }
+    else if h.seed_status == SEED_MISSING { "Files are no longer on disk".clone() }
+    else { "Ready to seed".clone() }
+    v.row("seed_${i}", ui.Box { h: .Hug, align: .Start, gap: 12.0, style: card }) { mut v =>
+        if thumb_ready_image(s, h.id.clone()) is .Some(img) {
+            poster_card(mut v, "seed_tile", img, 42.0, 63.0, 9.0)
+        } else {
+            icon_tile(mut v, "seed_tile", seed_status_icon(h.seed_status), stc.scale_alpha(0.13), stc, 42.0, 11.0)
+        }
+        v.col("seed_body", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            v.row("seed_top", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.text("seed_src", truncate(src_lbl, 14u64), ts(mut v, 11.5, ui.FACE_SEMIBOLD, src_fg))
+                v.text("seed_d1", "·", dot_st)
+                v.text("seed_title", truncate(clean_text(h.name.clone()), 54u64), title_st)
+                v.space()
+                v.text("seed_size", format_bytes(h.size_bytes), meta_st)
+                icon_pill(mut v, "seed_status", seed_status_icon(h.seed_status), seed_status_label(h.seed_status), stc, 10.5)
+            }
+            v.row("seed_meta_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.text("seed_lead", lead_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, if h.seed_status == SEED_ACTIVE { c_good() } else if h.seed_status == SEED_MISSING { c_warn() } else { c_muted() }))
+                if h.seed_status == SEED_ACTIVE || h.seed_status == SEED_PAUSED {
+                    v.text("seed_d2", "·", dot_st)
+                    v.text("seed_peers", "${h.peers} peers", meta_st)
+                    v.text("seed_d3", "·", dot_st)
+                    v.text("seed_shared", "${format_bytes(h.uploaded)} shared back", meta_st)
+                }
+                if !done_txt.is_empty() {
+                    v.text("seed_d4", "·", dot_st)
+                    v.text("seed_done", "completed ${done_txt}", meta_st)
+                }
+            }
+            v.row("seed_actions", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.system_symbol("seed_dir_ic", "folder", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+                let dir_txt = truncate(h.dir.clone(), 44u64)
+                v.text("seed_dir", dir_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                v.space()
+                if h.seed_status == SEED_ACTIVE {
+                    action_button(mut v, "seed_pause_${i}", "pause.fill", "Pause", .Hug, 30.0, 3u64, .ToggleSeed(i))
+                } else {
+                    action_button(mut v, "seed_resume_${i}", "play.fill", "Resume", .Hug, 30.0, 3u64, .ToggleSeed(i))
+                }
+                action_button(mut v, "seed_open_${i}", "folder", "Open folder", .Hug, 30.0, 3u64, .OpenHistoryFolder(i))
+                action_button(mut v, "seed_forget_${i}", "trash", "Remove", .Hug, 30.0, 2u64, .ForgetHistory(i))
+            }
+        }
+    }
+}
+
+fn draw_seeding(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = ts(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
+    let sub_st = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
+    let active = active_seed_count(s)
+    let sub = if active > 0u64 { "${active} torrents seeding back to the network".clone() } else { "Finished downloads seed back automatically".clone() }
+    let up_txt = format_speed(s.total_up_speed)
+    let summary = if active > 0u64 {
+        "↑ ${up_txt}  ·  ${s.active_up_peers} peers  ·  ${format_bytes(s.total_shared)} shared back"
+    } else {
+        "Seeding is on by default once a download finishes. Pause, resume or remove individual torrents below.".clone()
+    }
+    let sum_c = if active > 0u64 { c_good() } else { c_muted() }
+    let sum_style = v.style(ui.Style {
+        bg: .Some(if active > 0u64 { c_good().scale_alpha(0.08) } else { c_card() }),
+        border_w: 1.0,
+        border: .Some(if active > 0u64 { c_good().scale_alpha(0.25) } else { c_border() }),
+        radius: 10.0,
+        pad: ui.Insets.xy(13.0, 9.0),
+        animate: true,
+    })
+    let screen_st = screen_style(mut v)
+    v.col("seeding_screen", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
+        v.row("seed_head", ui.Box { h: .Hug, align: .Center, gap: 11.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+            icon_tile(mut v, "seed_head_ic", "arrow.up.to.line", c_good().scale_alpha(0.13), c_good(), 40.0, 11.0)
+            v.col("seed_titles", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("seed_h", "Seeding", title_st)
+                v.text("seed_sub", sub, sub_st)
+            }
+            v.space()
+            action_button(mut v, "seed_open_default", "folder", "Open download folder", .Hug, 36.0, 1u64, .OpenSettingsFolder)
+        }
+        v.col("seed_body", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            v.row("seed_summary", ui.Box { h: .Hug, align: .Center, gap: 8.0, style: sum_style }) { mut v =>
+                v.system_symbol("seed_sum_ic", if active > 0u64 { "arrow.up.to.line" } else { "info.circle" }, 16.0, 12.5, 1u8, ui.IconTint.Color { color: sum_c })
+                v.text("seed_sum_txt", summary, ts(mut v, 12.0, ui.FACE_MEDIUM, sum_c))
+            }
+            if s.history.is_empty() {
+                let ec = card_style(mut v)
+                v.col("seed_empty", ui.Box { h: .Hug, gap: 11.0, align: .Center, style: ec }) { mut v =>
+                    v.spacer("sp", .Fill, .Fixed { pt: 10.0 })
+                    icon_tile(mut v, "seed_empty_ic", "arrow.up.to.line", c_good().scale_alpha(0.13), c_good(), 50.0, 14.0)
+                    v.text("seed_empty_t", "Nothing here yet", ts(mut v, 18.0, ui.FACE_SEMIBOLD, c_text()))
+                    v.text("seed_empty_m", "Finished downloads show up here and start seeding automatically so the next person can find them too.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
+                    v.spacer("sp2", .Fill, .Fixed { pt: 10.0 })
+                }
+            } else {
+                v.scroll("seed_scroll", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+                    for i in 0..s.history.len() {
+                        let h = s.history[i].clone()
+                        draw_seed_card(s, h, i, mut v)
+                    }
+                    v.spacer("seed_scroll_end", .Fill, .Fixed { pt: 10.0 })
+                }
+            }
+        }
+    }
+}
+
+// ---------------- settings ----------------
+
+fn groups_label(groups: u64) -> str {
+    let out: str = ""
+    if (groups & GROUP_GAMES) != 0u64 { out.push("Games ") }
+    if (groups & GROUP_MOVIES) != 0u64 { out.push("Movies ") }
+    if (groups & GROUP_TV) != 0u64 { out.push("TV ") }
+    if (groups & GROUP_ANIME) != 0u64 { out.push("Anime ") }
+    if out.is_empty() { "All".clone() } else { out.trim().clone() }
+}
+
+fn src_state_icon(st_idx: u64) -> str {
+    if st_idx == 2u64 { "checkmark.circle.fill".clone() }
+    else if st_idx == 3u64 { "exclamationmark.triangle.fill".clone() }
+    else if st_idx == 1u64 { "arrow.triangle.2.circlepath".clone() }
+    else { "clock".clone() }
+}
+
+fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = ts(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
+    let sub_st = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
+    let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
+    let screen_st = screen_style(mut v)
+    v.col("settings_screen", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
+        v.row("set_head", ui.Box { h: .Hug, align: .Center, gap: 11.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+            icon_tile(mut v, "set_head_ic", "gearshape", c_accent().scale_alpha(0.13), c_accent2(), 40.0, 11.0)
+            v.col("set_titles", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("set_h", "Settings", title_st)
+                v.text("set_sub", "Download folder, trackers and engine — saved to config.json in your Torlink data directory.", sub_st)
+            }
+        }
+        v.scroll("set_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            // Download folder
+            v.col("card_folder", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
+                card_header(mut v, "cf_head", "folder", "Download folder", "New downloads are saved here. Subfolders are created automatically for multi-file torrents.")
+                v.row("cf_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    let f_st = field_style(mut v)
+                    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
+                    v.field("set_dir", "C:\\Users\\you\\Downloads\\torlink", s.settings_dir.clone(), spec, |move text| Msg.SettingsDirChanged(text))
+                    action_button(mut v, "cf_browse", "folder", "Browse...", .Hug, 38.0, 1u64, .SettingsBrowseDir)
+                    action_button(mut v, "cf_save", "checkmark", "Save folder", .Hug, 38.0, 0u64, .SettingsSaveDir)
+                }
+                v.row("cf_currow", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.system_symbol("cf_cur_ic", "folder", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+                    let cur = "Current: ${s.config.download_dir}".clone()
+                    v.text("cf_cur", cur, ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+                }
+            }
+            // Trackers
+            v.col("card_trackers", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
+                card_header(mut v, "ct_head", "link", "Extra trackers", "Additional announce URLs appended to every magnet before it is sent to the engine. Separate with commas or new lines.")
+                v.row("ct_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    let f_st = field_style(mut v)
+                    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
+                    v.field("set_trackers", "udp://tracker.example.org:1337/announce, ...", s.settings_trackers.clone(), spec, |move text| Msg.SettingsTrackersChanged(text))
+                    action_button(mut v, "ct_save", "checkmark", "Save trackers", .Hug, 38.0, 0u64, .SettingsSaveTrackers)
+                }
+                let cnt = s.config.trackers.len()
+                let info = if cnt == 0u64 { "No extra trackers configured; built-in public trackers are still used.".clone() } else { "${cnt} extra trackers saved.".clone() }
+                v.row("ct_currow", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.system_symbol("ct_cur_ic", "info.circle", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+                    v.text("ct_cur", info, ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+                }
+            }
+            // Sources
+            v.col("card_sources", ui.Box { h: .Hug, gap: 9.0, style: card_style(mut v) }) { mut v =>
+                card_header(mut v, "cs_head", "globe", "Search sources", "One search checks every source at once. Results stream in as each answers; an offline source never blocks the rest.")
+                for idx in 0..s.sources.len() {
+                    let src = s.sources[idx].clone()
+                    let st_idx: u64 = if idx < s.progress.len() { s.progress[idx].state } else { 0u64 }
+                    let msg: str = if idx < s.progress.len() { s.progress[idx].message.clone() } else { "".clone() }
+                    let state_txt = if st_idx == 2u64 { "${s.progress[idx].count} results".clone() } else if st_idx == 3u64 { if msg.is_empty() { "offline".clone() } else { msg.clone() } } else if st_idx == 1u64 { "searching...".clone() } else { "idle".clone() }
+                    let state_c = if st_idx == 2u64 { c_good() } else if st_idx == 3u64 { c_bad() } else if st_idx == 1u64 { c_warn() } else { c_faint() }
+                    v.row("src_row_${idx}", ui.Box { h: .Hug, align: .Center, gap: 9.0, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
+                        source_tile(mut v, "src_tile", src.id.clone(), 26.0)
+                        v.text("nm", src.label.clone(), ts(mut v, 12.5, ui.FACE_MEDIUM, c_text()))
+                        v.text("grp", groups_label(src.groups), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+                        v.space()
+                        v.system_symbol("st_ic", src_state_icon(st_idx), 15.0, 12.0, 1u8, ui.IconTint.Color { color: state_c })
+                        v.text("state", truncate(state_txt, 42u64), ts(mut v, 11.0, ui.FACE_REGULAR, state_c))
+                    }
+                }
+                if !s.custom.is_empty() {
+                    v.rect("cs_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_border()) }) })
+                    let custom_lbl = "Custom RSS indexers (${s.custom.len()})".clone()
+                    v.text("cs_custom_lbl", custom_lbl, ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_accent2()))
+                    for k in 0..s.custom.len() {
+                        let ix = s.custom[k].clone()
+                        let idx = s.sources.len() + k
+                        let st_idx: u64 = if idx < s.progress.len() { s.progress[idx].state } else { 0u64 }
+                        let state_txt = if st_idx == 2u64 { "${s.progress[idx].count} results".clone() } else if st_idx == 3u64 { "offline".clone() } else { "idle".clone() }
+                        v.row("cus_row_${k}", ui.Box { h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                            icon_tile(mut v, "cus_ic", "globe", c_accent().scale_alpha(0.13), c_accent2(), 26.0, 8.0)
+                            v.text("nm", ix.name.clone(), ts(mut v, 12.5, ui.FACE_MEDIUM, c_text()))
+                            v.text("grp", groups_label(ix.groups), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+                            v.space()
+                            v.text("state", state_txt, ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+                        }
+                    }
+                }
+            }
+            // Engine & data
+            v.col("card_engine", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
+                card_header(mut v, "ce_head", "bolt.fill", "Download engine", "Transfers and seeding run through a supervised local engine.")
+                let eng_c = if s.engine_ready { c_good() } else { c_warn() }
+                let eng_lbl = if s.engine_ready { "aria2c is running and accepting local RPC calls".clone() } else if s.engine_message.is_empty() { "Engine not started".clone() } else { s.engine_message.clone() }
+                icon_pill(mut v, "ce_status", if s.engine_ready { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, eng_lbl, eng_c, 11.5)
+                v.text("ce_desc", "Torrent transfers and seeding are handled by a bundled aria2c process supervised by a native Blood worker thread. RPC is bound to 127.0.0.1:${RPC_PORT} with a local secret; nothing is exposed to the network.", desc_st)
+                v.row("ce_btns", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    action_button(mut v, "ce_open_dl", "folder", "Open download folder", .Hug, 34.0, 1u64, .OpenSettingsFolder)
+                    action_button(mut v, "ce_open_data", "tray", "Open data folder", .Hug, 34.0, 1u64, .OpenDataFolder)
+                    action_button(mut v, "ce_clear_hist", "trash", "Clear history", .Hug, 34.0, 2u64, .ClearHistory)
+                }
+            }
+            // About
+            v.col("card_about", ui.Box { h: .Hug, gap: 9.0, style: card_style(mut v) }) { mut v =>
+                card_header(mut v, "ca_head", "info.circle", "About Torlink Desktop", "A native Blood port of torlink — the zero-setup torrent finder.")
+                v.text("ca1", "Rebuilt as a desktop app with pkg/ui (Direct3D 12 + DirectWrite), pure-Blood HTTP/TLS clients and a worker-based download engine.", desc_st)
+                v.text("ca2", "Credits: original torlink by bairon (MIT). BitTorrent engine: aria2 1.37.0 (GPLv2, bundled in tools/). Built with Blood 0.0.27.", ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+                v.row("ca_cfgrow", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.system_symbol("ca_cfg_ic", "link", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+                    let cfgp = "Config: ${s.cfg_path}".clone()
+                    v.text("ca3", cfgp, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                }
+            }
+            v.spacer("set_bottom", .Fill, .Fixed { pt: 12.0 })
+        }
+    }
+}
+
+fn draw_footer(s: AppState, mut v: ui.View<Msg>) {
+    let foot = v.style(ui.Style { bg: .Some(c_sidebar()), pad: ui.Insets.xy(16.0, 3.0) })
+    let has_notice = !s.notice.is_empty()
+    let nc = if !has_notice { c_faint() } else if s.notice_kind == 1u64 { c_good() } else if s.notice_kind == 3u64 { c_bad() } else if s.notice_kind == 2u64 { c_accent2() } else { c_muted() }
+    let f_icon = if !has_notice { "info.circle".clone() } else if s.notice_kind == 1u64 { "checkmark.circle.fill".clone() } else if s.notice_kind == 3u64 { "exclamationmark.triangle.fill".clone() } else if s.notice_kind == 2u64 { "arrow.triangle.2.circlepath".clone() } else { "info.circle".clone() }
+    let txt = if has_notice { s.notice.clone() } else { "Ready  ·  native Blood UI  ·  ${s.visible.len()} results  ·  ${s.downloads.len()} in queue  ·  ${active_seed_count(s)} seeding".clone() }
+    let txt_st = ts(mut v, 11.0, ui.FACE_REGULAR, nc)
+    v.row("footer", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 7.0, style: foot }) { mut v =>
+        if s.searching && !has_notice {
+            ui.kit.spinner(mut v, "foot_spin", 12.0, c_accent2())
+        } else {
+            v.system_symbol("f_ic", f_icon, 15.0, 12.0, 1u8, ui.IconTint.Color { color: nc })
+        }
+        v.text("ftxt", truncate(txt, 150u64), txt_st)
+        v.space()
+        if has_notice {
+            action_button(mut v, "fdismiss", "xmark", "Dismiss", .Hug, 22.0, 3u64, .DismissNotice)
+        }
+    }
+}
+
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(c_bg()) })
+    v.row("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
+        draw_sidebar(s, mut v)
+        v.col("main", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+            draw_topbar(s, mut v)
+            let line_st = v.style(ui.Style { bg: .Some(c_border()) })
+            v.rect("top_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+            v.col("content", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+                if s.screen <= CAT_ANIME {
+                    draw_search(s, mut v)
+                } else if s.screen == CAT_DOWNLOADS {
+                    draw_downloads(s, mut v)
+                } else if s.screen == CAT_SEEDING {
+                    draw_seeding(s, mut v)
+                } else {
+                    draw_settings(s, mut v)
+                }
+            }
+            draw_footer(s, mut v)
+        }
+    }
+}

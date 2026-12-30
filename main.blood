@@ -1,0 +1,740 @@
+/// Torlink Desktop entry point: native Blood UI + worker threads for search and downloads.
+namespace torlink
+
+fn now_secs_now() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let ns = wall.ns
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000_000u64 }
+}
+
+fn normalize_dir_input(raw: str) -> str needs { std.sys.Env } {
+    let t = raw.trim().clone()
+    if t.len() >= 2u64 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        t = t[1u64..t.len() - 1u64].trim().clone()
+    }
+    if t == "~" { return user_home() }
+    if t.starts_with("~/") || t.starts_with("~\\") {
+        let home = user_home().clone().replace("/", "\\")
+        let rest = t[2u64..t.len()].clone().replace("/", "\\")
+        return "${home}\\${rest}"
+    }
+    t.clone().replace("/", "\\")
+}
+
+fn pick_folder_dialog(start: str) -> Option<str> needs { ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Choose download folder"),
+        prompt: .Some("Select folder"),
+        directory: if start.is_empty() { Option<str>.None } else { .Some(start.clone()) },
+        can_choose_files: false,
+        can_choose_directories: true,
+        allows_multiple: false,
+        allowed_extensions: [],
+    }
+    match (try ui.desktop.open_files(opts)) {
+        .Ok(.Some(paths)) => if paths.len() > 0u64 { .Some(paths[0u64].clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+fn reveal_dir(path: str) -> Result<(), str> needs { ui.desktop.Host, std.sys.Fs, std.sys.Env } {
+    let dir = if path.trim().is_empty() { data_dir() } else { path.trim().clone() }
+    match (try std.sys.Fs.make_dir_all(dir.clone())) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(std.text.show(e)),
+    }
+    match (try ui.desktop.reveal_file(dir)) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(std.text.show(e)),
+    }
+}
+
+fn open_url_safe(url: str) -> Result<(), str> needs { ui.desktop.Host } {
+    match (try ui.desktop.open_url(url)) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(std.text.show(e)),
+    }
+}
+
+fn effective_magnet(s: AppState, magnet: str) -> str {
+    let out = magnet.clone()
+    for t in s.config.trackers {
+        let tt = t.trim().clone()
+        if tt.is_empty() { continue }
+        let enc = url_encode(tt)
+        if !out.contains("tr=${enc}") {
+            out.push("&tr=${enc}")
+        }
+    }
+    out
+}
+
+fn start_search(mut s: AppState, net_sink: std.sync.Sink<NetReq>, raw_query: str) {
+    let q = raw_query.trim().clone()
+    s.search_gen += 1u64
+    s.submitted = q.clone()
+    s.searching = true
+    s.results = []
+    s.visible = []
+    s.selected = 0u64
+    s.user_selected = false
+    // Retire the previous result set's poster textures; in-flight worker events are
+    // dropped by the generation check.
+    for t in s.thumbs {
+        if t.state == 2u64 && !t.image.is_none() { s.retired_images.push(t.image) }
+    }
+    s.thumbs = []
+    s.thumb_uploads = []
+    for i in 0..s.progress.len() {
+        s.progress[i].state = 1u64
+        s.progress[i].count = 0u64
+        s.progress[i].message = "".clone()
+    }
+    if s.screen > CAT_ANIME { s.screen = s.cat }
+    let _ = net_sink.try_send(NetReq.Search { generation: s.search_gen, query: q, indexers: s.custom.clone() })
+    set_notice(mut s, "Searching ${s.progress.len()} sources...", 2u64)
+}
+
+fn queue_download(mut s: AppState, id: str, name: str, magnet: str, source: str, dir: str, eng_sink: std.sync.Sink<EngineReq>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let existing = find_download_index(s, id.clone())
+    if existing is .Some(ei) {
+        if s.downloads[ei].status != DL_FAILED {
+            set_notice(mut s, "Already in queue: ${truncate(clean_text(name.clone()), 40u64)}", 0u64)
+            return false
+        }
+        remove_download_at(mut s, ei)
+    }
+    match find_history_index(s, id.clone()) {
+        .Some(hi) => remove_history_at(mut s, hi),
+        .None => (),
+    }
+    let target_dir = if dir.trim().is_empty() { s.config.download_dir.clone() } else { dir.trim().clone() }
+    let final_magnet = effective_magnet(s, magnet)
+    let clean_name = clean_text(name.clone())
+    s.downloads.push(DownloadItem {
+        id: id.clone(),
+        gid: "".clone(),
+        name: clean_name.clone(),
+        magnet: final_magnet.clone(),
+        source: source.clone(),
+        dir: target_dir.clone(),
+        status: DL_QUEUED,
+        added_at: now_secs_now(),
+    })
+    let _ = eng_sink.try_send(EngineReq.Add { id: id.clone(), magnet: final_magnet, dir: target_dir })
+    let _ = s.now_secs
+    // Persist immediately so an unexpected exit still leaves a resumable queue.
+    // (Caller has Fs/Env through the provided host; this helper only touches state.)
+    set_notice(mut s, "Added to downloads: ${truncate(clean_name, 44u64)}", 1u64)
+    let _ = save_downloads(s.downloads.clone())
+    let _ = save_history(s.history.clone())
+    true
+}
+
+fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs } {
+    match ev {
+        AppEvent.SourceDone { generation, idx, source_id: _, label: _, tag: _, groups: _, reports_health: _, results, error } => {
+            if generation != s.search_gen { return }
+            if idx < s.progress.len() {
+                if error.is_empty() {
+                    s.progress[idx].state = 2u64
+                    s.progress[idx].count = results.len()
+                    s.progress[idx].message = "".clone()
+                } else {
+                    s.progress[idx].state = 3u64
+                    s.progress[idx].count = 0u64
+                    s.progress[idx].message = truncate(error.clone(), 24u64)
+                }
+            }
+            if error.is_empty() && results.len() > 0u64 {
+                let _added = dedupe_add(mut s.results, results)
+                rebuild_visible(mut s)
+            }
+        }
+        AppEvent.SearchDone { generation } => {
+            if generation != s.search_gen { return }
+            s.searching = false
+            if s.results.is_empty() {
+                set_notice(mut s, "No results found. Try another search or check the source chips above.", 3u64)
+            } else {
+                set_notice(mut s, "${s.results.len()} torrents ready  ·  ${progress_done(s)} / ${s.progress.len()} sources answered", 1u64)
+            }
+        }
+        AppEvent.EngineReady { ok, message } => {
+            s.engine_ready = ok
+            if message.is_empty() { s.engine_message = if ok { "engine online".clone() } else { "engine offline".clone() } }
+            else { s.engine_message = message.clone() }
+            if !ok {
+                set_notice(mut s, "Download engine unavailable: ${truncate(message, 70u64)}", 3u64)
+            }
+        }
+        AppEvent.EngineStatus { updates, ready, message } => {
+            s.engine_ready = ready
+            if !message.is_empty() { s.engine_message = message.clone() }
+            if updates.len() > 0u64 {
+                for u in updates {
+                    apply_update(mut s, u)
+                }
+                recompute_seed_totals(mut s)
+                persist_state(s)
+            }
+        }
+        AppEvent.EngineAdded { id, ok, gid, message } => {
+            match find_download_index(s, id.clone()) {
+                .Some(i) => {
+                    if ok {
+                        s.downloads[i].gid = gid.clone()
+                        if s.downloads[i].status == DL_FAILED {
+                            s.downloads[i].status = DL_QUEUED
+                            s.downloads[i].error = "".clone()
+                        }
+                    } else {
+                        s.downloads[i].status = DL_FAILED
+                        s.downloads[i].error = if message.is_empty() { "engine rejected the torrent".clone() } else { message.clone() }
+                        set_notice(mut s, "Could not add torrent: ${truncate(message, 64u64)}", 3u64)
+                    }
+                }
+                .None => {
+                    match find_history_index(s, id.clone()) {
+                        .Some(hi) => {
+                            if ok {
+                                s.history[hi].gid = gid.clone()
+                                s.history[hi].seed_status = SEED_ACTIVE
+                            } else if !message.is_empty() {
+                                s.history[hi].seed_status = SEED_PAUSED
+                                s.history[hi].seed_enabled = false
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            persist_state(s)
+        }
+        AppEvent.EngineActionResult { id, action, ok, gid: _, message } => {
+            if action == ACT_CANCELLED {
+                let _ = remove_download_by_id(mut s, id.clone())
+                persist_state(s)
+            } else if action == ACT_FORGOTTEN {
+                s.history = keep_history_without(s.history.clone(), id.clone())
+                recompute_seed_totals(mut s)
+                persist_state(s)
+            } else if action == ACT_SEED_PAUSED {
+                if ok {
+                    match find_history_index(s, id.clone()) {
+                        .Some(hi) => { s.history[hi].seed_status = SEED_PAUSED; s.history[hi].upload_speed = 0u64 },
+                        .None => (),
+                    }
+                } else {
+                    set_notice(mut s, "Could not pause seeding: ${truncate(message, 64u64)}", 3u64)
+                }
+                recompute_seed_totals(mut s)
+                persist_state(s)
+            } else if action == ACT_SEED_RESUMED {
+                if ok {
+                    match find_history_index(s, id.clone()) {
+                        .Some(hi) => { s.history[hi].seed_status = SEED_ACTIVE; s.history[hi].seed_enabled = true },
+                        .None => (),
+                    }
+                } else if !message.is_empty() {
+                    set_notice(mut s, "Could not resume seeding: ${truncate(message, 64u64)}", 3u64)
+                }
+                recompute_seed_totals(mut s)
+                persist_state(s)
+            } else if (action == ACT_PAUSED || action == ACT_RESUMED) && !ok && !message.is_empty() {
+                set_notice(mut s, "Engine: ${truncate(message, 70u64)}", 3u64)
+            } else {
+                persist_state(s)
+            }
+        }
+        AppEvent.ThumbReady { generation, id, ok, w, h, pixels } => {
+            if generation != s.search_gen { return }
+            match find_thumb_index(s, id.clone()) {
+                .Some(ti) => {
+                    if ok && !pixels.is_empty() && w > 0u32 && h > 0u32 {
+                        s.thumb_uploads.push(ThumbUpload { id: id.clone(), w: w.to_u64(), h: h.to_u64(), pixels: pixels.clone() })
+                        s.thumbs[ti].state = 1u64
+                    } else {
+                        s.thumbs[ti].state = 3u64
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+}
+
+const THUMB_SEARCH_LIMIT: u64 = 20u64;
+
+fn schedule_thumbs(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
+    // The selected row is always prioritised, even past the per-search budget.
+    let sel_can = if s.selected < s.visible.len() { can_thumb_result(s.visible[s.selected].clone()) } else { false }
+    if sel_can && find_thumb_index(s, s.visible[s.selected].info_hash.clone()) is .None {
+        let r = s.visible[s.selected].clone()
+        s.thumbs.push(ThumbEntry { id: r.info_hash.clone(), state: 1u64 })
+        let _ = thumb_sink.try_send(ThumbReq.Need {
+            generation: s.search_gen, id: r.info_hash.clone(), name: r.name.clone(), groups: r.groups, poster_url: r.poster_url.clone(),
+        })
+    }
+    if s.thumbs.len() >= THUMB_SEARCH_LIMIT { return }
+    for i in 0..s.visible.len() {
+        if s.thumbs.len() >= THUMB_SEARCH_LIMIT { break }
+        let r = s.visible[i].clone()
+        if !can_thumb_result(r.clone()) { continue }
+        if find_thumb_index(s, r.info_hash.clone()) is .Some(_) { continue }
+        s.thumbs.push(ThumbEntry { id: r.info_hash.clone(), state: 1u64 })
+        let _ = thumb_sink.try_send(ThumbReq.Need {
+            generation: s.search_gen, id: r.info_hash.clone(), name: r.name.clone(), groups: r.groups, poster_url: r.poster_url.clone(),
+        })
+    }
+}
+
+fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    if s.retired_images.is_empty() && s.thumb_uploads.is_empty() { return }
+    let retired: Vec<ui.ImageId> = std.mem.replace<Vec<ui.ImageId>>(mut s.retired_images, [])
+    let uploads: Vec<ThumbUpload> = std.mem.replace<Vec<ThumbUpload>>(mut s.thumb_uploads, [])
+    let changed = false
+    let _ = r.with_window(ui.app.MAIN, |mut sh| {
+        for id in retired { sh.release_image(id) }
+        for up in uploads {
+            let img_id = sh.upload_image(up.pixels.view_of(), up.w, up.h)
+            if !img_id.is_none() {
+                for ti in 0..s.thumbs.len() {
+                    if s.thumbs[ti].id == up.id && s.thumbs[ti].state != 3u64 {
+                        s.thumbs[ti].image = img_id
+                        s.thumbs[ti].state = 2u64
+                        changed = true
+                    }
+                }
+            }
+        }
+    })
+    if changed { r.invalidate(ui.app.MAIN) }
+}
+
+fn keep_history_without(list: Vec<HistoryItem>, id: str) -> Vec<HistoryItem> {
+    let kept: Vec<HistoryItem> = []
+    for h in list {
+        if h.id != id { kept.push(h.clone()) }
+    }
+    kept
+}
+
+fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std.sys.Env, std.sys.Fs } {
+    loop {
+        match evt_ch.try_recv() {
+            .Ok(ev) => apply_event(mut s, ev),
+            .Err(_) => break,
+        }
+    }
+}
+
+fn handle_msg(
+    mut s: AppState,
+    move msg: Msg,
+    mut _cmds: ui.Cmds<Msg>,
+    net_sink: std.sync.Sink<NetReq>,
+    eng_sink: std.sync.Sink<EngineReq>,
+    thumb_sink: std.sync.Sink<ThumbReq>,
+    evt_ch: std.sync.Channel<AppEvent>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys } {
+    match move msg {
+        Msg.Tick => {
+            s.ticks += 1u64
+            s.now_secs = now_secs_now()
+            drain_events(mut s, evt_ch)
+            schedule_thumbs(mut s, thumb_sink)
+            if s.ticks % 8u64 == 0u64 || !s.engine_ready {
+                let _ = eng_sink.try_send(EngineReq.Poll)
+            }
+        }
+        Msg.QueryChanged(text) => {
+            s.query = text
+        }
+        Msg.SearchSubmit => {
+            let raw = s.query.trim().clone()
+            match parse_input(raw.clone()) {
+                .Some(m) => {
+                    let dir = s.config.download_dir.clone()
+                    if queue_download(mut s, m.info_hash.clone(), m.name.clone(), m.magnet.clone(), "".clone(), dir, eng_sink) {
+                        s.screen = CAT_DOWNLOADS
+                        s.query = "".clone()
+                    }
+                }
+                .None => {
+                    start_search(mut s, net_sink, raw)
+                }
+            }
+        }
+        Msg.BrowseLatest => {
+            s.query = "".clone()
+            start_search(mut s, net_sink, "".clone())
+        }
+        Msg.PickNav(nav) => {
+            if nav <= CAT_ANIME {
+                s.cat = nav
+                s.screen = nav
+                rebuild_visible(mut s)
+            } else {
+                s.screen = nav
+            }
+        }
+        Msg.SelectResult(i) => {
+            if i < s.visible.len() {
+                s.selected = i
+                s.user_selected = true
+            }
+        }
+        Msg.ToggleHideDead => {
+            s.hide_dead = !s.hide_dead
+            rebuild_visible(mut s)
+        }
+        Msg.CycleSort => {
+            s.sort_mode = next_sort(s.sort_mode)
+            rebuild_visible(mut s)
+            let lbl = "Sorted by ${sort_label(s.sort_mode)}".clone()
+            set_notice(mut s, lbl, 0u64)
+        }
+        Msg.RefreshSearch => {
+            let q = if s.submitted.is_empty() { s.query.trim().clone() } else { s.submitted.clone() }
+            start_search(mut s, net_sink, q)
+        }
+        Msg.DownloadSelected => {
+            match selected_result(s) {
+                .Some(r) => {
+                    let dir = s.config.download_dir.clone()
+                    let _ = queue_download(mut s, r.info_hash.clone(), r.name.clone(), r.magnet.clone(), r.source.clone(), dir, eng_sink)
+                }
+                .None => (),
+            }
+        }
+        Msg.DownloadResult(i) => {
+            if i < s.visible.len() {
+                let r = s.visible[i].clone()
+                let dir = s.config.download_dir.clone()
+                let _ = queue_download(mut s, r.info_hash.clone(), r.name.clone(), r.magnet.clone(), r.source.clone(), dir, eng_sink)
+            }
+        }
+        Msg.CopyMagnet => {
+            match selected_result(s) {
+                .Some(r) => {
+                    if r.magnet.is_empty() {
+                        set_notice(mut s, "No magnet link available for this row.", 3u64)
+                    } else if copy_text(r.magnet.clone()) {
+                        set_notice(mut s, "Magnet link copied to clipboard.", 1u64)
+                    } else {
+                        set_notice(mut s, "Could not write to the clipboard.", 3u64)
+                    }
+                }
+                .None => (),
+            }
+        }
+        Msg.OpenSource => {
+            match selected_result(s) {
+                .Some(r) => {
+                    let url = source_homepage(r.source.clone())
+                    match open_url_safe(url.clone()) {
+                        .Ok(_) => set_notice(mut s, "Opened ${url}", 0u64),
+                        .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
+                    }
+                }
+                .None => (),
+            }
+        }
+        Msg.PauseDownload(i) => {
+            if i < s.downloads.len() {
+                let id = s.downloads[i].id.clone()
+                s.downloads[i].status = DL_PAUSED
+                s.downloads[i].speed = 0u64
+                s.downloads[i].eta = 0u64
+                let _ = eng_sink.try_send(EngineReq.Pause { id })
+                persist_state(s)
+            }
+        }
+        Msg.ResumeDownload(i) => {
+            if i < s.downloads.len() {
+                let id = s.downloads[i].id.clone()
+                if s.downloads[i].status != DL_FAILED {
+                    s.downloads[i].status = DL_QUEUED
+                    let _ = eng_sink.try_send(EngineReq.Resume { id })
+                    persist_state(s)
+                }
+            }
+        }
+        Msg.CancelDownload(i) => {
+            if i < s.downloads.len() {
+                let id = s.downloads[i].id.clone()
+                let nm = s.downloads[i].name.clone()
+                let _ = eng_sink.try_send(EngineReq.Cancel { id: id.clone() })
+                let _ = remove_download_by_id(mut s, id)
+                set_notice(mut s, "Removed from downloads: ${truncate(clean_text(nm), 40u64)}", 0u64)
+                persist_state(s)
+            }
+        }
+        Msg.RetryDownload(i) => {
+            if i < s.downloads.len() {
+                if s.downloads[i].status == DL_FAILED {
+                    let d = s.downloads[i].clone()
+                    let fm = effective_magnet(s, d.magnet.clone())
+                    s.downloads[i].status = DL_QUEUED
+                    s.downloads[i].gid = "".clone()
+                    s.downloads[i].error = "".clone()
+                    s.downloads[i].speed = 0u64
+                    s.downloads[i].peers = 0u64
+                    s.downloads[i].eta = 0u64
+                    let _ = eng_sink.try_send(EngineReq.Retry { id: d.id.clone(), magnet: fm, dir: d.dir.clone() })
+                    set_notice(mut s, "Retrying: ${truncate(clean_text(d.name.clone()), 44u64)}", 2u64)
+                    persist_state(s)
+                }
+            }
+        }
+        Msg.OpenDownloadFolder(i) => {
+            if i < s.downloads.len() {
+                let dir = s.downloads[i].dir.clone()
+                match reveal_dir(dir) {
+                    .Ok(_) => (),
+                    .Err(e) => set_notice(mut s, "Could not open folder: ${truncate(e, 60u64)}", 3u64),
+                }
+            }
+        }
+        Msg.OpenHistoryFolder(i) => {
+            if i < s.history.len() {
+                let dir = s.history[i].dir.clone()
+                match reveal_dir(dir) {
+                    .Ok(_) => (),
+                    .Err(e) => set_notice(mut s, "Could not open folder: ${truncate(e, 60u64)}", 3u64),
+                }
+            }
+        }
+        Msg.ToggleSeed(i) => {
+            if i < s.history.len() {
+                let h = s.history[i].clone()
+                if h.seed_status == SEED_ACTIVE {
+                    s.history[i].seed_status = SEED_PAUSED
+                    s.history[i].seed_enabled = false
+                    s.history[i].upload_speed = 0u64
+                    let _ = eng_sink.try_send(EngineReq.SeedPause { id: h.id.clone() })
+                    set_notice(mut s, "Seeding paused: ${truncate(clean_text(h.name.clone()), 40u64)}", 0u64)
+                } else if h.seed_status == SEED_MISSING {
+                    set_notice(mut s, "That file isn't on disk anymore.", 3u64)
+                } else {
+                    s.history[i].seed_enabled = true
+                    s.history[i].seed_status = SEED_ACTIVE
+                    if h.gid.is_empty() {
+                        let fm = effective_magnet(s, h.magnet.clone())
+                        let _ = eng_sink.try_send(EngineReq.AddSeed { id: h.id.clone(), magnet: fm, dir: h.dir.clone() })
+                    } else {
+                        let _ = eng_sink.try_send(EngineReq.SeedResume { id: h.id.clone() })
+                    }
+                    set_notice(mut s, "Seeding resumed: ${truncate(clean_text(h.name.clone()), 40u64)}", 1u64)
+                }
+                recompute_seed_totals(mut s)
+                persist_state(s)
+            }
+        }
+        Msg.StopSeed(i) | Msg.ForgetHistory(i) => {
+            if i < s.history.len() {
+                let id = s.history[i].id.clone()
+                let nm = s.history[i].name.clone()
+                let _ = eng_sink.try_send(EngineReq.ForgetSeed { id })
+                remove_history_at(mut s, i)
+                recompute_seed_totals(mut s)
+                set_notice(mut s, "Removed from seeding: ${truncate(clean_text(nm), 40u64)}", 0u64)
+                persist_state(s)
+            }
+        }
+        Msg.Redownload(i) => {
+            if i < s.history.len() {
+                let h = s.history[i].clone()
+                let dir = s.config.download_dir.clone()
+                if queue_download(mut s, h.id.clone(), h.name.clone(), h.magnet.clone(), h.source.clone(), dir, eng_sink) {
+                    s.screen = CAT_DOWNLOADS
+                }
+            }
+        }
+        Msg.ClearHistory => {
+            for h in s.history.clone() {
+                let _ = eng_sink.try_send(EngineReq.ForgetSeed { id: h.id.clone() })
+            }
+            s.history = []
+            recompute_seed_totals(mut s)
+            persist_state(s)
+            set_notice(mut s, "Download history cleared.", 0u64)
+        }
+        Msg.SettingsDirChanged(text) => {
+            s.settings_dir = text
+        }
+        Msg.SettingsTrackersChanged(text) => {
+            s.settings_trackers = text
+        }
+        Msg.SettingsBrowseDir => {
+            match pick_folder_dialog(s.settings_dir.clone()) {
+                .Some(path) => {
+                    s.settings_dir = path
+                    set_notice(mut s, "Folder selected. Press Save folder to apply it.", 2u64)
+                }
+                .None => (),
+            }
+        }
+        Msg.SettingsSaveDir => {
+            let dir = normalize_dir_input(s.settings_dir.clone())
+            if dir.is_empty() {
+                set_notice(mut s, "Enter a download folder first.", 3u64)
+            } else {
+                match (try std.sys.Fs.make_dir_all(dir.clone())) {
+                    .Ok(_) => {
+                        s.config.download_dir = dir.clone()
+                        s.settings_dir = dir.clone()
+                        let saved = save_config(s.config.clone())
+                        if saved { set_notice(mut s, "Download folder saved: ${truncate(dir, 56u64)}", 1u64) }
+                        else { set_notice(mut s, "Could not write config.json.", 3u64) }
+                    }
+                    .Err(e) => set_notice(mut s, "Couldn't use folder: ${truncate(std.text.show(e), 56u64)}", 3u64),
+                }
+            }
+        }
+        Msg.SettingsSaveTrackers => {
+            let list = parse_trackers(s.settings_trackers.clone())
+            let n = list.len()
+            s.config.trackers = list.clone()
+            s.settings_trackers = join_trackers(list)
+            let saved = save_config(s.config.clone())
+            if saved {
+                if n == 0u64 { set_notice(mut s, "Extra trackers cleared.", 1u64) }
+                else { set_notice(mut s, "Saved ${n} extra trackers.", 1u64) }
+            } else {
+                set_notice(mut s, "Could not write config.json.", 3u64)
+            }
+        }
+        Msg.OpenSettingsFolder => {
+            let dir = s.config.download_dir.clone()
+            match reveal_dir(dir) {
+                .Ok(_) => (),
+                .Err(e) => set_notice(mut s, "Could not open folder: ${truncate(e, 60u64)}", 3u64),
+            }
+        }
+        Msg.OpenDataFolder => {
+            let dir = data_dir()
+            match reveal_dir(dir) {
+                .Ok(_) => (),
+                .Err(e) => set_notice(mut s, "Could not open folder: ${truncate(e, 60u64)}", 3u64),
+            }
+        }
+        Msg.DismissNotice => {
+            s.notice = "".clone()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let net_cfg = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+    provide {
+        ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
+        ClipboardSys,
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.Client.Reactor(net_cfg),
+    } {
+        let exe_path = if std.os.args().len() > 0u64 { std.os.args()[0u64].clone() } else { "".clone() }
+        let exe_dir = exe_dir_of(exe_path)
+        let state = new_state()
+        let dl_dir = state.config.download_dir.clone()
+        match (try std.sys.Fs.make_dir_all(dl_dir.clone())) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+
+        let net_ch = std.sync.Channel.new<NetReq>(64u64)
+        let net_sink = net_ch.sink()
+        let eng_ch = std.sync.Channel.new<EngineReq>(128u64)
+        let eng_sink = eng_ch.sink()
+        let thumb_ch = std.sync.Channel.new<ThumbReq>(64u64)
+        let thumb_sink = thumb_ch.sink()
+        let evt_ch = std.sync.Channel.unbounded<AppEvent>()
+        let evt_sink = evt_ch.sink()
+
+        let code = scope {
+            let net_task = fork {
+                let ws = evt_sink.share()
+                net_worker(net_ch, ws)
+                0u8
+            }
+            let eng_task = fork {
+                let ws = evt_sink.share()
+                engine_worker(eng_ch, ws, dl_dir.clone(), exe_dir.clone())
+                0u8
+            }
+            let thumb_task = fork {
+                let ws = evt_sink.share()
+                thumb_worker(thumb_ch, ws)
+                0u8
+            }
+
+            // Resume the previous session's queue and seeds.
+            for i in 0..state.downloads.len() {
+                if state.downloads[i].status != DL_FAILED {
+                    let id = state.downloads[i].id.clone()
+                    let fm = effective_magnet(state, state.downloads[i].magnet.clone())
+                    let dir = state.downloads[i].dir.clone()
+                    state.downloads[i].gid = "".clone()
+                    state.downloads[i].status = DL_QUEUED
+                    state.downloads[i].speed = 0u64
+                    state.downloads[i].peers = 0u64
+                    let _ = eng_sink.try_send(EngineReq.Add { id, magnet: fm, dir })
+                }
+            }
+            // Open on the curated library, just like pressing Enter on an empty search in torlink.
+            start_search(mut state, net_sink, "".clone())
+
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer r.close()
+            let alive = true
+            while alive {
+                alive = r.next(
+                    mut state,
+                    |_s, mut sh| {
+                        sh.window_with(ui.app.MAIN, "Torlink - Native Torrent Finder", ui.app.WindowSpec {
+                            kind: .Standard {
+                                initial_size: ui.Size { w: 1080.0, h: 600.0 },
+                                initial_origin: .Some(ui.app.Point { x: 40.0, y: 24.0 }),
+                            },
+                        })
+                        sh.every("tick", std.time.millis(100i64), .Tick)
+                    },
+                    |_wid, s, mut v| { draw_app(s, mut v) },
+                    |mut s, move msg, mut cmds| {
+                        handle_msg(mut s, move msg, mut cmds, net_sink, eng_sink, thumb_sink, evt_ch)
+                    },
+                )
+                flush_thumb_work(mut state, mut r)
+            }
+            persist_state(state)
+
+            let _ = eng_sink.try_send(EngineReq.Shutdown)
+            std.sync.Sink.close(eng_sink)
+            std.sync.Sink.release(move eng_sink)
+            let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move eng_task)
+            let _ = net_sink.try_send(NetReq.Shutdown)
+            std.sync.Sink.close(net_sink)
+            std.sync.Sink.release(move net_sink)
+            let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move net_task)
+            let _ = thumb_sink.try_send(ThumbReq.Shutdown)
+            std.sync.Sink.close(thumb_sink)
+            std.sync.Sink.release(move thumb_sink)
+            let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move thumb_task)
+            std.sync.Channel.release(move eng_ch)
+            std.sync.Channel.release(move net_ch)
+            std.sync.Channel.release(move thumb_ch)
+            0u8
+        }
+
+        std.sync.Sink.close(evt_sink)
+        std.sync.Sink.release(move evt_sink)
+        std.sync.Channel.release(move evt_ch)
+        code
+    }
+}

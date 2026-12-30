@@ -1,0 +1,732 @@
+/// Built-in torrent indexers (HTTP + JSON/RSS parsing) for Torlink Desktop.
+namespace torlink
+
+pub const USER_AGENT: str = "torlink (+https://www.npmjs.com/package/torlnk)"
+
+fn http_error_text(e: http.ClientError) -> str {
+    match e {
+        .Response { status, .. } => "HTTP $status",
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => "timed out",
+            .Dns { .. } => "DNS lookup failed",
+            .Connect { .. } => "connection failed",
+            .Tls { .. } => "TLS failed",
+            .Insecure => "HTTP not allowed",
+            .PrivateAddress { .. } => "private address blocked",
+            .BodyRead { .. } => "body read failed",
+            .Transport { .. } => "transport error",
+            _ => "network error",
+        },
+    }
+}
+
+pub fn http_get_text(url: str) -> Result<str, str> needs { http.Client } {
+    let raw_req = http.ClientRequest.get(url)
+    let hdr_req = match (try raw_req.with_header("User-Agent", USER_AGENT)) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header"),
+    }
+    let req = hdr_req
+        .with_timeout(http.ClientTimeout { total_ms: 15_000u64, connect_ms: 8_000u64, headers_ms: 12_000u64, idle_ms: 12_000u64 })
+        .with_max_response_bytes(8u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("HTTP ${resp.status}")
+    }
+    match (try resp.text()) {
+        .Ok(t) => .Ok(t),
+        .Err(e) => .Err(http_error_text(e)),
+    }
+}
+
+fn json_decode<T: std.Json>(text: str) -> Result<T, str> {
+    match (try std.json.decode<T>(text)) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid JSON response"),
+    }
+}
+
+// ---------------- YTS ----------------
+
+@derive(std.Json)
+struct YtsTorrent {
+    hash: str = "",
+    quality: str = "",
+    type: str = "",
+    size_bytes: u64 = 0u64,
+    seeds: u64 = 0u64,
+    peers: u64 = 0u64,
+}
+
+@derive(std.Json)
+struct YtsMovie {
+    title_long: str = "",
+    title: str = "",
+    small_cover_image: str = "",
+    medium_cover_image: str = "",
+    large_cover_image: str = "",
+    torrents: Vec<YtsTorrent> = [],
+}
+
+@derive(std.Json)
+struct YtsData {
+    movies: Vec<YtsMovie> = [],
+}
+
+@derive(std.Json)
+struct YtsResponse {
+    data: YtsData = YtsData {},
+}
+
+fn fetch_yts(query: str) -> Result<Vec<TorrentResult>, str> needs { http.Client } {
+    let q = query.trim()
+    let tail = if q.is_empty() {
+        "limit=50&sort_by=date_added".clone()
+    } else {
+        "limit=50&query_term=${url_encode(q)}".clone()
+    }
+    let hosts = ["yts.rs", "yts.am", "yts.mx"]
+    let text = ""
+    let last_err = "YTS unreachable".clone()
+    let got = false
+    for host in hosts {
+        let url = "https://${host}/api/v2/list_movies.json?${tail}"
+        match http_get_text(url) {
+            .Ok(t) => { text = t; got = true; break }
+            .Err(e) => { last_err = e }
+        }
+    }
+    if !got { return .Err(last_err) }
+    let parsed: YtsResponse = match json_decode<YtsResponse>(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out: Vec<TorrentResult> = []
+    for m in parsed.data.movies {
+        let base = if !m.title_long.is_empty() { m.title_long.clone() }
+            else if !m.title.is_empty() { m.title.clone() }
+            else { "Unknown".clone() }
+        for t in m.torrents {
+            if t.hash.is_empty() { continue }
+            let hash = normalize_hash(t.hash.clone())
+            if hash.len() != 40u64 { continue }
+            let tag = if !t.quality.is_empty() && !t.type.is_empty() {
+                "${t.quality} ${t.type}".clone()
+            } else if !t.quality.is_empty() { t.quality.clone() }
+            else if !t.type.is_empty() { t.type.clone() }
+            else { "".clone() }
+            let name = if tag.is_empty() { base.clone() } else { "${base} [${tag}]".clone() }
+            let cover = if !m.medium_cover_image.is_empty() { m.medium_cover_image.clone() }
+                else if !m.large_cover_image.is_empty() { m.large_cover_image.clone() }
+                else { m.small_cover_image.clone() }
+            out.push(TorrentResult {
+                info_hash: hash.clone(),
+                name: name.clone(),
+                size_bytes: t.size_bytes,
+                seeders: t.seeds,
+                leechers: t.peers,
+                source: "yts".clone(),
+                magnet: build_magnet(hash, name, []),
+                groups: GROUP_MOVIES,
+                reports_health: true,
+                poster_url: cover.clone(),
+            })
+        }
+    }
+    .Ok(out)
+}
+
+// ---------------- The Pirate Bay (apibay) ----------------
+
+@derive(std.Json)
+struct ApibayItem {
+    id: str = "",
+    name: str = "",
+    info_hash: str = "",
+    seeders: str = "",
+    leechers: str = "",
+    num_files: str = "",
+    size: str = "",
+    added: str = "",
+    category: str = "",
+}
+
+fn is_zero_hash(h: str) -> bool {
+    if h.len() != 40u64 { return true }
+    for i in 0..40u64 {
+        if h.byte(i) != '0' { return false }
+    }
+    true
+}
+
+fn apibay_to_results(items: Vec<ApibayItem>, source_id: str, groups: u64) -> Vec<TorrentResult> {
+    let out: Vec<TorrentResult> = []
+    for it in items {
+        if it.id == "0" { continue }
+        let hash = normalize_hash(it.info_hash.clone())
+        if hash.len() != 40u64 || is_zero_hash(hash.clone()) { continue }
+        let name = if it.name.is_empty() { "Unknown".clone() } else { clean_text(it.name.clone()) }
+        out.push(TorrentResult {
+            info_hash: hash.clone(),
+            name: name.clone(),
+            size_bytes: parse_u64_loose(it.size.clone()),
+            seeders: parse_u64_loose(it.seeders.clone()),
+            leechers: parse_u64_loose(it.leechers.clone()),
+            num_files: parse_u64_loose(it.num_files.clone()),
+            source: source_id.clone(),
+            magnet: build_magnet(hash, name, []),
+            added: parse_u64_loose(it.added.clone()),
+            groups,
+            reports_health: true,
+        })
+    }
+    out
+}
+
+fn cur_any_str(c: std.json.Cursor, key: str) -> str {
+    let fc = match (try c.get_field(key)) {
+        .Ok(.Some(v)) => v,
+        _ => return "".clone(),
+    }
+    let kind = match (try fc.kind()) {
+        .Ok(k) => k,
+        .Err(_) => return "".clone(),
+    }
+    match kind {
+        std.json.Kind.Str => match (try fc.as_str()) {
+            .Ok(v) => v,
+            .Err(_) => "".clone(),
+        },
+        std.json.Kind.Number => match (try fc.as_u64()) {
+            .Ok(n) => "${n}".clone(),
+            .Err(_) => match (try fc.as_f64()) {
+                .Ok(n) => "${n}".clone(),
+                .Err(_) => "".clone(),
+            },
+        },
+        _ => "".clone(),
+    }
+}
+
+fn parse_apibay_items(text: str) -> Result<Vec<ApibayItem>, str> {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw)
+    let out: Vec<ApibayItem> = []
+    loop {
+        let el = match (try root.next_elem()) {
+            .Ok(.Some(v)) => v,
+            .Err(_) => return .Err("invalid JSON response".clone()),
+            .Ok(.None) => break,
+        }
+        out.push(ApibayItem {
+            id: cur_any_str(el, "id"),
+            name: cur_any_str(el, "name"),
+            info_hash: cur_any_str(el, "info_hash"),
+            seeders: cur_any_str(el, "seeders"),
+            leechers: cur_any_str(el, "leechers"),
+            num_files: cur_any_str(el, "num_files"),
+            size: cur_any_str(el, "size"),
+            added: cur_any_str(el, "added"),
+            category: cur_any_str(el, "category"),
+        })
+    }
+    .Ok(out)
+}
+
+fn tpb_fetch_items(url: str) -> Result<Vec<ApibayItem>, str> needs { http.Client } {
+    let text = match http_get_text(url) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    parse_apibay_items(text)
+}
+
+fn fetch_tpb(query: str, want_movies: bool) -> Result<Vec<TorrentResult>, str> needs { http.Client } {
+    let q = query.trim()
+    let api = "https://apibay.org"
+    let source_id = if want_movies { "tpb-movies".clone() } else { "tpb-tv".clone() }
+    let groups = if want_movies { GROUP_MOVIES } else { GROUP_TV }
+    let items: Vec<ApibayItem> = []
+    if q.is_empty() {
+        let url = if want_movies {
+            "${api}/precompiled/data_top100_207.json".clone()
+        } else {
+            "${api}/precompiled/data_top100_208.json".clone()
+        }
+        items = match tpb_fetch_items(url) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        let url = "${api}/q.php?q=${url_encode(q)}"
+        items = match tpb_fetch_items(url) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if items.len() == 1u64 && items[0u64].id == "0" {
+            let alt = "${api}/q.php?q=${url_encode(q)}&cat=0"
+            items = match tpb_fetch_items(alt) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    let filtered: Vec<ApibayItem> = []
+    for it in items {
+        if q.is_empty() { filtered.push(it.clone()); continue }
+        let cat = parse_u64_loose(it.category.clone())
+        let ok = if want_movies {
+            cat == 201u64 || cat == 202u64 || cat == 207u64 || cat == 209u64
+        } else {
+            cat == 205u64 || cat == 208u64
+        }
+        if ok { filtered.push(it.clone()) }
+    }
+    .Ok(apibay_to_results(filtered, source_id, groups))
+}
+
+// ---------------- EZTV ----------------
+
+@derive(std.Json)
+struct EztvTorrent {
+    hash: str = "",
+    magnet_url: str = "",
+    title: str = "",
+    filename: str = "",
+    imdb_id: str = "",
+    seeds: u64 = 0u64,
+    peers: u64 = 0u64,
+    size_bytes: str = "",
+    date_released_unix: u64 = 0u64,
+}
+
+@derive(std.Json)
+struct EztvResponse {
+    torrents: Vec<EztvTorrent> = [],
+}
+
+fn eztv_page(query: str, page: u64, imdb: str) -> Result<Vec<EztvTorrent>, str> needs { http.Client } {
+    let url = "https://eztvx.to/api/get-torrents?limit=100&page=${page}"
+    let full = if imdb.is_empty() { url } else { "${url}&imdb_id=${url_encode(imdb)}" }
+    let text = match http_get_text(full) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let parsed: EztvResponse = match json_decode<EztvResponse>(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(parsed.torrents)
+}
+
+fn eztv_name_matches(t: EztvTorrent, tokens: Vec<str>) -> bool {
+    let hay = std.text.ascii_lower_str("${t.title} ${t.filename}".clone())
+    for tok in tokens {
+        if !tok.is_empty() && !hay.contains(tok.clone()) { return false }
+    }
+    true
+}
+
+fn eztv_to_results(rows: Vec<EztvTorrent>) -> Vec<TorrentResult> {
+    let out: Vec<TorrentResult> = []
+    for t in rows {
+        let hash = normalize_hash(t.hash.clone())
+        if hash.len() != 40u64 { continue }
+        let title = if !t.title.is_empty() { t.title.clone() } else { t.filename.clone() }
+        let name = if title.is_empty() { hash.clone() } else { clean_text(title) }
+        let magnet = if t.magnet_url.is_empty() { build_magnet(hash.clone(), name.clone(), []) } else { t.magnet_url.clone() }
+        let dup = false
+        for r in out {
+            if r.info_hash == hash { dup = true; break }
+        }
+        if dup { continue }
+        out.push(TorrentResult {
+            info_hash: hash,
+            name,
+            size_bytes: parse_u64_loose(t.size_bytes.clone()),
+            seeders: t.seeds,
+            leechers: t.peers,
+            source: "eztv".clone(),
+            magnet,
+            added: t.date_released_unix,
+            groups: GROUP_TV,
+            reports_health: true,
+        })
+    }
+    out
+}
+
+fn fetch_eztv(query: str) -> Result<Vec<TorrentResult>, str> needs { http.Client } {
+    let q = query.trim()
+    if q.is_empty() {
+        let rows = match eztv_page("", 1u64, "") {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(eztv_to_results(rows))
+    }
+    let tokens = std.text.ascii_lower_str(q.clone()).split_whitespace()
+    let rows: Vec<EztvTorrent> = []
+    let first_ok = false
+    let last_err = "EZTV unreachable".clone()
+    for p in 1..=4u64 {
+        match eztv_page(q, p, "") {
+            .Ok(list) => {
+                first_ok = true
+                for t in list { rows.push(t.clone()) }
+            }
+            .Err(e) => { last_err = e }
+        }
+    }
+    if !first_ok { return .Err(last_err) }
+    let hits: Vec<EztvTorrent> = []
+    for t in rows {
+        if eztv_name_matches(t.clone(), tokens.clone()) { hits.push(t.clone()) }
+    }
+    // Ask for the full catalogue of up to two matching shows.
+    let imdbs: Vec<str> = []
+    for t in hits {
+        let id = t.imdb_id.trim().clone()
+        if !id.is_empty() && id != "0" && !imdbs.contains(id) {
+            imdbs.push(id)
+            if imdbs.len() >= 2u64 { break }
+        }
+    }
+    let combined: Vec<EztvTorrent> = []
+    for t in hits { combined.push(t.clone()) }
+    for id in imdbs {
+        match eztv_page("", 1u64, id) {
+            .Ok(list) => {
+                for t in list {
+                    if eztv_name_matches(t.clone(), tokens.clone()) { combined.push(t.clone()) }
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    .Ok(eztv_to_results(combined))
+}
+
+// ---------------- SubsPlease ----------------
+
+fn cur_str(c: std.json.Cursor, key: str) -> str {
+    match (try c.opt_str(key)) {
+        .Ok(.Some(v)) => v,
+        _ => "".clone(),
+    }
+}
+
+fn xl_from_magnet(magnet: str) -> u64 {
+    match (try magnet.find("xl=")) {
+        .Ok(at) => parse_u64_loose(magnet[at + 3u64..magnet.len()].clone()),
+        .Err(_) => 0u64,
+    }
+}
+
+fn subsplease_pick(downloads: std.json.Cursor) -> (str, str, u64) {
+    let best_magnet = "".clone()
+    let best_res = "".clone()
+    let best_score: u64 = 0u64
+    let cur = downloads
+    loop {
+        let el = match (try cur.next_elem()) {
+            .Ok(.Some(v)) => v,
+            _ => break,
+        }
+        let magnet = cur_str(el, "magnet")
+        if magnet.is_empty() { continue }
+        let res = cur_str(el, "res")
+        let score: u64 = if res == "1080" { 4u64 } else if res == "720" { 3u64 } else if res == "480" { 2u64 } else { 1u64 }
+        if score > best_score {
+            best_score = score
+            best_magnet = magnet
+            best_res = res
+        }
+    }
+    (best_magnet, best_res, xl_from_magnet(best_magnet.clone()))
+}
+
+fn fetch_subsplease(query: str) -> Result<Vec<TorrentResult>, str> needs { http.Client } {
+    let q = query.trim()
+    let url = if q.is_empty() {
+        "https://subsplease.org/api/?tz=UTC&f=latest".clone()
+    } else {
+        "https://subsplease.org/api/?tz=UTC&f=search&s=${url_encode(q)}".clone()
+    }
+    let text = match http_get_text(url) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw)
+    let out: Vec<TorrentResult> = []
+    loop {
+        let f = match (try root.next_field()) {
+            .Ok(.Some(v)) => v,
+            _ => break,
+        }
+        let entry = f.value
+        let downloads = match (try entry.get_field("downloads")) {
+            .Ok(.Some(v)) => v,
+            _ => continue,
+        }
+        let (magnet, res, size) = subsplease_pick(downloads)
+        if magnet.is_empty() { continue }
+        let parsed = match parse_magnet(magnet.clone()) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let show = cur_str(entry, "show")
+        let episode = cur_str(entry, "episode")
+        let dt = cur_str(entry, "release_date")
+        let base_show = if show.is_empty() { "Unknown".clone() } else { clean_text(show) }
+        let ep_part = if episode.is_empty() { "".clone() } else { " - ${episode}".clone() }
+        let res_part = if res.is_empty() { "?".clone() } else { res };
+        let name = "${base_show}${ep_part} [${res_part}p]".clone()
+        out.push(TorrentResult {
+            info_hash: parsed.info_hash.clone(),
+            name,
+            size_bytes: size,
+            source: "subsplease".clone(),
+            magnet: magnet.clone(),
+            added: parse_unix_seconds(dt),
+            groups: GROUP_ANIME,
+            reports_health: false,
+        })
+    }
+    .Ok(out)
+}
+
+// ---------------- Nyaa ----------------
+
+fn fetch_nyaa(query: str) -> Result<Vec<TorrentResult>, str> needs { http.Client } {
+    let url = "https://nyaa.si/?page=rss&q=${url_encode(query.trim())}&c=0_0&f=0"
+    let text = match http_get_text(url) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let out: Vec<TorrentResult> = []
+    let parts = text.split("<item>")
+    for i in 1..parts.len() {
+        let item = parts[i].clone()
+        let hash = normalize_hash(rss_tag(item.clone(), "nyaa:infoHash"))
+        if hash.len() != 40u64 { continue }
+        let raw_name = decode_entities(rss_tag(item.clone(), "title"))
+        let name = clean_text(raw_name)
+        let size = parse_size(rss_tag(item.clone(), "nyaa:size"))
+        let seeds = parse_u64_loose(rss_tag(item.clone(), "nyaa:seeders"))
+        let leech = parse_u64_loose(rss_tag(item.clone(), "nyaa:leechers"))
+        let added = parse_unix_seconds(rss_tag(item.clone(), "pubDate"))
+        out.push(TorrentResult {
+            info_hash: hash.clone(),
+            name: name.clone(),
+            size_bytes: size,
+            seeders: seeds,
+            leechers: leech,
+            source: "nyaa".clone(),
+            magnet: build_magnet(hash, name, []),
+            added,
+            groups: GROUP_ANIME,
+            reports_health: true,
+        })
+    }
+    .Ok(out)
+}
+
+// ---------------- WordPress RSS feeds (FitGirl) ----------------
+
+fn rss_magnet(item: str) -> str {
+    let at = match (try item.find("magnet:?xt=urn:btih:")) {
+        .Ok(v) => v,
+        .Err(_) => return "".clone(),
+    }
+    let e = at
+    while e < item.len() {
+        let b = item.byte(e)
+        if b == '"' || b == '\'' || b == '<' || b == ' ' || b == '\n' { break }
+        e += 1u64
+    }
+    if e <= at { return "".clone() }
+    decode_entities(item[at..e].clone())
+}
+
+fn parse_feed_magnets(xml: str, source_id: str, groups: u64, reports_health: bool) -> Vec<TorrentResult> {
+    let out: Vec<TorrentResult> = []
+    let parts = xml.split("<item>")
+    for i in 1..parts.len() {
+        let item = parts[i].clone()
+        let magnet = rss_magnet(item.clone())
+        if magnet.is_empty() { continue }
+        let parsed = match parse_magnet(magnet.clone()) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let raw_title = rss_tag(item.clone(), "title")
+        let title = if raw_title.is_empty() { parsed.name.clone() } else { decode_entities(raw_title) }
+        let name = clean_text(title)
+        let added = parse_unix_seconds(rss_tag(item.clone(), "pubDate"))
+        let dup = false
+        for r in out {
+            if r.info_hash == parsed.info_hash { dup = true; break }
+        }
+        if dup { continue }
+        out.push(TorrentResult {
+            info_hash: parsed.info_hash.clone(),
+            name,
+            source: source_id.clone(),
+            magnet,
+            added,
+            groups,
+            reports_health,
+        })
+    }
+    out
+}
+
+fn fetch_fitgirl(query: str) -> Result<Vec<TorrentResult>, str> needs { http.Client } {
+    let q = query.trim()
+    let base = "https://fitgirl-repacks.site"
+    let first_url = if q.is_empty() {
+        "${base}/feed/".clone()
+    } else {
+        "${base}/?s=${url_encode(q)}&feed=rss2&orderby=relevance".clone()
+    }
+    let first = match http_get_text(first_url) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let out = parse_feed_magnets(first.clone(), "fitgirl".clone(), GROUP_GAMES, false)
+    let count = first.split("<item>").len() - 1u64
+    if count < 10u64 { return .Ok(out) }
+    for page in 2..=3u64 {
+        let url = if q.is_empty() {
+            "${base}/feed/?paged=${page}".clone()
+        } else {
+            "${base}/?s=${url_encode(q)}&feed=rss2&orderby=relevance&paged=${page}".clone()
+        }
+        match http_get_text(url) {
+            .Ok(xml) => {
+                let more = parse_feed_magnets(xml, "fitgirl".clone(), GROUP_GAMES, false)
+                for r in more {
+                    let dup = false
+                    for e in out {
+                        if e.info_hash == r.info_hash { dup = true; break }
+                    }
+                    if !dup { out.push(r.clone()) }
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    .Ok(out)
+}
+
+// ---------------- BitTorrented ----------------
+
+@derive(std.Json)
+struct BtResult {
+    torrent_infohash: str = "",
+    torrent_name: str = "",
+    torrent_total_size: u64 = 0u64,
+    torrent_seeders: u64 = 0u64,
+    torrent_leechers: u64 = 0u64,
+    torrent_file_count: u64 = 0u64,
+    torrent_created_at: str = "",
+}
+
+@derive(std.Json)
+struct BtResponse {
+    results: Vec<BtResult> = [],
+}
+
+fn fetch_bittorrented(query: str) -> Result<Vec<TorrentResult>, str> needs { http.Client } {
+    let q = query.trim()
+    if q.len() < 3u64 { return .Ok([]) }
+    let url = "https://bittorrented.com/api/search/torrents?q=${url_encode(q)}&type=video&limit=50&sortBy=seeders&sortOrder=desc"
+    let text = match http_get_text(url) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let parsed: BtResponse = match json_decode<BtResponse>(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let out: Vec<TorrentResult> = []
+    for r in parsed.results {
+        let hash = normalize_hash(r.torrent_infohash.clone())
+        if hash.len() != 40u64 { continue }
+        let name = if r.torrent_name.is_empty() { hash.clone() } else { clean_text(r.torrent_name) }
+        out.push(TorrentResult {
+            info_hash: hash.clone(),
+            name: name.clone(),
+            size_bytes: r.torrent_total_size,
+            seeders: r.torrent_seeders,
+            leechers: r.torrent_leechers,
+            num_files: r.torrent_file_count,
+            source: "bittorrented".clone(),
+            magnet: build_magnet(hash, name, []),
+            groups: GROUP_MOVIES | GROUP_TV,
+            reports_health: true,
+        })
+    }
+    .Ok(out)
+}
+
+// ---------------- Dispatch ----------------
+
+pub fn fetch_source(idx: u64, query: str) -> Result<Vec<TorrentResult>, str> needs { http.Client } {
+    match idx {
+        SRC_FITGIRL => fetch_fitgirl(query),
+        SRC_YTS => fetch_yts(query),
+        SRC_EZTV => fetch_eztv(query),
+        SRC_NYAA => fetch_nyaa(query),
+        SRC_SUBSPLEASE => fetch_subsplease(query),
+        SRC_TPB_MOVIES => fetch_tpb(query, true),
+        SRC_TPB_TV => fetch_tpb(query, false),
+        SRC_BITTORRENTED => fetch_bittorrented(query),
+        _ => .Ok([]),
+    }
+}
+
+pub fn fetch_custom_feed(name: str, url_template: str, groups: u64, query: str) -> Result<Vec<TorrentResult>, str> needs { http.Client } {
+    let url = replace_all(url_template, "{query}", url_encode(query.trim()))
+    let text = match http_get_text(url) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let source = "custom:${name}".clone()
+    .Ok(parse_feed_magnets(text, source, groups, false))
+}
+
+test "apibay mapping drops sentinel and zero hashes" {
+    let items = [
+        ApibayItem { id: "0", info_hash: "", name: "No results returned", seeders: "0", leechers: "0", size: "0", added: "0", category: "0" },
+        ApibayItem { id: "42", name: "Example Movie 1080p", info_hash: "AABBCCDDEEFF00112233445566778899AABBCCDD", seeders: "12", leechers: "3", num_files: "2", size: "123456", added: "1700000000", category: "207" },
+    ].to_vec()
+    let res = apibay_to_results(items, "tpb-movies".clone(), GROUP_MOVIES)
+    assert res.len() == 1u64
+    assert res[0u64].info_hash == "aabbccddeeff00112233445566778899aabbccdd"
+    assert res[0u64].seeders == 12u64
+    assert res[0u64].size_bytes == 123456u64
+}
+
+test "nyaa rss fields use seeds and size" {
+    let xml = "<rss><item><title>Show 01 [1080p]</title><pubDate>Tue, 29 Dec 2026 20:10:20 -0000</pubDate><nyaa:seeders>259</nyaa:seeders><nyaa:leechers>4</nyaa:leechers><nyaa:infoHash>6987d5d990a17ae90c4596ec6ce1480a3fb3af6d</nyaa:infoHash><nyaa:size>1.4 GiB</nyaa:size></item></rss>"
+    let parts = xml.split("<item>")
+    assert parts.len() == 2u64
+    let item = parts[1u64].clone()
+    assert rss_tag(item.clone(), "nyaa:seeders") == "259"
+    assert rss_tag(item.clone(), "nyaa:size") == "1.4 GiB"
+    assert normalize_hash(rss_tag(item, "nyaa:infoHash")) == "6987d5d990a17ae90c4596ec6ce1480a3fb3af6d"
+}
+
+test "rss magnet extraction decodes entities" {
+    let xml = "<rss><item><title>Game &amp; Stuff</title><pubDate>Mon, 28 Dec 2026 10:00:00 +0000</pubDate><content><a href=\"magnet:?xt=urn:btih:AABBCCDDEEFF00112233445566778899AABBCCDD&amp;dn=Game\">magnet</a></content></item></rss>"
+    let res = parse_feed_magnets(xml, "fitgirl".clone(), GROUP_GAMES, false)
+    assert res.len() == 1u64
+    assert res[0u64].info_hash == "aabbccddeeff00112233445566778899aabbccdd"
+    assert res[0u64].name == "Game & Stuff"
+}

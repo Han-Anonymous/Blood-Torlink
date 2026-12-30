@@ -1,0 +1,243 @@
+/// Local configuration and download-history persistence (compatible with Torlink's config.json).
+namespace torlink
+
+@derive(std.Json, Eq, Show)
+pub struct IndexerCfg {
+    pub name: str,
+    pub url: str,
+    pub categories: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub download_dir: str = "",
+    pub trackers: Vec<str> = [],
+    pub indexers: Vec<IndexerCfg> = [],
+}
+
+pub fn local_app_data() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(v) => v,
+        .None => ".".clone(),
+    }
+}
+
+pub fn user_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("USERPROFILE") {
+        .Some(v) => v,
+        .None => ".".clone(),
+    }
+}
+
+pub fn config_dir() -> str needs { std.sys.Env } {
+    "${local_app_data()}\\torlink\\config"
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    "${local_app_data()}\\torlink\\data"
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    "${config_dir()}\\config.json"
+}
+
+pub fn downloads_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\downloads.json"
+}
+
+pub fn history_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\history.json"
+}
+
+pub fn default_download_dir() -> str needs { std.sys.Env } {
+    "${user_home()}\\Downloads\\torlink"
+}
+
+pub fn categories_to_groups(cats: Vec<str>) -> u64 {
+    let groups: u64 = 0u64
+    for c in cats {
+        match std.text.ascii_lower_str(c.trim().clone()) {
+            "games" => { groups = groups | GROUP_GAMES }
+            "movies" => { groups = groups | GROUP_MOVIES }
+            "tv" => { groups = groups | GROUP_TV }
+            "anime" => { groups = groups | GROUP_ANIME }
+            _ => ()
+        }
+    }
+    groups
+}
+
+pub fn custom_indexers(cfg: Config) -> Vec<CustomIndexer> {
+    let out: Vec<CustomIndexer> = []
+    for ix in cfg.indexers {
+        let name = ix.name.trim().clone()
+        let url = ix.url.trim().clone()
+        if name.is_empty() || !url.starts_with("http") || !url.contains("{query}") { continue }
+        out.push(CustomIndexer { name, url, groups: categories_to_groups(ix.categories.clone()) })
+    }
+    out
+}
+
+fn cfg_read_str(c: std.json.Cursor, key: str) -> str {
+    match (try c.opt_str(key)) {
+        .Ok(.Some(v)) => v,
+        _ => "".clone(),
+    }
+}
+
+fn cfg_read_str_array(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let arr_opt = match (try c.get_field(key)) {
+        .Ok(v) => v,
+        .Err(_) => Option<std.json.Cursor>.None,
+    }
+    if arr_opt is .Some(arr) {
+        let cur = arr
+        loop {
+            let el_opt = match (try cur.next_elem()) {
+                .Ok(v) => v,
+                .Err(_) => Option<std.json.Cursor>.None,
+            }
+            if el_opt is .Some(el) {
+                match (try el.as_str()) {
+                    .Ok(s) => { if !s.is_empty() { out.push(s) } },
+                    .Err(_) => (),
+                }
+            } else { break }
+        }
+    }
+    out
+}
+
+fn cfg_read_indexers(c: std.json.Cursor) -> Vec<IndexerCfg> {
+    let out: Vec<IndexerCfg> = []
+    let arr_opt = match (try c.get_field("indexers")) {
+        .Ok(v) => v,
+        .Err(_) => Option<std.json.Cursor>.None,
+    }
+    if arr_opt is .Some(arr) {
+        let cur = arr
+        loop {
+            let el_opt = match (try cur.next_elem()) {
+                .Ok(v) => v,
+                .Err(_) => Option<std.json.Cursor>.None,
+            }
+            if el_opt is .Some(el) {
+                out.push(IndexerCfg {
+                    name: cfg_read_str(el, "name"),
+                    url: cfg_read_str(el, "url"),
+                    categories: cfg_read_str_array(el, "categories"),
+                })
+            } else { break }
+        }
+    }
+    out
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let default_dir = default_download_dir()
+    let path = config_path()
+    let text = match read_text_opt(path) {
+        .Some(v) => v,
+        .None => return Config { download_dir: default_dir, trackers: [], indexers: [] },
+    }
+    if text.is_empty() || !text.starts_with("{") {
+        return Config { download_dir: default_dir, trackers: [], indexers: [] }
+    }
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw)
+    let dir = cfg_read_str(root, "downloadDir")
+    let download_dir = if dir.trim().is_empty() { default_dir } else { dir.trim().clone() }
+    Config {
+        download_dir,
+        trackers: cfg_read_str_array(root, "trackers"),
+        indexers: cfg_read_indexers(root),
+    }
+}
+
+pub fn config_to_json(cfg: Config) -> str {
+    let out = "{\"downloadDir\":${jstr(cfg.download_dir)},\"trackers\":["
+    for i in 0..cfg.trackers.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(jstr(cfg.trackers[i].clone()))
+    }
+    out.push("],\"indexers\":[")
+    for i in 0..cfg.indexers.len() {
+        if i > 0u64 { out.push(",") }
+        let ix = cfg.indexers[i].clone()
+        out.push("{\"name\":${jstr(ix.name)},\"url\":${jstr(ix.url)},\"categories\":[")
+        for k in 0..ix.categories.len() {
+            if k > 0u64 { out.push(",") }
+            out.push(jstr(ix.categories[k].clone()))
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn save_config(cfg: Config) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(config_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    match (try std.sys.write_text(config_path(), config_to_json(cfg))) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn load_downloads() -> Vec<DownloadItem> needs { std.sys.Env, std.sys.Fs } {
+    let text = match read_text_opt(downloads_path()) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    match (try std.json.decode<Vec<DownloadItem>>(text)) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+pub fn save_downloads(items: Vec<DownloadItem>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let text = std.json.encode<Vec<DownloadItem>>(items)
+    match (try std.sys.write_text(downloads_path(), text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn load_history() -> Vec<HistoryItem> needs { std.sys.Env, std.sys.Fs } {
+    let text = match read_text_opt(history_path()) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    match (try std.json.decode<Vec<HistoryItem>>(text)) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+pub fn save_history(items: Vec<HistoryItem>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let text = std.json.encode<Vec<HistoryItem>>(items)
+    match (try std.sys.write_text(history_path(), text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}

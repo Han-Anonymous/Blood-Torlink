@@ -1,0 +1,598 @@
+/// Application state, worker messaging and update logic for Torlink Desktop.
+namespace torlink
+
+pub extern service ClipboardSys {
+    fn set_text(text: [u8]) -> i32 = "torlink_clipboard_set"
+}
+
+pub fn copy_text(text: str) -> bool needs { ClipboardSys } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    if ClipboardSys.set_text(bytes.view_of()) == 1 { true } else { false }
+}
+
+pub enum NetReq {
+    Search { generation: u64, query: str, indexers: Vec<CustomIndexer> },
+    Shutdown,
+}
+
+pub enum Msg {
+    Tick,
+    QueryChanged(str),
+    SearchSubmit,
+    BrowseLatest,
+    PickNav(u64),
+    SelectResult(u64),
+    DownloadSelected,
+    DownloadResult(u64),
+    CopyMagnet,
+    OpenSource,
+    ToggleHideDead,
+    CycleSort,
+    RefreshSearch,
+    PauseDownload(u64),
+    ResumeDownload(u64),
+    CancelDownload(u64),
+    RetryDownload(u64),
+    OpenDownloadFolder(u64),
+    ToggleSeed(u64),
+    StopSeed(u64),
+    ForgetHistory(u64),
+    Redownload(u64),
+    OpenHistoryFolder(u64),
+    ClearHistory,
+    SettingsDirChanged(str),
+    SettingsTrackersChanged(str),
+    SettingsBrowseDir,
+    SettingsSaveDir,
+    SettingsSaveTrackers,
+    OpenSettingsFolder,
+    OpenDataFolder,
+    DismissNotice,
+}
+
+pub struct ThumbEntry {
+    pub id: str,
+    pub state: u64 = 1u64, // 1 fetching/uploading, 2 ready, 3 unavailable
+    pub image: ui.ImageId = ui.ImageId.none(),
+}
+
+pub struct ThumbUpload {
+    pub id: str,
+    pub w: u64 = 0u64,
+    pub h: u64 = 0u64,
+    pub pixels: Vec<u8> = [],
+}
+
+pub struct AppState {
+    pub screen: u64 = CAT_ALL,
+    pub cat: u64 = CAT_ALL,
+    pub query: str = "",
+    pub submitted: str = "",
+    pub search_gen: u64 = 0u64,
+    pub searching: bool = false,
+    pub results: Vec<TorrentResult> = [],
+    pub visible: Vec<TorrentResult> = [],
+    pub selected: u64 = 0u64,
+    pub hide_dead: bool = false,
+    pub sort_mode: u64 = 0u64,
+    pub sources: Vec<SourceInfo> = [],
+    pub progress: Vec<SourceProgress> = [],
+    pub downloads: Vec<DownloadItem> = [],
+    pub history: Vec<HistoryItem> = [],
+    pub config: Config = Config {},
+    pub notice: str = "",
+    pub notice_kind: u64 = 0u64,
+    pub engine_ready: bool = false,
+    pub engine_message: str = "starting download engine...",
+    pub ticks: u64 = 0u64,
+    pub now_secs: u64 = 0u64,
+    pub settings_dir: str = "",
+    pub settings_trackers: str = "",
+    pub custom: Vec<CustomIndexer> = [],
+    pub total_shared: u64 = 0u64,
+    pub total_up_speed: u64 = 0u64,
+    pub active_up_peers: u64 = 0u64,
+    pub cfg_path: str = "",
+    pub user_selected: bool = false,
+    pub thumbs: Vec<ThumbEntry> = [],
+    pub thumb_uploads: Vec<ThumbUpload> = [],
+    pub retired_images: Vec<ui.ImageId> = [],
+}
+
+pub fn find_thumb_index(s: AppState, id: str) -> Option<u64> {
+    for i in 0..s.thumbs.len() {
+        if s.thumbs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn thumb_ready_image(s: AppState, id: str) -> Option<ui.ImageId> {
+    for t in s.thumbs {
+        if t.id == id && t.state == 2u64 { return .Some(t.image) }
+    }
+    .None
+}
+
+pub fn can_thumb_result(r: TorrentResult) -> bool {
+    if !r.poster_url.is_empty() { return true }
+    ((r.groups & GROUP_MOVIES) != 0u64) || ((r.groups & GROUP_TV) != 0u64)
+}
+
+pub fn join_trackers(list: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..list.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(list[i].clone())
+    }
+    out
+}
+
+pub fn parse_trackers(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cleaned = raw.replace("\n", ",").replace("\r", ",").replace(";", ",").replace(" ", ",")
+    for part in cleaned.split(",") {
+        let t = part.trim().clone()
+        if t.is_empty() { continue }
+        if !out.contains(t) { out.push(t) }
+    }
+    out
+}
+
+pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
+    let cfg = load_config()
+    let downloads = load_downloads()
+    let history = load_history()
+    // Do not touch the swarm for old history entries until the user asks to resume them.
+    for i in 0..history.len() {
+        history[i].gid = "".clone()
+        history[i].seed_status = SEED_READY
+        history[i].upload_speed = 0u64
+        history[i].peers = 0u64
+    }
+    let sources = builtin_sources()
+    let custom = custom_indexers(cfg.clone())
+    let progress: Vec<SourceProgress> = []
+    let total_sources = BUILTIN_SOURCE_COUNT + custom.len()
+    for i in 0..total_sources {
+        progress.push(SourceProgress { idx: i, state: 0u64, count: 0u64, message: "".clone() })
+    }
+    let state = AppState {
+        sources,
+        progress,
+        downloads,
+        history,
+        custom,
+        settings_dir: cfg.download_dir.clone(),
+        settings_trackers: join_trackers(cfg.trackers.clone()),
+        config: cfg,
+        cfg_path: config_path(),
+    }
+    state
+}
+
+pub fn set_notice(mut s: AppState, move text: str, kind: u64) {
+    s.notice = text
+    s.notice_kind = kind
+}
+
+pub fn rebuild_visible(mut s: AppState) {
+    let prev_hash = if s.selected < s.visible.len() { s.visible[s.selected].info_hash.clone() } else { "".clone() }
+    s.visible = filter_and_sort(s.results.clone(), s.cat, s.hide_dead, "", s.sort_mode)
+    if !s.user_selected {
+        s.selected = 0u64
+        return
+    }
+    let found = false
+    for i in 0..s.visible.len() {
+        if s.visible[i].info_hash == prev_hash {
+            s.selected = i
+            found = true
+            break
+        }
+    }
+    if !found { s.selected = 0u64 }
+}
+
+pub fn selected_result(s: AppState) -> Option<TorrentResult> {
+    if s.selected < s.visible.len() {
+        .Some(s.visible[s.selected].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn active_download_count(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    for d in s.downloads {
+        if d.status != DL_FAILED { n += 1u64 }
+    }
+    n
+}
+
+pub fn active_seed_count(s: AppState) -> u64 {
+    let n: u64 = 0u64
+    for h in s.history {
+        if h.seed_status == SEED_ACTIVE {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn find_result_status(s: AppState, info_hash: str) -> u64 {
+    // 0 not added, 1 in downloads, 2 completed/seeding, 3 failed
+    for d in s.downloads {
+        if d.id == info_hash {
+            if d.status == DL_FAILED { return 3u64 }
+            return 1u64
+        }
+    }
+    for h in s.history {
+        if h.id == info_hash { return 2u64 }
+    }
+    0u64
+}
+
+pub fn append_trackers(magnet: str, extra: Vec<str>, existing: Vec<str>) -> str {
+    let out = magnet.clone()
+    let seen: Vec<str> = []
+    for t in extra.clone() { seen.push(url_encode(t.clone())) }
+    // existing trackers already in magnet may be URL-encoded differently; just append missing raw values.
+    for t in extra {
+        let enc = url_encode(t.clone())
+        if !out.contains("tr=${enc}") {
+            out.push("&tr=${enc}")
+        }
+    }
+    let _ = seen
+    let _ = existing
+    out
+}
+
+fn builtin_groups(idx: u64) -> u64 {
+    match idx {
+        SRC_FITGIRL => GROUP_GAMES,
+        SRC_YTS | SRC_TPB_MOVIES => GROUP_MOVIES,
+        SRC_EZTV | SRC_TPB_TV => GROUP_TV,
+        SRC_NYAA | SRC_SUBSPLEASE => GROUP_ANIME,
+        _ => GROUP_MOVIES | GROUP_TV,
+    }
+}
+
+fn run_builtin_task(idx: u64, query: str, generation: u64, evts: std.sync.Sink<AppEvent>) needs { http.Client } {
+    let es = evts.share()
+    let outcome = fetch_source(idx, query.clone())
+    let source_id = source_id_for(idx)
+    let label = source_label_for(idx)
+    let tag = source_tag_for(idx)
+    let groups = builtin_groups(idx)
+    let health = idx != SRC_FITGIRL && idx != SRC_SUBSPLEASE
+    match outcome {
+        .Ok(results) => {
+            let _ = es.send(AppEvent.SourceDone {
+                generation, idx, source_id, label, tag, groups,
+                reports_health: health, results, error: "".clone(),
+            })
+        }
+        .Err(error) => {
+            let _ = es.send(AppEvent.SourceDone {
+                generation, idx, source_id, label, tag, groups,
+                reports_health: health, results: [], error,
+            })
+        }
+    }
+    std.sync.Sink.release(move es)
+}
+
+fn run_custom_task(indexers: Vec<CustomIndexer>, query: str, generation: u64, evts: std.sync.Sink<AppEvent>) needs { http.Client } {
+    for k in 0..indexers.len() {
+        let es = evts.share()
+        let ix = indexers[k].clone()
+        let idx = BUILTIN_SOURCE_COUNT + k
+        let source_id = "custom:${ix.name}".clone()
+        let label = ix.name.clone()
+        let outcome = fetch_custom_feed(ix.name.clone(), ix.url.clone(), ix.groups, query.clone())
+        match outcome {
+            .Ok(results) => {
+                let _ = es.send(AppEvent.SourceDone {
+                    generation, idx, source_id, label, tag: "RSS".clone(), groups: ix.groups,
+                    reports_health: false, results, error: "".clone(),
+                })
+            }
+            .Err(error) => {
+                let _ = es.send(AppEvent.SourceDone {
+                    generation, idx, source_id, label, tag: "RSS".clone(), groups: ix.groups,
+                    reports_health: false, results: [], error,
+                })
+            }
+        }
+        std.sync.Sink.release(move es)
+    }
+}
+
+pub fn net_worker(reqs: std.sync.Channel<NetReq>, move evts: std.sync.Sink<AppEvent>) needs { http.Client, std.tasks.Tasks } {
+    defer std.sync.Sink.release(move evts)
+    let running = true
+    while running {
+        let req = match (try reqs.recv()) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        match move req {
+            NetReq.Shutdown => break,
+            NetReq.Search { generation, query, indexers } => {
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    let t0: std.tasks.Task<(), std.tasks.NoError> = fork { run_builtin_task(SRC_FITGIRL, query, generation, evts) }
+                    tasks.push_linear(move t0)
+                    let t1: std.tasks.Task<(), std.tasks.NoError> = fork { run_builtin_task(SRC_YTS, query, generation, evts) }
+                    tasks.push_linear(move t1)
+                    let t2: std.tasks.Task<(), std.tasks.NoError> = fork { run_builtin_task(SRC_EZTV, query, generation, evts) }
+                    tasks.push_linear(move t2)
+                    let t3: std.tasks.Task<(), std.tasks.NoError> = fork { run_builtin_task(SRC_NYAA, query, generation, evts) }
+                    tasks.push_linear(move t3)
+                    let t4: std.tasks.Task<(), std.tasks.NoError> = fork { run_builtin_task(SRC_SUBSPLEASE, query, generation, evts) }
+                    tasks.push_linear(move t4)
+                    let t5: std.tasks.Task<(), std.tasks.NoError> = fork { run_builtin_task(SRC_TPB_MOVIES, query, generation, evts) }
+                    tasks.push_linear(move t5)
+                    let t6: std.tasks.Task<(), std.tasks.NoError> = fork { run_builtin_task(SRC_TPB_TV, query, generation, evts) }
+                    tasks.push_linear(move t6)
+                    let t7: std.tasks.Task<(), std.tasks.NoError> = fork { run_builtin_task(SRC_BITTORRENTED, query, generation, evts) }
+                    tasks.push_linear(move t7)
+                    if indexers.len() > 0u64 {
+                        let t8: std.tasks.Task<(), std.tasks.NoError> = fork { run_custom_task(indexers, query, generation, evts) }
+                        tasks.push_linear(move t8)
+                    }
+                    tasks.drain_with(|move t: std.tasks.Task<(), std.tasks.NoError>| {
+                        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+                    })
+                }
+                let _ = evts.send(AppEvent.SearchDone { generation })
+            }
+        }
+    }
+}
+
+pub fn find_download_index(s: AppState, id: str) -> Option<u64> {
+    for i in 0..s.downloads.len() {
+        if s.downloads[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn find_history_index(s: AppState, id: str) -> Option<u64> {
+    for i in 0..s.history.len() {
+        if s.history[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn remove_download_at(mut s: AppState, at: u64) {
+    let kept: Vec<DownloadItem> = []
+    for i in 0..s.downloads.len() {
+        if i != at { kept.push(s.downloads[i].clone()) }
+    }
+    s.downloads = kept
+}
+
+fn remove_history_at(mut s: AppState, at: u64) {
+    let kept: Vec<HistoryItem> = []
+    for i in 0..s.history.len() {
+        if i != at { kept.push(s.history[i].clone()) }
+    }
+    s.history = kept
+}
+
+fn complete_download(mut s: AppState, at: u64, u: TransferUpdate) {
+    let d = s.downloads[at].clone()
+    remove_download_at(mut s, at)
+    let total = if u.total_bytes > 0u64 { u.total_bytes } else { d.total_bytes }
+    let h = HistoryItem {
+        id: d.id.clone(),
+        gid: if u.gid.is_empty() { d.gid.clone() } else { u.gid.clone() },
+        name: d.name.clone(),
+        magnet: d.magnet.clone(),
+        source: d.source.clone(),
+        dir: d.dir.clone(),
+        size_bytes: total,
+        completed_at: s.now_secs,
+        seed_enabled: true,
+        seed_status: if u.phase == 3u64 { SEED_ACTIVE } else { SEED_READY },
+        uploaded: u.uploaded,
+        upload_speed: u.upload_speed,
+        peers: u.peers,
+    }
+    match find_history_index(s, d.id.clone()) {
+        .Some(hi) => { s.history[hi] = h },
+        .None => {
+            let fresh: Vec<HistoryItem> = [h]
+            for old in s.history { fresh.push(old.clone()) }
+            s.history = fresh
+        }
+    }
+    set_notice(mut s, "Download complete: ${truncate(d.name.clone(), 44u64)}", 1u64)
+}
+
+pub fn apply_update(mut s: AppState, u: TransferUpdate) {
+    if u.kind == 0u64 {
+        let idx = find_download_index(s, u.id.clone())
+        match idx {
+            .Some(i) => {
+                if u.phase == 3u64 || u.phase == 6u64 {
+                    complete_download(mut s, i, u)
+                } else {
+                    s.downloads[i].gid = u.gid.clone()
+                    if u.total_bytes > 0u64 { s.downloads[i].total_bytes = u.total_bytes }
+                    s.downloads[i].done_bytes = u.done_bytes
+                    s.downloads[i].speed = u.speed
+                    s.downloads[i].peers = u.peers
+                    s.downloads[i].eta = u.eta
+                    if u.phase == 1u64 {
+                        s.downloads[i].status = DL_DOWNLOADING
+                        s.downloads[i].error = "".clone()
+                    } else if u.phase == 0u64 {
+                        s.downloads[i].status = DL_QUEUED
+                        s.downloads[i].error = "".clone()
+                    } else if u.phase == 2u64 {
+                        s.downloads[i].status = DL_PAUSED
+                    } else if u.phase == 4u64 {
+                        s.downloads[i].status = DL_FAILED
+                        s.downloads[i].speed = 0u64
+                        s.downloads[i].peers = 0u64
+                        s.downloads[i].error = if u.error.is_empty() { "download failed".clone() } else { u.error.clone() }
+                    } else if u.phase == 5u64 {
+                        s.downloads[i].status = DL_FAILED
+                        s.downloads[i].speed = 0u64
+                        s.downloads[i].peers = 0u64
+                        s.downloads[i].error = if u.error.is_empty() { "removed from engine".clone() } else { u.error.clone() }
+                    }
+                }
+            }
+            .None => ()
+        }
+    } else {
+        match find_history_index(s, u.id.clone()) {
+            .Some(hi) => {
+                if !u.gid.is_empty() { s.history[hi].gid = u.gid.clone() }
+                s.history[hi].uploaded = u.uploaded
+                s.history[hi].upload_speed = u.upload_speed
+                s.history[hi].peers = u.peers
+                if u.phase == 0u64 || u.phase == 1u64 || u.phase == 3u64 || u.phase == 6u64 {
+                    s.history[hi].seed_status = SEED_ACTIVE
+                    s.history[hi].seed_enabled = true
+                } else if u.phase == 2u64 {
+                    s.history[hi].seed_status = SEED_PAUSED
+                } else if u.phase == 4u64 || u.phase == 5u64 {
+                    s.history[hi].upload_speed = 0u64
+                    s.history[hi].peers = 0u64
+                    if u.error.contains("not found") || u.error.contains("No such file") || u.error.contains("removed") {
+                        s.history[hi].seed_status = SEED_MISSING
+                        s.history[hi].seed_enabled = false
+                    } else {
+                        s.history[hi].seed_status = SEED_PAUSED
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn recompute_seed_totals(mut s: AppState) {
+    let shared: u64 = 0u64
+    let speed: u64 = 0u64
+    let peers: u64 = 0u64
+    for h in s.history {
+        shared += h.uploaded
+        if h.seed_status == SEED_ACTIVE {
+            speed += h.upload_speed
+            peers += h.peers
+        }
+    }
+    s.total_shared = shared
+    s.total_up_speed = speed
+    s.active_up_peers = peers
+}
+
+pub fn persist_state(s: AppState) needs { std.sys.Env, std.sys.Fs } {
+    let _ = save_downloads(s.downloads.clone())
+    let _ = save_history(s.history.clone())
+}
+
+pub fn remove_history_by_id(mut s: AppState, id: str) -> bool {
+    match find_history_index(s, id.clone()) {
+        .Some(hi) => { remove_history_at(mut s, hi); true }
+        .None => false,
+    }
+}
+
+pub fn remove_download_by_id(mut s: AppState, id: str) -> bool {
+    match find_download_index(s, id.clone()) {
+        .Some(i) => { remove_download_at(mut s, i); true }
+        .None => false,
+    }
+}
+
+test "trackers round-trip through text" {
+    let list = parse_trackers("udp://a.example:80/announce, http://b.example/announce\nudp://a.example:80/announce;;")
+    assert list.len() == 2u64
+    assert list[0u64] == "udp://a.example:80/announce"
+    assert list[1u64] == "http://b.example/announce"
+    let joined = join_trackers(list)
+    assert joined == "udp://a.example:80/announce, http://b.example/announce"
+    let empty = parse_trackers("  ,, \n ")
+    assert empty.len() == 0u64
+}
+
+test "completed download moves into history with active seeding" {
+    let s = AppState {}
+    s.now_secs = 1700000000u64
+    s.downloads.push(DownloadItem {
+        id: "abc".clone(), gid: "g1".clone(), name: "Sintel".clone(),
+        magnet: "magnet:?xt=urn:btih:abc".clone(), source: "yts".clone(),
+        dir: "C:\\dl".clone(), status: DL_DOWNLOADING, added_at: 1699990000u64,
+    })
+    assert find_result_status(s, "abc".clone()) == 1u64
+    apply_update(mut s, TransferUpdate {
+        id: "abc".clone(), gid: "g2".clone(), kind: 0u64, phase: 3u64,
+        total_bytes: 143156284u64, done_bytes: 143156284u64, speed: 0u64,
+        upload_speed: 4096u64, uploaded: 8192u64, peers: 3u64, eta: 0u64, error: "".clone(),
+    })
+    assert s.downloads.len() == 0u64
+    assert s.history.len() == 1u64
+    assert s.history[0u64].id == "abc"
+    assert s.history[0u64].gid == "g2"
+    assert s.history[0u64].size_bytes == 143156284u64
+    assert s.history[0u64].seed_status == SEED_ACTIVE
+    assert find_result_status(s, "abc".clone()) == 2u64
+    // Subsequent seed-only updates refresh stats without re-adding a download.
+    apply_update(mut s, TransferUpdate {
+        id: "abc".clone(), gid: "g2".clone(), kind: 1u64, phase: 3u64,
+        total_bytes: 143156284u64, done_bytes: 143156284u64, speed: 0u64,
+        upload_speed: 12000u64, uploaded: 20000u64, peers: 5u64, eta: 0u64, error: "".clone(),
+    })
+    assert s.downloads.len() == 0u64
+    assert s.history[0u64].upload_speed == 12000u64
+    assert s.history[0u64].uploaded == 20000u64
+    assert s.history[0u64].peers == 5u64
+}
+
+test "failed download keeps error and retry state" {
+    let s = AppState {}
+    s.downloads.push(DownloadItem { id: "x".clone(), name: "Broken".clone(), magnet: "magnet:x".clone(), status: DL_DOWNLOADING })
+    apply_update(mut s, TransferUpdate {
+        id: "x".clone(), gid: "g1".clone(), kind: 0u64, phase: 4u64,
+        total_bytes: 0u64, done_bytes: 0u64, speed: 0u64, upload_speed: 0u64,
+        uploaded: 0u64, peers: 0u64, eta: 0u64, error: "tracker rejected".clone(),
+    })
+    assert s.downloads.len() == 1u64
+    assert s.downloads[0u64].status == DL_FAILED
+    assert s.downloads[0u64].error == "tracker rejected"
+    assert find_result_status(s, "x".clone()) == 3u64
+}
+
+test "rebuild_visible filters by category and follows selected hash" {
+    let s = AppState {}
+    s.results = [
+        TorrentResult { info_hash: "m1", name: "Movie One", size_bytes: 10u64, seeders: 5u64, source: "yts", magnet: "m1", groups: GROUP_MOVIES, reports_health: true },
+        TorrentResult { info_hash: "t1", name: "Show One", size_bytes: 20u64, seeders: 50u64, source: "eztv", magnet: "m2", groups: GROUP_TV, reports_health: true },
+        TorrentResult { info_hash: "m2", name: "Movie Two", size_bytes: 30u64, seeders: 1u64, source: "tpb-movies", magnet: "m3", groups: GROUP_MOVIES, reports_health: true },
+    ].to_vec()
+    s.cat = CAT_MOVIES
+    rebuild_visible(mut s)
+    assert s.visible.len() == 2u64
+    assert s.visible[0u64].info_hash == "m1"
+    assert s.visible[1u64].info_hash == "m2"
+    // User selection sticks while new rows stream in.
+    s.user_selected = true
+    s.selected = 1u64
+    s.hide_dead = true
+    rebuild_visible(mut s)
+    assert s.visible.len() == 2u64
+    assert s.visible[s.selected].info_hash == "m2"
+    s.cat = CAT_TV
+    rebuild_visible(mut s)
+    assert s.visible.len() == 1u64
+    assert s.visible[0u64].info_hash == "t1"
+    assert s.selected == 0u64
+}

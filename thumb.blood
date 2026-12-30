@@ -1,0 +1,632 @@
+/// Poster / thumbnail resolution for search results: YTS cover art, Wikipedia film
+/// posters and TVmaze show posters, decoded and resized off the UI thread.
+namespace torlink
+
+pub const THUMB_W: u32 = 168u32
+pub const THUMB_H: u32 = 252u32
+const THUMB_CACHE_MAX: u64 = 64u64
+
+pub enum ThumbReq {
+    Need { generation: u64, id: str, name: str, groups: u64, poster_url: str },
+    Shutdown,
+}
+
+pub struct ThumbImage {
+    pub w: u32 = THUMB_W,
+    pub h: u32 = THUMB_H,
+    pub pixels: Vec<u8> = [],
+}
+
+struct ThumbPlan {
+    kind: u64 = 4u64, // 0 direct URL, 1 movie lookup, 2 TV lookup, 3 movie then TV, 4 none
+    key: str = "",
+    title: str = "",
+    title_tv: str = "",
+    year: u64 = 0u64,
+    poster_url: str = "",
+    fallback_kind: u64 = 4u64,
+    fallback_title: str = "",
+    fallback_year: u64 = 0u64,
+}
+
+struct ThumbCacheEntry {
+    key: str = "",
+    ok: bool = false,
+    pixels: Vec<u8> = [],
+}
+
+// ---------------- release title parsing ----------------
+
+fn thumb_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn thumb_is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+fn thumb_is_alnum(b: u8) -> bool { thumb_is_digit(b) || thumb_is_alpha(b) }
+fn thumb_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Removes bracketed release tags (`[1080p]`, `{YIFY}`) while preserving everything else.
+fn thumb_strip_brackets(raw: str) -> str {
+    let out = ""
+    let depth: u64 = 0u64
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '[' || b == '{' {
+            depth += 1u64
+            out.push(" ")
+        } else if b == ']' || b == '}' {
+            if depth > 0u64 { depth -= 1u64 }
+            out.push(" ")
+        } else if depth == 0u64 {
+            out.push(raw[i..i + 1u64].clone())
+        }
+    }
+    out
+}
+
+fn thumb_index_of(hay: str, needle: str) -> u64 {
+    if needle.is_empty() || hay.len() < needle.len() { return std.u64.MAX }
+    let limit = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        for k in 0..needle.len() {
+            if hay.byte(i + k) != needle.byte(k) { ok = false; break }
+        }
+        if ok { return i }
+        i += 1u64
+    }
+    std.u64.MAX
+}
+
+/// Finds the first quality/release tag boundary in the lowercased release name.
+fn thumb_quality_cut(raw_low: str) -> u64 {
+    let tags = [
+        "1080p", "720p", "2160p", "480p", "4k", "uhd", "bluray", "blu-ray", "brrip", "bdrip",
+        "web-dl", "webrip", "webdl", "hdtv", "dvdrip", "remux", "x264", "x265", "h264", "h265",
+        "hevc", "xvid", "divx", "aac", "dts", "proper", "repack", "remastered", "extended",
+        "unrated", "complete", "season",
+    ]
+    let best: u64 = std.u64.MAX
+    for tag in tags {
+        let from: u64 = 0u64
+        loop {
+            let rel = thumb_index_of(raw_low[from..raw_low.len()].clone(), tag.clone())
+            if rel == std.u64.MAX { break }
+            let at = from + rel
+            let end = at + tag.len()
+            let prev_ok = at == 0u64 || !thumb_is_alnum(raw_low.byte(at - 1u64))
+            let next_ok = end >= raw_low.len() || !thumb_is_alnum(raw_low.byte(end))
+            if prev_ok && next_ok {
+                if at < best { best = at }
+                break
+            }
+            from = at + 1u64
+            if from >= raw_low.len() { break }
+        }
+    }
+    best
+}
+
+@derive(Copy)
+struct ReleaseMarkers {
+    year_at: u64 = std.u64.MAX,
+    year: u64 = 0u64,
+    season_at: u64 = std.u64.MAX,
+}
+
+fn thumb_scan_markers(low: str) -> ReleaseMarkers {
+    let m = ReleaseMarkers {}
+    let n = low.len()
+    // Release years (1900..2035). The last plausible year is the release year, so
+    // "Blade Runner 2049 2017" keeps 2049 in the title.
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        if thumb_is_digit(low.byte(i)) {
+            let j = i
+            while j < n && thumb_is_digit(low.byte(j)) { j += 1u64 }
+            if j - i == 4u64 {
+                let prev_ok = i == 0u64 || !thumb_is_alnum(low.byte(i - 1u64))
+                let next_ok = j >= n || !thumb_is_alnum(low.byte(j))
+                if prev_ok && next_ok {
+                    let y = (low.byte(i) - '0').to_u64() * 1000u64 + (low.byte(i + 1u64) - '0').to_u64() * 100u64
+                        + (low.byte(i + 2u64) - '0').to_u64() * 10u64 + (low.byte(i + 3u64) - '0').to_u64()
+                    if y >= 1900u64 && y <= 2035u64 {
+                        m.year_at = i
+                        m.year = y
+                    }
+                }
+            }
+            i = j
+        } else {
+            i += 1u64
+        }
+    }
+    // Season / episode markers: S01E01, S02, or "Season 1".
+    let k: u64 = 0u64
+    while k < n {
+        let b = low.byte(k)
+        let boundary = k == 0u64 || !thumb_is_alnum(low.byte(k - 1u64))
+        if boundary && b == 's' {
+            let p = k + 1u64
+            let dstart = p
+            while p < n && thumb_is_digit(low.byte(p)) && p - dstart < 2u64 { p += 1u64 }
+            if p > dstart {
+                if p < n && low.byte(p) == 'e' {
+                    let q = p + 1u64
+                    let estart = q
+                    while q < n && thumb_is_digit(low.byte(q)) && q - estart < 3u64 { q += 1u64 }
+                    if q > estart {
+                        if k < m.season_at { m.season_at = k }
+                        break
+                    }
+                }
+                if p >= n || !thumb_is_alnum(low.byte(p)) {
+                    if k < m.season_at { m.season_at = k }
+                    break
+                }
+            }
+        }
+        k += 1u64
+    }
+    let season_word = thumb_index_of(low, "season ".clone())
+    if season_word != std.u64.MAX && season_word < m.season_at {
+        let after = season_word + 7u64
+        if after < n && thumb_is_digit(low.byte(after)) {
+            m.season_at = season_word
+        }
+    }
+    m
+}
+
+fn thumb_trim_title(raw: str, end: u64) -> str {
+    let e = if end < raw.len() { end } else { raw.len() }
+    let cut = e
+    while cut > 0u64 {
+        let b = raw.byte(cut - 1u64)
+        if b == ' ' || b == '.' || b == '_' || b == '-' || b == '(' || b == ':' || b == ',' || b == '&' || b == '+' {
+            cut -= 1u64
+        } else {
+            break
+        }
+    }
+    raw[0u64..cut].clone()
+}
+
+fn thumb_normalize_title(raw: str) -> str {
+    let spaced = raw.replace("_", " ").clone()
+    let n = spaced.len()
+    let dotless = ""
+    for i in 0..n {
+        let b = spaced.byte(i)
+        if b == '.' {
+            let prev = i > 0u64 && !thumb_is_space(spaced.byte(i - 1u64))
+            let next = i + 1u64 < n && !thumb_is_space(spaced.byte(i + 1u64)) && spaced.byte(i + 1u64) != '.'
+            if prev && next { dotless.push(" ") } else { dotless.push(".") }
+        } else if b == '\t' || b == '\n' || b == '\r' {
+            dotless.push(" ")
+        } else {
+            dotless.push(spaced[i..i + 1u64].clone())
+        }
+    }
+    let out = ""
+    let parens: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dotless.len() {
+        let b = dotless.byte(i)
+        if b == '(' {
+            parens += 1u64
+            out.push(" ")
+        } else if b == ')' {
+            if parens > 0u64 { parens -= 1u64 }
+            out.push(" ")
+        } else if parens == 0u64 {
+            out.push(dotless[i..i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    let clean = ""
+    for part in out.split_whitespace() {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        if clean.len() > 0u64 { clean.push(" ") }
+        clean.push(p.clone())
+    }
+    clean.trim().clone()
+}
+
+struct MovieTitle {
+    title: str = "",
+    year: u64 = 0u64,
+}
+
+fn extract_movie_title(name: str) -> MovieTitle {
+    let base = thumb_strip_brackets(clean_text(name.clone()))
+    let low = std.text.ascii_lower_str(base.clone())
+    let marks = thumb_scan_markers(low.clone())
+    let qcut = thumb_quality_cut(low.clone())
+    let cut = qcut
+    if marks.year_at != std.u64.MAX && marks.year_at < cut {
+        let candidate = thumb_trim_title(base.clone(), marks.year_at)
+        if !candidate.trim().is_empty() {
+            cut = marks.year_at
+        }
+    }
+    let title = thumb_normalize_title(thumb_trim_title(base.clone(), cut))
+    let year = if cut == marks.year_at { marks.year } else { 0u64 }
+    MovieTitle { title, year }
+}
+
+fn extract_tv_title(name: str) -> str {
+    let base = thumb_strip_brackets(clean_text(name.clone()))
+    let low = std.text.ascii_lower_str(base.clone())
+    let marks = thumb_scan_markers(low.clone())
+    let qcut = thumb_quality_cut(low.clone())
+    let cut = qcut
+    if marks.year_at != std.u64.MAX && marks.year_at < cut { cut = marks.year_at }
+    if marks.season_at != std.u64.MAX && marks.season_at < cut { cut = marks.season_at }
+    thumb_normalize_title(thumb_trim_title(base.clone(), cut))
+}
+
+// ---------------- thumbnail plan ----------------
+
+fn thumb_plan(name: str, groups: u64, poster_url: str) -> ThumbPlan {
+    let movie_title = extract_movie_title(name.clone())
+    let tv_title = extract_tv_title(name.clone())
+    let wants_movie = (groups & GROUP_MOVIES) != 0u64
+    let wants_tv = (groups & GROUP_TV) != 0u64
+    let p = ThumbPlan {}
+    if wants_movie && !movie_title.title.is_empty() {
+        p.fallback_kind = 1u64
+        p.fallback_title = movie_title.title.clone()
+        p.fallback_year = movie_title.year
+    } else if wants_tv && !tv_title.is_empty() {
+        p.fallback_kind = 2u64
+        p.fallback_title = tv_title.clone()
+        p.fallback_year = 0u64
+    }
+    if !poster_url.is_empty() {
+        p.kind = 0u64
+        p.key = "url:${poster_url}"
+        p.poster_url = poster_url.clone()
+        return p
+    }
+    // Prefer TV resolution when the release name clearly carries a season marker.
+    let looks_tv = wants_tv && !tv_title.is_empty() && (tv_title != movie_title.title || !wants_movie)
+    if looks_tv {
+        p.kind = 2u64
+        p.key = "tv:${std.text.ascii_lower_str(tv_title.clone())}"
+        p.title = tv_title.clone()
+        p.title_tv = tv_title
+        // Mixed feeds that turn out to be TV fall back to TV only.
+        return p
+    }
+    if wants_movie && !movie_title.title.is_empty() {
+        p.kind = if wants_tv && !tv_title.is_empty() { 3u64 } else { 1u64 }
+        p.key = "mv:${std.text.ascii_lower_str(movie_title.title.clone())}:${movie_title.year}"
+        p.title = movie_title.title.clone()
+        p.title_tv = tv_title.clone()
+        p.year = movie_title.year
+        return p
+    }
+    if wants_tv && !tv_title.is_empty() {
+        p.kind = 2u64
+        p.key = "tv:${std.text.ascii_lower_str(tv_title.clone())}"
+        p.title = tv_title.clone()
+        p.title_tv = tv_title
+        return p
+    }
+    p.kind = 4u64
+    p.key = "none:${std.text.ascii_lower_str(clean_text(name.clone()))}"
+    p
+}
+
+// ---------------- HTTP + image decoding ----------------
+
+@derive(std.Json)
+struct WikiThumb {
+    source: str = "",
+}
+
+@derive(std.Json)
+struct WikiSummary {
+    title: str = "",
+    description: str = "",
+    thumbnail: WikiThumb = WikiThumb {},
+}
+
+@derive(std.Json)
+struct WikiSearchItem {
+    title: str = "",
+}
+
+@derive(std.Json)
+struct WikiSearchQuery {
+    search: Vec<WikiSearchItem> = [],
+}
+
+@derive(std.Json)
+struct WikiSearchResponse {
+    query: WikiSearchQuery = WikiSearchQuery {},
+}
+
+@derive(std.Json)
+struct TvMazeImage {
+    medium: str = "",
+    original: str = "",
+}
+
+@derive(std.Json)
+struct TvMazeShow {
+    name: str = "",
+    image: TvMazeImage = TvMazeImage {},
+}
+
+fn thumb_fetch_bytes(url: str) -> Result<Vec<u8>, str> needs { http.Client } {
+    let raw = http.ClientRequest.get(url)
+    let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header"),
+    }
+    let h2 = match (try h1.with_header("Accept", "image/jpeg,image/png,image/webp,image/*;q=0.8,*/*;q=0.5")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header"),
+    }
+    let req = h2
+        .with_timeout(http.ClientTimeout { total_ms: 9_000u64, connect_ms: 4_000u64, headers_ms: 6_000u64, idle_ms: 6_000u64 })
+        .with_max_response_bytes(6u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("HTTP ${resp.status}")
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(resp.bytes())
+    .Ok(out)
+}
+
+fn thumb_decode(bytes: [u8]) -> Result<ThumbImage, str> {
+    let img = match (try image.decode(bytes, image.Caps.default())) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("image decode failed"),
+    }
+    let sw = img.w.to_u64()
+    let sh = img.h.to_u64()
+    if sw == 0u64 || sh == 0u64 { return .Err("empty image") }
+    let cw: u64 = 0u64
+    let ch: u64 = 0u64
+    let cx: u64 = 0u64
+    let cy: u64 = 0u64
+    // Center-crop to a 2:3 portrait before resampling.
+    if sw * 3u64 > sh * 2u64 {
+        ch = sh
+        cw = sh * 2u64 / 3u64
+        if cw == 0u64 { cw = 1u64 }
+        cx = (sw - cw) / 2u64
+    } else {
+        cw = sw
+        ch = sw * 3u64 / 2u64
+        if ch == 0u64 { ch = 1u64 }
+        if ch > sh { ch = sh }
+        cy = (sh - ch) / 2u64
+    }
+    let rect = image.Rect { x: cx.to_u32(), y: cy.to_u32(), w: cw.to_u32(), h: ch.to_u32() }
+    let resized = match (try image.resample_region(img, rect, THUMB_W, THUMB_H, .Lanczos)) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("image resize failed"),
+    }
+    .Ok(ThumbImage { w: THUMB_W, h: THUMB_H, pixels: resized.pixels.clone() })
+}
+
+fn thumb_fetch_image(url: str) -> Result<ThumbImage, str> needs { http.Client } {
+    let bytes = match thumb_fetch_bytes(url) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    thumb_decode(bytes)
+}
+
+fn thumb_is_film_summary(summary: WikiSummary) -> bool {
+    if summary.thumbnail.source.is_empty() { return false }
+    let d = std.text.ascii_lower_str(summary.description.clone())
+    d.contains("film") || d.contains("movie") || d.contains("animated feature")
+}
+
+fn thumb_wiki_summary(page_title: str) -> Result<WikiSummary, str> needs { http.Client } {
+    let url = "https://en.wikipedia.org/api/rest_v1/page/summary/${url_encode(page_title)}?redirect=true"
+    let text = match http_get_text(url) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let summary: WikiSummary = match json_decode<WikiSummary>(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(summary)
+}
+
+fn thumb_movie_url(title: str, year: u64) -> Result<str, str> needs { http.Client } {
+    let candidates: Vec<str> = [title.clone()]
+    if year > 0u64 { candidates.push("${title} (${year} film)") }
+    if !title.is_empty() { candidates.push("${title} (film)") }
+    for cand in candidates {
+        match thumb_wiki_summary(cand) {
+            .Ok(summary) => {
+                if thumb_is_film_summary(summary.clone()) { return .Ok(summary.thumbnail.source.clone()) }
+            }
+            .Err(_) => (),
+        }
+    }
+    // Fall back to Wikipedia search, which handles ambiguous or punctuation-heavy titles.
+    let query = if year > 0u64 { "${title} ${year} film" } else { "${title} film" }
+    let api = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${url_encode(query)}&srlimit=3&format=json&origin=*"
+    let text = match http_get_text(api) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let found: WikiSearchResponse = match json_decode<WikiSearchResponse>(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    for hit in found.query.search {
+        match thumb_wiki_summary(hit.title.clone()) {
+            .Ok(summary) => {
+                if thumb_is_film_summary(summary.clone()) { return .Ok(summary.thumbnail.source.clone()) }
+            }
+            .Err(_) => (),
+        }
+    }
+    .Err("no film poster found")
+}
+
+fn thumb_tv_url(title: str) -> Result<str, str> needs { http.Client } {
+    let url = "https://api.tvmaze.com/singlesearch/shows?q=${url_encode(title)}"
+    let text = match http_get_text(url) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let show: TvMazeShow = match json_decode<TvMazeShow>(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let img = if !show.image.original.is_empty() {
+        show.image.original.clone()
+    } else {
+        show.image.medium.clone()
+    }
+    if img.is_empty() { return .Err("no show poster found") }
+    .Ok(img)
+}
+
+fn thumb_plan_url(plan: ThumbPlan) -> Result<str, str> needs { http.Client } {
+    if plan.kind == 0u64 { return .Ok(plan.poster_url.clone()) }
+    if plan.kind == 1u64 { return thumb_movie_url(plan.title.clone(), plan.year) }
+    if plan.kind == 2u64 { return thumb_tv_url(plan.title.clone()) }
+    if plan.kind == 3u64 {
+        match thumb_tv_url(plan.title_tv.clone()) {
+            .Ok(u) => return .Ok(u),
+            .Err(_) => (),
+        }
+        return thumb_movie_url(plan.title.clone(), plan.year)
+    }
+    .Err("no thumbnail source")
+}
+
+fn thumb_resolve(plan: ThumbPlan, name: str, groups: u64) -> Result<ThumbImage, str> needs { http.Client } {
+    let image_url = match thumb_plan_url(plan.clone()) {
+        .Ok(u) => u,
+        .Err(e) => {
+            if plan.kind == 0u64 && plan.fallback_kind != 4u64 {
+                let fp = thumb_plan(name, groups, "".clone())
+                match thumb_plan_url(fp) {
+                    .Ok(u2) => u2,
+                    .Err(_) => return .Err(e),
+                }
+            } else {
+                return .Err(e)
+            }
+        },
+    }
+    thumb_fetch_image(image_url)
+}
+
+fn thumb_cache_find(cache: Vec<ThumbCacheEntry>, key: str) -> Option<u64> {
+    for i in 0..cache.len() {
+        if cache[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn thumb_cache_add(mut cache: Vec<ThumbCacheEntry>, move entry: ThumbCacheEntry) {
+    if cache.len() >= THUMB_CACHE_MAX {
+        let kept: Vec<ThumbCacheEntry> = []
+        for i in 1u64..cache.len() {
+            kept.push(ThumbCacheEntry { key: cache[i].key.clone(), ok: cache[i].ok, pixels: cache[i].pixels.clone() })
+        }
+        cache = move kept
+    }
+    cache.push(move entry)
+}
+
+pub fn thumb_worker(reqs: std.sync.Channel<ThumbReq>, move evts: std.sync.Sink<AppEvent>) needs { http.Client } {
+    defer std.sync.Sink.release(move evts)
+    let cache: Vec<ThumbCacheEntry> = []
+    let running = true
+    while running {
+        let req = match (try reqs.recv()) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        match move req {
+            ThumbReq.Shutdown => break,
+            ThumbReq.Need { generation, id, name, groups, poster_url } => {
+                let plan = thumb_plan(name.clone(), groups, poster_url)
+                let key = plan.key.clone()
+                match thumb_cache_find(cache.clone(), key.clone()) {
+                    .Some(ci) => {
+                        if cache[ci].ok {
+                            let _ = evts.send(AppEvent.ThumbReady {
+                                generation, id, ok: true, w: THUMB_W, h: THUMB_H, pixels: cache[ci].pixels.clone(),
+                            })
+                        } else {
+                            let _ = evts.send(AppEvent.ThumbReady {
+                                generation, id, ok: false, w: 0u32, h: 0u32, pixels: [],
+                            })
+                        }
+                    }
+                    .None => {
+                        match thumb_resolve(plan, name.clone(), groups) {
+                            .Ok(t) => {
+                                let pixels = t.pixels.clone()
+                                thumb_cache_add(mut cache, ThumbCacheEntry { key: key.clone(), ok: true, pixels: t.pixels })
+                                let _ = evts.send(AppEvent.ThumbReady {
+                                    generation, id, ok: true, w: t.w, h: t.h, pixels,
+                                })
+                            }
+                            .Err(_) => {
+                                thumb_cache_add(mut cache, ThumbCacheEntry { key: key, ok: false, pixels: [] })
+                                let _ = evts.send(AppEvent.ThumbReady {
+                                    generation, id, ok: false, w: 0u32, h: 0u32, pixels: [],
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "movie release names extract clean titles and years" {
+    let a = extract_movie_title("The.Matrix.1999.REMASTERED.1080p.BluRay.x264-GROUP")
+    assert a.title == "The Matrix" && a.year == 1999u64
+    let b = extract_movie_title("Deadpool & Wolverine (2024) [1080p] [WEB-DL]")
+    assert b.title == "Deadpool & Wolverine" && b.year == 2024u64
+    let c = extract_movie_title("Dune: Part Two (2024) 1080p")
+    assert c.title == "Dune: Part Two" && c.year == 2024u64
+    let d = extract_movie_title("Blade.Runner.2049.2017.1080p.BluRay")
+    assert d.title == "Blade Runner 2049" && d.year == 2017u64
+    let e = extract_movie_title("1917.2019.1080p.WEB-DL")
+    assert e.title == "1917" && e.year == 2019u64
+    let f = extract_movie_title("The Matrix (1999) 1080p BrRip x264 - YIFY")
+    assert f.title == "The Matrix" && f.year == 1999u64
+}
+
+test "tv release names strip season markers" {
+    assert extract_tv_title("Dexter.Resurrection.S01E01.1080p.WEB.h264-GROUP") == "Dexter Resurrection"
+    assert extract_tv_title("The.Last.of.Us.S02E01.2160p.WEB-DL") == "The Last of Us"
+    assert extract_tv_title("Doctor Who (2005) S01E01 1080p") == "Doctor Who"
+    assert extract_tv_title("Severance Season 2 1080p") == "Severance"
+    assert extract_tv_title("Severance S01 1080p WEBRip x265") == "Severance"
+    assert extract_tv_title("Severance S02E08 Sweet Vitriol 1080p ATVP") == "Severance"
+}
+
+test "thumbnail plans choose direct art or metadata lookup" {
+    let p0 = thumb_plan("Sintel (2010) [1080p]", GROUP_MOVIES, "https://example.test/cover.jpg")
+    assert p0.kind == 0u64 && p0.key == "url:https://example.test/cover.jpg"
+    let p1 = thumb_plan("Inception (2010) 1080p", GROUP_MOVIES, "")
+    assert p1.kind == 1u64 && p1.title == "Inception" && p1.year == 2010u64
+    let p2 = thumb_plan("Severance S02E01 1080p", GROUP_TV, "")
+    assert p2.kind == 2u64 && p2.title == "Severance"
+    let p3 = thumb_plan("Some Game FitGirl Repack", GROUP_GAMES, "")
+    assert p3.kind == 4u64
+}

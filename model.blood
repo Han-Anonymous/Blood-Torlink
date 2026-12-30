@@ -1,0 +1,803 @@
+/// Core data types and pure helpers for Torlink Desktop (Blood).
+namespace torlink
+
+pub const CAT_ALL: u64 = 0u64
+pub const CAT_GAMES: u64 = 1u64
+pub const CAT_MOVIES: u64 = 2u64
+pub const CAT_TV: u64 = 3u64
+pub const CAT_ANIME: u64 = 4u64
+pub const CAT_DOWNLOADS: u64 = 5u64
+pub const CAT_SEEDING: u64 = 6u64
+pub const CAT_SETTINGS: u64 = 7u64
+
+pub const GROUP_GAMES: u64 = 1u64
+pub const GROUP_MOVIES: u64 = 2u64
+pub const GROUP_TV: u64 = 4u64
+pub const GROUP_ANIME: u64 = 8u64
+
+pub const SORT_COUNT: u64 = 9u64
+
+pub const SRC_FITGIRL: u64 = 0u64
+pub const SRC_YTS: u64 = 1u64
+pub const SRC_EZTV: u64 = 2u64
+pub const SRC_NYAA: u64 = 3u64
+pub const SRC_SUBSPLEASE: u64 = 4u64
+pub const SRC_TPB_MOVIES: u64 = 5u64
+pub const SRC_TPB_TV: u64 = 6u64
+pub const SRC_BITTORRENTED: u64 = 7u64
+pub const BUILTIN_SOURCE_COUNT: u64 = 8u64
+
+@derive(Eq, Show)
+pub struct SourceInfo {
+    pub idx: u64,
+    pub id: str,
+    pub label: str,
+    pub tag: str,
+    pub groups: u64,
+    pub reports_health: bool,
+}
+
+pub fn builtin_sources() -> Vec<SourceInfo> {
+    [
+        SourceInfo { idx: 0u64, id: "fitgirl", label: "FitGirl", tag: "FG", groups: GROUP_GAMES, reports_health: false },
+        SourceInfo { idx: 1u64, id: "yts", label: "YTS", tag: "YTS", groups: GROUP_MOVIES, reports_health: true },
+        SourceInfo { idx: 2u64, id: "eztv", label: "EZTV", tag: "EZTV", groups: GROUP_TV, reports_health: true },
+        SourceInfo { idx: 3u64, id: "nyaa", label: "Nyaa", tag: "NYAA", groups: GROUP_ANIME, reports_health: true },
+        SourceInfo { idx: 4u64, id: "subsplease", label: "SubsPlease", tag: "SUB", groups: GROUP_ANIME, reports_health: false },
+        SourceInfo { idx: 5u64, id: "tpb-movies", label: "TPB Movies", tag: "TPB", groups: GROUP_MOVIES, reports_health: true },
+        SourceInfo { idx: 6u64, id: "tpb-tv", label: "TPB TV", tag: "TPB", groups: GROUP_TV, reports_health: true },
+        SourceInfo { idx: 7u64, id: "bittorrented", label: "BitTorrented", tag: "BT", groups: GROUP_MOVIES | GROUP_TV, reports_health: true },
+    ]
+}
+
+pub fn category_group(cat: u64) -> u64 {
+    match cat {
+        CAT_GAMES => GROUP_GAMES,
+        CAT_MOVIES => GROUP_MOVIES,
+        CAT_TV => GROUP_TV,
+        CAT_ANIME => GROUP_ANIME,
+        _ => 0u64,
+    }
+}
+
+pub fn category_label(cat: u64) -> str {
+    match cat {
+        CAT_GAMES => "Games",
+        CAT_MOVIES => "Movies",
+        CAT_TV => "TV",
+        CAT_ANIME => "Anime",
+        CAT_DOWNLOADS => "Downloads",
+        CAT_SEEDING => "Seeding",
+        CAT_SETTINGS => "Settings",
+        _ => "All",
+    }
+}
+
+pub fn source_id_for(idx: u64) -> str {
+    match idx {
+        0u64 => "fitgirl",
+        1u64 => "yts",
+        2u64 => "eztv",
+        3u64 => "nyaa",
+        4u64 => "subsplease",
+        5u64 => "tpb-movies",
+        6u64 => "tpb-tv",
+        7u64 => "bittorrented",
+        _ => "custom",
+    }
+}
+
+pub fn source_label_for(idx: u64) -> str {
+    match idx {
+        0u64 => "FitGirl",
+        1u64 => "YTS",
+        2u64 => "EZTV",
+        3u64 => "Nyaa",
+        4u64 => "SubsPlease",
+        5u64 => "TPB Movies",
+        6u64 => "TPB TV",
+        7u64 => "BitTorrented",
+        _ => "Custom",
+    }
+}
+
+pub fn source_tag_for(idx: u64) -> str {
+    match idx {
+        0u64 => "FG",
+        1u64 => "YTS",
+        2u64 => "EZTV",
+        3u64 => "NYAA",
+        4u64 => "SUB",
+        5u64 => "TPB",
+        6u64 => "TPB",
+        7u64 => "BT",
+        _ => "RSS",
+    }
+}
+
+pub fn source_tag_of(id: str) -> str {
+    match id {
+        "fitgirl" => "FG",
+        "yts" => "YTS",
+        "eztv" => "EZTV",
+        "nyaa" => "NYAA",
+        "subsplease" => "SUB",
+        "tpb-movies" | "tpb-tv" => "TPB",
+        "bittorrented" => "BT",
+        _ => "RSS",
+    }
+}
+
+pub fn source_label_of(id: str) -> str {
+    match id {
+        "fitgirl" => "FitGirl",
+        "yts" => "YTS",
+        "eztv" => "EZTV",
+        "nyaa" => "Nyaa",
+        "subsplease" => "SubsPlease",
+        "tpb-movies" => "TPB Movies",
+        "tpb-tv" => "TPB TV",
+        "bittorrented" => "BitTorrented",
+        _ => id.clone(),
+    }
+}
+
+pub fn source_homepage(id: str) -> str {
+    match id {
+        "fitgirl" => "https://fitgirl-repacks.site",
+        "yts" => "https://yts.mx",
+        "eztv" => "https://eztvx.to",
+        "nyaa" => "https://nyaa.si",
+        "subsplease" => "https://subsplease.org",
+        "tpb-movies" | "tpb-tv" => "https://thepiratebay.org",
+        "bittorrented" => "https://bittorrented.com",
+        _ => "https://example.com",
+    }
+}
+
+@derive(Eq, Show)
+pub struct TorrentResult {
+    pub info_hash: str,
+    pub name: str,
+    pub size_bytes: u64 = 0u64,
+    pub seeders: u64 = 0u64,
+    pub leechers: u64 = 0u64,
+    pub source: str,
+    pub magnet: str,
+    pub added: u64 = 0u64,
+    pub groups: u64 = 0u64,
+    pub reports_health: bool = true,
+    pub num_files: u64 = 0u64,
+    pub poster_url: str = "",
+}
+
+@derive(Eq, Show)
+pub struct SourceProgress {
+    pub idx: u64,
+    pub state: u64, // 0 idle, 1 loading, 2 ok, 3 error
+    pub count: u64,
+    pub message: str = "",
+}
+
+@derive(Eq, Show)
+pub struct CustomIndexer {
+    pub name: str,
+    pub url: str,
+    pub groups: u64,
+}
+
+pub fn default_trackers() -> [str; 11] {
+    [
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.demonii.com:1337/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.dler.org:6969/announce",
+        "http://tracker.opentrackr.org:1337/announce",
+        "http://tracker.openbittorrent.com:80/announce",
+        "http://tracker.dler.org:6969/announce",
+        "https://tracker.tamersunion.org:443/announce",
+    ]
+}
+
+pub fn build_magnet(info_hash: str, name: str, extra_trackers: [str]) -> str {
+    let out: str = "magnet:?xt=urn:btih:$info_hash&dn=${url_encode(name)}"
+    let seen: Vec<str> = []
+    for t in extra_trackers {
+        let u = t.trim().clone()
+        if u.is_empty() || seen.contains(u) { continue }
+        seen.push(u.clone())
+        out.push("&tr=${url_encode(u)}")
+    }
+    for t in default_trackers() {
+        let u = t.trim().clone()
+        if u.is_empty() || seen.contains(u) { continue }
+        seen.push(u.clone())
+        out.push("&tr=${url_encode(u)}")
+    }
+    out
+}
+
+pub fn merge_magnet_trackers(primary: str, other: str) -> str {
+    if primary.is_empty() { return other.clone() }
+    if other.is_empty() { return primary.clone() }
+    let out = primary.clone()
+    for part in other.split("&") {
+        if part.starts_with("tr=") && !out.contains("&${part}") {
+            out.push("&${part}")
+        }
+    }
+    out
+}
+
+pub fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10u8 }
+    255u8
+}
+
+pub fn base32_val(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { return b - 'A' }
+    if b >= 'a' && b <= 'z' { return b - 'a' }
+    if b >= '2' && b <= '7' { return b - '2' + 26u8 }
+    255u8
+}
+
+pub fn base32_to_hex(raw: str) -> str {
+    let hex = "0123456789abcdef"
+    let out: str = ""
+    let bits: u64 = 0u64
+    let value: u64 = 0u64
+    for i in 0..raw.len() {
+        let v = base32_val(raw.byte(i))
+        if v == 255u8 { return "" }
+        value = (value << 5u64) | v.to_u64()
+        bits += 5u64
+        if bits >= 8u64 {
+            bits -= 8u64
+            let byte = ((value >> bits) & 255u64).to_u8()
+            out.push(hex[(byte >> 4u8).to_u64()..(byte >> 4u8).to_u64() + 1u64].clone())
+            out.push(hex[(byte & 15u8).to_u64()..(byte & 15u8).to_u64() + 1u64].clone())
+        }
+    }
+    if out.len() == 40u64 { out } else { "" }
+}
+
+pub fn normalize_hash(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() == 32u64 {
+        let h = base32_to_hex(s)
+        if !h.is_empty() { return h }
+    }
+    std.text.ascii_lower_str(s)
+}
+
+pub fn is_info_hash(s: str) -> bool {
+    let t = s.trim()
+    if t.len() == 40u64 {
+        for i in 0..40u64 {
+            if hex_val(t.byte(i)) == 255u8 { return false }
+        }
+        return true
+    }
+    if t.len() == 32u64 {
+        for i in 0..32u64 {
+            if base32_val(t.byte(i)) == 255u8 { return false }
+        }
+        return true
+    }
+    false
+}
+
+pub struct ParsedMagnet {
+    pub info_hash: str,
+    pub name: str,
+    pub magnet: str,
+}
+
+fn url_decode_plus(s: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if (b == '+' || b == '%') && i + 2u64 < s.len() {
+            let h1 = hex_val(s.byte(i + 1u64))
+            let h2 = hex_val(s.byte(i + 2u64))
+            if h1 != 255u8 && h2 != 255u8 {
+                bytes.push((h1 << 4u8) | h2)
+                i += 3u64
+                continue
+            }
+        }
+        if b == '+' { bytes.push(32u8) } else { bytes.push(b) }
+        i += 1u64
+    }
+    match (try std.text.from_utf8(bytes)) {
+        .Ok(v) => v,
+        .Err(_) => s.clone(),
+    }
+}
+
+pub fn parse_magnet(input: str) -> Option<ParsedMagnet> {
+    let s = input.trim()
+    let low = std.text.ascii_lower_str(s)
+    if !low.starts_with("magnet:?") { return .None }
+    let marker = "urn:btih:"
+    let at = match (try low.find(marker)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let start = at + marker.len()
+    let end = start
+    while end < s.len() && s.byte(end) != '&' && s.byte(end) != '?' { end += 1u64 }
+    if end <= start { return .None }
+    let raw = s[start..end].clone()
+    if raw.len() != 40u64 && raw.len() != 32u64 { return .None }
+    let hash = normalize_hash(raw)
+    if hash.is_empty() { return .None }
+    let name = hash.clone()
+    if (try s.find("dn=")).ok() is .Some(dn_at) {
+        let dn_start = dn_at + 3u64
+        let dn_end = dn_start
+        while dn_end < s.len() && s.byte(dn_end) != '&' { dn_end += 1u64 }
+        let decoded = url_decode_plus(s[dn_start..dn_end].clone()).trim().clone()
+        if !decoded.is_empty() { name = decoded }
+    }
+    .Some(ParsedMagnet { info_hash: hash, name, magnet: s.clone() })
+}
+
+pub fn parse_input(s: str) -> Option<ParsedMagnet> {
+    if parse_magnet(s) is .Some(m) { return .Some(m) }
+    let t = s.trim()
+    if !is_info_hash(t) { return .None }
+    let hash = normalize_hash(t)
+    .Some(ParsedMagnet { info_hash: hash.clone(), name: hash.clone(), magnet: build_magnet(hash, t, []) })
+}
+
+pub fn url_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if keep {
+            out.push(s[i..i + 1u64].clone())
+        } else {
+            let hi = b >> 4u8
+            let lo = b & 15u8
+            out.push("%")
+            out.push(hex[hi.to_u64()..hi.to_u64() + 1u64].clone())
+            out.push(hex[lo.to_u64()..lo.to_u64() + 1u64].clone())
+        }
+    }
+    out
+}
+
+pub fn parse_u64_loose(s: str) -> u64 {
+    let out: u64 = 0u64
+    let any = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            out = out * 10u64 + (b - '0').to_u64()
+            any = true
+        } else if any {
+            break
+        }
+    }
+    out
+}
+
+pub fn parse_size(s: str) -> u64 {
+    let t = s.trim()
+    let num: u64 = 0u64
+    let frac: u64 = 0u64
+    let frac_div: u64 = 1u64
+    let seen_dot = false
+    let unit_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            if seen_dot {
+                if frac_div < 100000u64 {
+                    frac = frac * 10u64 + (b - '0').to_u64()
+                    frac_div *= 10u64
+                }
+            } else {
+                num = num * 10u64 + (b - '0').to_u64()
+            }
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+        } else if b == ' ' || b == '\t' {
+        } else {
+            unit_start = i
+            break
+        }
+        i += 1u64
+        unit_start = i
+    }
+    let unit = std.text.ascii_upper_str(t[unit_start..t.len()].clone()).trim().clone()
+    let base = num * frac_div + frac
+    let mult: u64 = match unit {
+        "B" => 1u64,
+        "KB" => 1000u64,
+        "MB" => 1000000u64,
+        "GB" => 1000000000u64,
+        "TB" => 1000000000000u64,
+        "KIB" | "KI" => 1024u64,
+        "MIB" | "MI" => 1024u64 * 1024u64,
+        "GIB" | "GI" => 1024u64 * 1024u64 * 1024u64,
+        "TIB" | "TI" => 1024u64 * 1024u64 * 1024u64 * 1024u64,
+        _ => 1u64,
+    }
+    base * mult / frac_div
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes == 0u64 { return "0 B" }
+    let units = ["B", "KB", "MB", "GB", "TB"]
+    let n = bytes
+    let i: u64 = 0u64
+    while n >= 1024u64 && i < 4u64 {
+        n /= 1024u64
+        i += 1u64
+    }
+    if i == 0u64 { return "${n} B" }
+    // Show two decimals using integer math when the original value is small enough.
+    if bytes < 1000000000000000u64 {
+        let div = 1024u64
+        let d = div
+        for _k in 0..i - 1u64 { d *= 1024u64 }
+        let hundredths = (bytes * 100u64 + d / 2u64) / d
+        let whole = hundredths / 100u64
+        let rem = hundredths % 100u64
+        let frac = if rem < 10u64 { "0${rem}" } else { "${rem}" }
+        return "${whole}.${frac} ${units[i]}"
+    }
+    "${n} ${units[i]}"
+}
+
+pub fn format_speed(bytes_per_sec: u64) -> str {
+    if bytes_per_sec == 0u64 { return "0 B/s" }
+    if bytes_per_sec < 1024u64 { return "${bytes_per_sec} B/s" }
+    let units = ["KB/s", "MB/s", "GB/s"]
+    let d: u64 = 1024u64
+    let i: u64 = 0u64
+    while bytes_per_sec >= d * 1024u64 && i < 2u64 {
+        d *= 1024u64
+        i += 1u64
+    }
+    let tenths = (bytes_per_sec * 10u64 + d / 2u64) / d
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac} ${units[i]}"
+}
+
+pub fn format_count(n: u64) -> str {
+    if n < 10000u64 { return "${n}" }
+    let k = (n + 500u64) / 1000u64
+    if k < 1000u64 { return "${k}k" }
+    let m_tenths = (n + 50000u64) / 100000u64
+    let whole = m_tenths / 10u64
+    let frac = m_tenths % 10u64
+    if frac == 0u64 { "${whole}m" } else { "${whole}.${frac}m" }
+}
+
+pub fn format_eta(sec: u64) -> str {
+    let d = sec / 86400u64
+    let h = (sec % 86400u64) / 3600u64
+    let m = (sec % 3600u64) / 60u64
+    let s = sec % 60u64
+    if d > 0u64 { return "${d}d ${h}h" }
+    if h > 0u64 { return "${h}h ${m}m" }
+    if m > 0u64 { return "${m}m ${s}s" }
+    "${s}s"
+}
+
+pub fn format_relative(unix_secs: u64, now_secs: u64) -> str {
+    if unix_secs == 0u64 || unix_secs >= now_secs { return "" }
+    let diff = now_secs - unix_secs
+    if diff < 60u64 { return "just now" }
+    if diff < 3600u64 { return "${diff / 60u64}m ago" }
+    if diff < 86400u64 { return "${diff / 3600u64}h ago" }
+    if diff < 2592000u64 { return "${diff / 86400u64}d ago" }
+    if diff < 31536000u64 { return "${diff / 2592000u64}mo ago" }
+    "${diff / 31536000u64}y ago"
+}
+
+pub fn clean_text(s: str) -> str {
+    let out = s.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim().clone()
+    if out.is_empty() { "Untitled" } else { out }
+}
+
+pub fn truncate(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 { return "" }
+    if s.len() <= max_bytes { return s.clone() }
+    if max_bytes <= 3u64 { return s[0u64..std.text.floor_char_boundary(s, max_bytes)].clone() }
+    let at = std.text.floor_char_boundary(s, max_bytes - 3u64)
+    "${s[0u64..at].clone()}..."
+}
+
+pub fn replace_all(s: str, needle: str, repl: str) -> str {
+    if needle.is_empty() { return s.clone() }
+    s.replace(needle, repl)
+}
+
+pub fn decode_entities(s: str) -> str {
+    let out = replace_all(s, "&#038;", "&")
+    out = replace_all(out, "&#38;", "&")
+    out = replace_all(out, "&#8211;", "-")
+    out = replace_all(out, "&#8212;", "-")
+    out = replace_all(out, "&#8217;", "'")
+    out = replace_all(out, "&#039;", "'")
+    out = replace_all(out, "&#39;", "'")
+    out = replace_all(out, "&#8220;", "\"")
+    out = replace_all(out, "&#8221;", "\"")
+    out = replace_all(out, "&quot;", "\"")
+    out = replace_all(out, "&apos;", "'")
+    out = replace_all(out, "&lt;", "<")
+    out = replace_all(out, "&gt;", ">")
+    out = replace_all(out, "&amp;", "&")
+    out
+}
+
+pub fn strip_tags(s: str) -> str {
+    let out: str = ""
+    let in_tag = false
+    let seg_start: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '<' {
+            if !in_tag && i > seg_start { out.push(s[seg_start..i].clone()) }
+            in_tag = true
+        } else if b == '>' && in_tag {
+            in_tag = false
+            seg_start = i + 1u64
+        }
+    }
+    if !in_tag && seg_start < s.len() { out.push(s[seg_start..s.len()].clone()) }
+    decode_entities(out)
+}
+
+pub fn find_between(s: str, open: str, close: str, from: u64) -> Option<(str, u64)> {
+    if from >= s.len() { return .None }
+    let rest = s[from..s.len()].clone()
+    let a = match (try rest.find(open)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let start = from + a + open.len()
+    if start >= s.len() { return .None }
+    let rest2 = s[start..s.len()].clone()
+    let b = match (try rest2.find(close)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    .Some((s[start..start + b].clone(), start + b + close.len()))
+}
+
+pub fn rss_tag(item: str, tag_name: str) -> str {
+    if find_between(item, "<${tag_name}>", "</${tag_name}>", 0u64) is .Some(p) {
+        let (raw, _) = p
+        let v = raw.trim().clone()
+        if v.starts_with("<![CDATA[") && v.ends_with("]]>") {
+            return v[9u64..v.len() - 3u64].clone()
+        }
+        return v
+    }
+    ""
+}
+
+pub fn parse_unix_seconds(value: str) -> u64 {
+    let s = value.trim()
+    if s.is_empty() { return 0u64 }
+    // RFC 822-ish: "Tue, 29 Dec 2026 20:10:20 -0000" or "29 Dec 2026 20:10:20 +0000"
+    let parts = s.split_whitespace()
+    let idx: u64 = 0u64
+    if parts.len() > 0u64 && parts[0u64].ends_with(",") { idx = 1u64 }
+    if parts.len() < idx + 4u64 { return 0u64 }
+    let day = parse_u64_loose(parts[idx])
+    let mon_name = std.text.ascii_lower_str(parts[idx + 1u64].clone())
+    let month: u64 = match mon_name {
+        "jan" => 1u64, "feb" => 2u64, "mar" => 3u64, "apr" => 4u64,
+        "may" => 5u64, "jun" => 6u64, "jul" => 7u64, "aug" => 8u64,
+        "sep" => 9u64, "oct" => 10u64, "nov" => 11u64, "dec" => 12u64,
+        _ => 0u64,
+    }
+    let year = parse_u64_loose(parts[idx + 2u64])
+    let time_parts = parts[idx + 3u64].split(":")
+    if month == 0u64 || year < 1970u64 || time_parts.len() < 3u64 { return 0u64 }
+    let hour = parse_u64_loose(time_parts[0u64])
+    let minute = parse_u64_loose(time_parts[1u64])
+    let second = parse_u64_loose(time_parts[2u64])
+    // days_from_civil (Howard Hinnant)
+    let y: i64 = if month <= 2u64 { year.to_i64() - 1i64 } else { year.to_i64() }
+    let era: i64 = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = (month.to_i64() + 9i64) % 12i64
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+    if days < 0i64 { return 0u64 }
+    days.to_u64() * 86400u64 + hour * 3600u64 + minute * 60u64 + second
+}
+
+pub fn merge_result(base: TorrentResult, incoming: TorrentResult) -> TorrentResult {
+    let win_first = base.seeders >= incoming.seeders
+    let win = if win_first { base.clone() } else { incoming.clone() }
+    let lost = if win_first { incoming.clone() } else { base.clone() }
+    let magnet = merge_magnet_trackers(win.magnet.clone(), lost.magnet.clone())
+    let num_files = if win.num_files > 0u64 { win.num_files } else { lost.num_files }
+    let added = if win.added > 0u64 { win.added } else { lost.added }
+    let leechers = if win.leechers > 0u64 { win.leechers } else { lost.leechers }
+    TorrentResult {
+        info_hash: win.info_hash.clone(),
+        name: win.name.clone(),
+        size_bytes: win.size_bytes,
+        seeders: win.seeders,
+        leechers,
+        source: win.source.clone(),
+        magnet,
+        added,
+        groups: win.groups | lost.groups,
+        reports_health: win.reports_health || lost.reports_health,
+        num_files,
+    }
+}
+
+pub fn dedupe_add(mut base: Vec<TorrentResult>, incoming: Vec<TorrentResult>) -> u64 {
+    let added: u64 = 0u64
+    for r in incoming {
+        let found: Option<u64> = .None
+        for i in 0..base.len() {
+            if base[i].info_hash == r.info_hash { found = .Some(i); break }
+        }
+        match found {
+            .Some(i) => {
+                let old = base[i].clone()
+                base[i] = merge_result(old, r)
+            }
+            .None => {
+                base.push(r.clone())
+                added += 1u64
+            }
+        }
+    }
+    added
+}
+
+fn cmp_results(a: TorrentResult, b: TorrentResult, sort_mode: u64) -> bool {
+    // returns true if a should come after b (a > b in display order)
+    match sort_mode {
+        1u64 => if a.size_bytes != b.size_bytes { a.size_bytes > b.size_bytes } else { a.seeders < b.seeders },
+        2u64 => if a.size_bytes != b.size_bytes { a.size_bytes < b.size_bytes } else { a.seeders < b.seeders },
+        3u64 => if a.seeders != b.seeders { a.seeders > b.seeders } else { a.added < b.added },
+        5u64 => if a.source != b.source { a.source > b.source } else { a.seeders < b.seeders },
+        6u64 => if a.source != b.source { a.source < b.source } else { a.seeders < b.seeders },
+        7u64 => if a.added != b.added { a.added > b.added } else { a.seeders < b.seeders },
+        8u64 => if a.added != b.added { a.added < b.added } else { a.seeders < b.seeders },
+        _ => if a.seeders != b.seeders { a.seeders < b.seeders } else { a.added < b.added },
+    }
+}
+
+pub fn sort_results(move list: Vec<TorrentResult>, sort_mode: u64) -> Vec<TorrentResult> {
+    if sort_mode == 4u64 { return list }
+    let n = list.len()
+    if n < 2u64 { return list }
+    let i: u64 = 1u64
+    while i < n {
+        let key = list[i].clone()
+        let j = i
+        while j > 0u64 && cmp_results(list[j - 1u64], key.clone(), sort_mode) {
+            list[j] = list[j - 1u64].clone()
+            j -= 1u64
+        }
+        list[j] = key
+        i += 1u64
+    }
+    list
+}
+
+pub fn sort_label(sort_mode: u64) -> str {
+    match sort_mode {
+        1u64 => "Size ↑",
+        2u64 => "Size ↓",
+        3u64 => "Seeders ↑",
+        4u64 => "Seeders ↓",
+        5u64 => "Source A-Z",
+        6u64 => "Source Z-A",
+        7u64 => "Oldest",
+        8u64 => "Newest",
+        _ => "Default",
+    }
+}
+
+pub fn next_sort(current: u64) -> u64 { (current + 1u64) % SORT_COUNT }
+
+pub fn filter_and_sort(
+    all: Vec<TorrentResult>,
+    cat: u64,
+    hide_dead: bool,
+    text_filter: str,
+    sort_mode: u64,
+) -> Vec<TorrentResult> {
+    let group = category_group(cat)
+    let needle = std.text.ascii_lower_str(text_filter.trim().clone())
+    let out: Vec<TorrentResult> = []
+    for r in all {
+        if group != 0u64 && (r.groups & group) == 0u64 { continue }
+        if hide_dead && r.reports_health && r.seeders == 0u64 { continue }
+        if !needle.is_empty() {
+            let name = std.text.ascii_lower_str(r.name.clone())
+            let tokens = needle.split(" ")
+            let ok = true
+            for t in tokens {
+                if !t.is_empty() && !name.contains(t) { ok = false; break }
+            }
+            if !ok { continue }
+        }
+        out.push(r.clone())
+    }
+    sort_results(move out, sort_mode)
+}
+
+pub fn human_source_list() -> str {
+    "FitGirl, YTS, EZTV, Nyaa, SubsPlease, The Pirate Bay, BitTorrented"
+}
+
+test "magnet parsing handles hex and base32" {
+    let h = "08ada5a7a6183aae1e09d831df6748d566095a10"
+    let m = parse_magnet("magnet:?xt=urn:btih:$h&dn=Sintel%20Movie&tr=udp%3A%2F%2Fexample.com%3A80") ?? ParsedMagnet { info_hash: "", name: "", magnet: "" }
+    assert m.info_hash == h
+    assert m.name == "Sintel Movie"
+    assert base32_to_hex("IZEAE4OTISFLZ74J5F3QYKVVK5WVNO6D") == "46480271d3448abcff89e9770c2ab5576d56bbc3"
+    assert normalize_hash("AABBCCDDEEFF00112233445566778899AABBCCDD") == "aabbccddeeff00112233445566778899aabbccdd"
+    assert is_info_hash(h)
+    match parse_input(h) {
+        .Some(x) => assert x.info_hash == h,
+        .None => assert false,
+    }
+}
+
+test "format helpers" {
+    assert format_bytes(0u64) == "0 B"
+    assert format_bytes(1536u64) == "1.50 KB"
+    assert format_bytes(1073741824u64) == "1.00 GB"
+    assert parse_size("1.5 GiB") == 1610612736u64
+    assert parse_size("700 MB") == 700000000u64
+    assert format_speed(0u64) == "0 B/s"
+    assert format_speed(1536u64) == "1.5 KB/s"
+    assert format_eta(3725u64) == "1h 2m"
+    assert format_count(15234u64) == "15k"
+}
+
+test "date parsing" {
+    let t = parse_unix_seconds("Tue, 29 Dec 2026 20:10:20 -0000")
+    assert t > 1798000000u64
+    assert parse_unix_seconds("") == 0u64
+}
+
+test "filter and sort respects group and dead rows" {
+    let a = TorrentResult { info_hash: "a", name: "Alpha Movie", size_bytes: 100u64, seeders: 5u64, source: "yts", magnet: "m1", groups: GROUP_MOVIES, reports_health: true }
+    let b = TorrentResult { info_hash: "b", name: "Beta Show", size_bytes: 300u64, seeders: 50u64, source: "eztv", magnet: "m2", groups: GROUP_TV, reports_health: true }
+    let c = TorrentResult { info_hash: "c", name: "Dead Movie", size_bytes: 50u64, seeders: 0u64, source: "yts", magnet: "m3", groups: GROUP_MOVIES, reports_health: true }
+    let d = TorrentResult { info_hash: "d", name: "Unknown Health Game", size_bytes: 70u64, seeders: 0u64, source: "fitgirl", magnet: "m4", groups: GROUP_GAMES, reports_health: false }
+    let list: Vec<TorrentResult> = [a.clone(), b.clone(), c.clone(), d.clone()].to_vec()
+    let movies = filter_and_sort(list.clone(), CAT_MOVIES, true, "", 0u64)
+    assert movies.len() == 1u64
+    assert movies[0u64].info_hash == "a"
+    let games = filter_and_sort(list.clone(), CAT_GAMES, true, "", 0u64)
+    assert games.len() == 1u64
+    let all = filter_and_sort(list.clone(), CAT_ALL, false, "", 0u64)
+    assert all.len() == 4u64
+    assert all[0u64].info_hash == "b"
+    let searched = filter_and_sort(list.clone(), CAT_ALL, false, "alpha", 0u64)
+    assert searched.len() == 1u64
+    let by_size = filter_and_sort(list.clone(), CAT_ALL, false, "", 2u64)
+    assert by_size[0u64].info_hash == "b"
+}

@@ -1,0 +1,577 @@
+/// Download engine: a native Blood worker that supervises aria2c over its local JSON-RPC API.
+namespace torlink
+
+pub const RPC_PORT: u16 = 16800u16
+pub const RPC_SECRET: str = "torlink-local"
+
+pub const DL_QUEUED: u64 = 0u64
+pub const DL_DOWNLOADING: u64 = 1u64
+pub const DL_PAUSED: u64 = 2u64
+pub const DL_FAILED: u64 = 3u64
+
+pub const SEED_READY: u64 = 0u64
+pub const SEED_ACTIVE: u64 = 1u64
+pub const SEED_PAUSED: u64 = 2u64
+pub const SEED_MISSING: u64 = 3u64
+
+pub const ACT_ADDED: u64 = 0u64
+pub const ACT_PAUSED: u64 = 1u64
+pub const ACT_RESUMED: u64 = 2u64
+pub const ACT_CANCELLED: u64 = 3u64
+pub const ACT_SEED_PAUSED: u64 = 4u64
+pub const ACT_SEED_RESUMED: u64 = 5u64
+pub const ACT_FORGOTTEN: u64 = 6u64
+pub const ACT_FAILED: u64 = 7u64
+
+@derive(std.Json, Eq, Show)
+pub struct DownloadItem {
+    pub id: str,
+    pub gid: str = "",
+    pub name: str = "",
+    pub magnet: str = "",
+    pub source: str = "",
+    pub dir: str = "",
+    pub status: u64 = 0u64,
+    pub total_bytes: u64 = 0u64,
+    pub done_bytes: u64 = 0u64,
+    pub speed: u64 = 0u64,
+    pub peers: u64 = 0u64,
+    pub eta: u64 = 0u64,
+    pub error: str = "",
+    pub added_at: u64 = 0u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HistoryItem {
+    pub id: str,
+    pub gid: str = "",
+    pub name: str = "",
+    pub magnet: str = "",
+    pub source: str = "",
+    pub dir: str = "",
+    pub size_bytes: u64 = 0u64,
+    pub completed_at: u64 = 0u64,
+    pub seed_enabled: bool = true,
+    pub seed_status: u64 = 0u64,
+    pub uploaded: u64 = 0u64,
+    pub upload_speed: u64 = 0u64,
+    pub peers: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct TransferUpdate {
+    pub id: str,
+    pub gid: str,
+    pub kind: u64,
+    pub phase: u64,
+    pub total_bytes: u64,
+    pub done_bytes: u64,
+    pub speed: u64,
+    pub upload_speed: u64,
+    pub uploaded: u64,
+    pub peers: u64,
+    pub eta: u64,
+    pub error: str,
+}
+
+pub enum EngineReq {
+    Poll,
+    Add { id: str, magnet: str, dir: str },
+    AddSeed { id: str, magnet: str, dir: str },
+    Pause { id: str },
+    Resume { id: str },
+    Cancel { id: str },
+    Retry { id: str, magnet: str, dir: str },
+    SeedPause { id: str },
+    SeedResume { id: str },
+    ForgetSeed { id: str },
+    Shutdown,
+}
+
+pub enum AppEvent {
+    SourceDone {
+        generation: u64,
+        idx: u64,
+        source_id: str,
+        label: str,
+        tag: str,
+        groups: u64,
+        reports_health: bool,
+        results: Vec<TorrentResult>,
+        error: str,
+    },
+    SearchDone { generation: u64 },
+    EngineReady { ok: bool, message: str },
+    EngineStatus { updates: Vec<TransferUpdate>, ready: bool, message: str },
+    EngineAdded { id: str, ok: bool, gid: str, message: str },
+    EngineActionResult { id: str, action: u64, ok: bool, gid: str, message: str },
+    ThumbReady { generation: u64, id: str, ok: bool, w: u32, h: u32, pixels: Vec<u8> },
+}
+
+// ---------------- aria2 JSON-RPC ----------------
+
+fn jstr(s: str) -> str {
+    std.json.encode<str>(s.clone())
+}
+
+fn rpc_post(body: str) -> Result<str, str> needs { http.Client } {
+    let raw_req = http.ClientRequest.post("http://127.0.0.1:${RPC_PORT}/jsonrpc")
+    let hdr_req = match (try raw_req.with_header("Content-Type", "application/json")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad RPC header".clone()),
+    }
+    let req = hdr_req
+        .with_text_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: 8_000u64, connect_ms: 2_000u64, headers_ms: 5_000u64, idle_ms: 5_000u64 })
+        .with_max_response_bytes(2u64 * 1024u64 * 1024u64)
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status != 200u16 { return .Err("RPC HTTP ${resp.status}".clone()) }
+    match (try resp.text()) {
+        .Ok(t) => .Ok(t),
+        .Err(e) => .Err(http_error_text(e)),
+    }
+}
+
+fn aria_str(c: std.json.Cursor, key: str) -> str {
+    match (try c.opt_str(key)) {
+        .Ok(.Some(v)) => v,
+        _ => "".clone(),
+    }
+}
+
+fn rpc_error_of(body: str) -> Option<str> {
+    let raw: Vec<u8> = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw)
+    let ec = match (try root.get_field("error")) {
+        .Ok(.Some(v)) => v,
+        _ => return .None,
+    }
+    let msg = aria_str(ec, "message")
+    if msg.is_empty() { .Some("aria2 RPC error".clone()) } else { .Some(msg) }
+}
+
+fn rpc_call(method: str, params_json: str) -> Result<str, str> needs { http.Client } {
+    let token = jstr("token:${RPC_SECRET}")
+    let body = if params_json.is_empty() {
+        "{\"jsonrpc\":\"2.0\",\"id\":\"torlink\",\"method\":${jstr(method)},\"params\":[${token}]}".clone()
+    } else {
+        "{\"jsonrpc\":\"2.0\",\"id\":\"torlink\",\"method\":${jstr(method)},\"params\":[${token},${params_json}]}".clone()
+    }
+    let text = rpc_post(body)?
+    match rpc_error_of(text.clone()) {
+        .Some(msg) => .Err(msg),
+        .None => .Ok(text),
+    }
+}
+
+pub fn rpc_simple(method: str, params_json: str) -> Result<str, str> needs { http.Client } {
+    let text = rpc_call(method, params_json)?
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw)
+    let res = match (try root.get_field("result")) {
+        .Ok(.Some(v)) => v,
+        .Err(_) => return .Err("invalid RPC response".clone()),
+        .Ok(.None) => return .Err("missing RPC result".clone()),
+    }
+    match (try res.as_str()) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid RPC result".clone()),
+    }
+}
+
+const STATUS_KEYS: str = "[\"gid\",\"status\",\"totalLength\",\"completedLength\",\"downloadSpeed\",\"uploadSpeed\",\"uploaded\",\"connections\",\"numSeeders\",\"seeder\",\"errorMessage\",\"followedBy\",\"infoHash\",\"dir\"]"
+
+struct AriaStatus {
+    gid: str = "",
+    status: str = "",
+    total: u64 = 0u64,
+    completed: u64 = 0u64,
+    speed: u64 = 0u64,
+    upload_speed: u64 = 0u64,
+    uploaded: u64 = 0u64,
+    connections: u64 = 0u64,
+    seeder: bool = false,
+    error: str = "",
+    followed_by: str = "",
+}
+
+fn aria_num(c: std.json.Cursor, key: str) -> u64 {
+    let v = aria_str(c, key)
+    parse_u64_loose(v)
+}
+
+fn parse_aria_status(res: std.json.Cursor) -> AriaStatus {
+    let followed = "".clone()
+    let fb_opt = match (try res.get_field("followedBy")) {
+        .Ok(v) => v,
+        .Err(_) => Option<std.json.Cursor>.None,
+    }
+    if fb_opt is .Some(arr) {
+        let cur = arr
+        let first_opt = match (try cur.next_elem()) {
+            .Ok(v) => v,
+            .Err(_) => Option<std.json.Cursor>.None,
+        }
+        if first_opt is .Some(first) {
+            match (try first.as_str()) {
+                .Ok(v) => { followed = v },
+                .Err(_) => (),
+            }
+        }
+    }
+    AriaStatus {
+        gid: aria_str(res, "gid"),
+        status: aria_str(res, "status"),
+        total: aria_num(res, "totalLength"),
+        completed: aria_num(res, "completedLength"),
+        speed: aria_num(res, "downloadSpeed"),
+        upload_speed: aria_num(res, "uploadSpeed"),
+        uploaded: aria_num(res, "uploaded"),
+        connections: aria_num(res, "connections"),
+        seeder: aria_str(res, "seeder") == "true",
+        error: aria_str(res, "errorMessage"),
+        followed_by: followed,
+    }
+}
+
+struct Tracked {
+    id: str,
+    gid: str,
+    kind: u64,
+}
+
+priv fn aria_phase(status: str, seeder: bool, has_follow: bool) -> u64 {
+    if has_follow {
+        if seeder { 3u64 } else { 1u64 }
+    } else if status == "active" {
+        if seeder { 3u64 } else { 1u64 }
+    } else if status == "waiting" { 0u64 }
+    else if status == "paused" { 2u64 }
+    else if status == "complete" { 6u64 }
+    else if status == "error" { 4u64 }
+    else { 5u64 }
+}
+
+fn poll_tracked(id: str, gid: str, kind: u64) -> Option<TransferUpdate> needs { http.Client } {
+    let params = "${jstr(gid)},${STATUS_KEYS}"
+    let text = match rpc_call("aria2.tellStatus", params) {
+        .Ok(v) => v,
+        .Err(e) => return .Some(TransferUpdate {
+            id: id.clone(), gid: gid.clone(), kind, phase: 5u64,
+            total_bytes: 0u64, done_bytes: 0u64, speed: 0u64, upload_speed: 0u64,
+            uploaded: 0u64, peers: 0u64, eta: 0u64, error: e,
+        }),
+    }
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw)
+    let res = match (try root.get_field("result")) {
+        .Ok(.Some(v)) => v,
+        .Err(_) => return .None,
+        .Ok(.None) => return .None,
+    }
+    let st = parse_aria_status(res)
+    // A magnet's metadata download finishes as its own small "complete" GID that points at the
+    // real torrent via followedBy. Keep treating that as downloading under the new GID.
+    let has_follow = !st.followed_by.is_empty()
+    let phase: u64 = aria_phase(st.status.clone(), st.seeder, has_follow)
+    let out_gid = if has_follow { st.followed_by.clone() } else { st.gid.clone() }
+    let total = if has_follow { 0u64 } else { st.total }
+    let done = if has_follow { 0u64 } else { st.completed }
+    let eta = if total > done && st.speed > 0u64 {
+        (total - done) / st.speed
+    } else { 0u64 }
+    .Some(TransferUpdate {
+        id: id.clone(),
+        gid: out_gid,
+        kind,
+        phase,
+        total_bytes: total,
+        done_bytes: done,
+        speed: st.speed,
+        upload_speed: st.upload_speed,
+        uploaded: st.uploaded,
+        peers: st.connections,
+        eta,
+        error: st.error,
+    })
+}
+
+// ---------------- aria2 process ----------------
+
+pub fn exe_dir_of(path: str) -> str {
+    let at = std.u64.MAX
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' || b == '/' { at = i }
+    }
+    if at == std.u64.MAX { "".clone() } else { path[0u64..at].clone() }
+}
+
+fn try_spawn_aria2(program: str, download_dir: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--enable-rpc=true")
+    std.sys.arg(mut cmd, "--rpc-listen-all=false")
+    std.sys.arg(mut cmd, "--rpc-listen-port=${RPC_PORT}")
+    std.sys.arg(mut cmd, "--rpc-secret=${RPC_SECRET}")
+    std.sys.arg(mut cmd, "--dir=${download_dir}")
+    std.sys.arg(mut cmd, "--continue=true")
+    std.sys.arg(mut cmd, "--seed-ratio=0.0")
+    std.sys.arg(mut cmd, "--follow-torrent=mem")
+    std.sys.arg(mut cmd, "--summary-interval=0")
+    std.sys.arg(mut cmd, "--console-log-level=error")
+    std.sys.arg(mut cmd, "--quiet=true")
+    std.sys.arg(mut cmd, "--bt-enable-lpd=false")
+    std.sys.arg(mut cmd, "--enable-dht=true")
+    std.sys.arg(mut cmd, "--listen-port=6881-6999")
+    std.sys.arg(mut cmd, "--dht-listen-port=6881-6999")
+    match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+        .Ok(child) => .Ok(child),
+        .Err(e) => .Err(std.text.show(e)),
+    }
+}
+
+fn spawn_aria2(download_dir: str, exe_dir: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let dir = exe_dir.clone()
+    let cands: Vec<str> = [
+        "tools\\aria2c.exe".clone(),
+        "tools\\aria2\\aria2c.exe".clone(),
+        "${dir}\\tools\\aria2c.exe".clone(),
+        "${dir}\\aria2c.exe".clone(),
+        "${dir}\\..\\tools\\aria2c.exe".clone(),
+        "aria2c".clone(),
+    ]
+    let last = "aria2c not found (place aria2c.exe in tools\\ beside the app)".clone()
+    for c in cands {
+        match try_spawn_aria2(c.clone(), download_dir.clone()) {
+            .Ok(child) => return .Ok(child),
+            .Err(e) => { last = e }
+        }
+    }
+    .Err(last)
+}
+
+fn wait_aria2_ready() -> bool needs { http.Client, std.tasks.Tasks } {
+    for _i in 0..40u64 {
+        match rpc_call("aria2.getVersion", "") {
+            .Ok(_) => return true,
+            .Err(_) => (),
+        }
+        match (try std.tasks.sleep(std.time.millis(120i64))) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+    false
+}
+
+fn tracked_set_gid(mut tracked: Vec<Tracked>, id: str, gid: str, kind: u64) {
+    for i in 0..tracked.len() {
+        if tracked[i].id == id {
+            tracked[i].gid = gid.clone()
+            tracked[i].kind = kind
+            return
+        }
+    }
+    tracked.push(Tracked { id: id.clone(), gid: gid.clone(), kind })
+}
+
+fn tracked_gid(tracked: Vec<Tracked>, id: str) -> str {
+    for t in tracked {
+        if t.id == id { return t.gid.clone() }
+    }
+    "".clone()
+}
+
+fn tracked_drop(mut tracked: Vec<Tracked>, id: str) {
+    let kept: Vec<Tracked> = []
+    for t in tracked {
+        if t.id != id { kept.push(t.clone()) }
+    }
+    tracked = kept
+}
+
+fn engine_do_add(move id: str, magnet: str, dir: str, kind: u64, mut tracked: Vec<Tracked>, evts: std.sync.Sink<AppEvent>, ready: bool, why: str) needs { http.Client } {
+    if !ready {
+        let _ = evts.send(AppEvent.EngineAdded { id, ok: false, gid: "".clone(), message: why.clone() })
+        return
+    }
+    let params = "[${jstr(magnet)}],{\"dir\":${jstr(dir)}}"
+    match rpc_simple("aria2.addUri", params) {
+        .Ok(gid) => {
+            tracked_set_gid(mut tracked, id.clone(), gid.clone(), kind)
+            let _ = evts.send(AppEvent.EngineAdded { id: id.clone(), ok: true, gid: gid.clone(), message: "".clone() })
+        }
+        .Err(e) => {
+            let _ = evts.send(AppEvent.EngineAdded { id: id.clone(), ok: false, gid: "".clone(), message: e })
+        }
+    }
+}
+
+fn engine_do_action(action: u64, move id: str, gid: str, mut tracked: Vec<Tracked>, evts: std.sync.Sink<AppEvent>, ready: bool, why: str) needs { http.Client } {
+    if !ready {
+        let _ = evts.send(AppEvent.EngineActionResult { id, action, ok: false, gid: "".clone(), message: why.clone() })
+        return
+    }
+    if gid.is_empty() {
+        let _ = evts.send(AppEvent.EngineActionResult { id, action, ok: false, gid: "".clone(), message: "not tracked by engine".clone() })
+        return
+    }
+    let params = "${jstr(gid)}"
+    if action == ACT_CANCELLED || action == ACT_FORGOTTEN {
+        match rpc_simple("aria2.forceRemove", params.clone()) {
+            .Ok(_) => (),
+            .Err(e) => {
+                if !e.contains("not found") && !e.contains("is not found") && !e.contains("cannot be removed") {
+                    let _ = evts.send(AppEvent.EngineActionResult { id: id.clone(), action, ok: false, gid: gid.clone(), message: e })
+                    return
+                }
+            }
+        }
+        let _ = rpc_simple("aria2.removeDownloadResult", params)
+        tracked_drop(mut tracked, id.clone())
+        let _ = evts.send(AppEvent.EngineActionResult { id: id.clone(), action, ok: true, gid: gid.clone(), message: "".clone() })
+        return
+    }
+    let method = if action == ACT_PAUSED || action == ACT_SEED_PAUSED { "aria2.pause" } else { "aria2.unpause" }
+    match rpc_simple(method, params) {
+        .Ok(_) => {
+            let _ = evts.send(AppEvent.EngineActionResult { id: id.clone(), action, ok: true, gid: gid.clone(), message: "".clone() })
+        }
+        .Err(e) => {
+            let _ = evts.send(AppEvent.EngineActionResult { id: id.clone(), action, ok: false, gid: gid.clone(), message: e })
+        }
+    }
+}
+
+fn engine_run_down(why: str, reqs: std.sync.Channel<EngineReq>, move evts: std.sync.Sink<AppEvent>) {
+    let _ = evts.send(AppEvent.EngineReady { ok: false, message: why.clone() })
+    let running = true
+    while running {
+        let req = match (try reqs.recv()) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        match move req {
+            EngineReq.Poll => {
+                let _ = evts.send(AppEvent.EngineStatus { updates: [], ready: false, message: why.clone() })
+            }
+            EngineReq.Add { id, .. } | EngineReq.AddSeed { id, .. } | EngineReq.Retry { id, .. } => {
+                let _ = evts.send(AppEvent.EngineAdded { id, ok: false, gid: "".clone(), message: why.clone() })
+            }
+            EngineReq.Pause { id } => { let _ = evts.send(AppEvent.EngineActionResult { id, action: ACT_PAUSED, ok: false, gid: "".clone(), message: why.clone() }) }
+            EngineReq.Resume { id } => { let _ = evts.send(AppEvent.EngineActionResult { id, action: ACT_RESUMED, ok: false, gid: "".clone(), message: why.clone() }) }
+            EngineReq.Cancel { id } => { let _ = evts.send(AppEvent.EngineActionResult { id, action: ACT_CANCELLED, ok: false, gid: "".clone(), message: why.clone() }) }
+            EngineReq.SeedPause { id } => { let _ = evts.send(AppEvent.EngineActionResult { id, action: ACT_SEED_PAUSED, ok: false, gid: "".clone(), message: why.clone() }) }
+            EngineReq.SeedResume { id } => { let _ = evts.send(AppEvent.EngineActionResult { id, action: ACT_SEED_RESUMED, ok: false, gid: "".clone(), message: why.clone() }) }
+            EngineReq.ForgetSeed { id } => { let _ = evts.send(AppEvent.EngineActionResult { id, action: ACT_FORGOTTEN, ok: false, gid: "".clone(), message: why.clone() }) }
+            EngineReq.Shutdown => break,
+        }
+    }
+    std.sync.Sink.release(move evts)
+}
+
+fn engine_run(move child: std.sys.IoChild, reqs: std.sync.Channel<EngineReq>, move evts: std.sync.Sink<AppEvent>, download_dir: str) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
+    let ready = wait_aria2_ready()
+    let why = if ready { "".clone() } else { "aria2c did not answer on local port ${RPC_PORT}".clone() }
+    let _ = evts.send(AppEvent.EngineReady { ok: ready, message: why.clone() })
+    if ready {
+        let _ = rpc_simple("aria2.changeGlobalOption", "{\"max-concurrent-downloads\":\"6\"}")
+    }
+    let tracked: Vec<Tracked> = []
+    let running = true
+    while running {
+        let req = match (try reqs.recv()) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        match move req {
+            EngineReq.Poll => {
+                if !ready {
+                    let _ = evts.send(AppEvent.EngineStatus { updates: [], ready: false, message: why.clone() })
+                } else {
+                    let updates: Vec<TransferUpdate> = []
+                    for i in 0..tracked.len() {
+                        let tid = tracked[i].id.clone()
+                        let tgid = tracked[i].gid.clone()
+                        let tkind = tracked[i].kind
+                        if poll_tracked(tid, tgid, tkind) is .Some(u) {
+                            tracked[i].gid = u.gid.clone()
+                            if tkind == 0u64 && (u.phase == 3u64 || u.phase == 6u64) {
+                                tracked[i].kind = 1u64
+                            }
+                            updates.push(u)
+                        }
+                    }
+                    let _ = evts.send(AppEvent.EngineStatus { updates, ready: true, message: "".clone() })
+                }
+            }
+            EngineReq.Add { id, magnet, dir } => {
+                engine_do_add(move id, magnet, dir, 0u64, mut tracked, evts, ready, why.clone())
+            }
+            EngineReq.Retry { id, magnet, dir } => {
+                engine_do_add(move id, magnet, dir, 0u64, mut tracked, evts, ready, why.clone())
+            }
+            EngineReq.AddSeed { id, magnet, dir } => {
+                engine_do_add(move id, magnet, dir, 1u64, mut tracked, evts, ready, why.clone())
+            }
+            EngineReq.Pause { id } => {
+                let gid = tracked_gid(tracked, id.clone())
+                engine_do_action(ACT_PAUSED, move id, gid, mut tracked, evts, ready, why.clone())
+            }
+            EngineReq.Resume { id } => {
+                let gid = tracked_gid(tracked, id.clone())
+                engine_do_action(ACT_RESUMED, move id, gid, mut tracked, evts, ready, why.clone())
+            }
+            EngineReq.Cancel { id } => {
+                let gid = tracked_gid(tracked, id.clone())
+                engine_do_action(ACT_CANCELLED, move id, gid, mut tracked, evts, ready, why.clone())
+            }
+            EngineReq.SeedPause { id } => {
+                let gid = tracked_gid(tracked, id.clone())
+                engine_do_action(ACT_SEED_PAUSED, move id, gid, mut tracked, evts, ready, why.clone())
+            }
+            EngineReq.SeedResume { id } => {
+                let gid = tracked_gid(tracked, id.clone())
+                engine_do_action(ACT_SEED_RESUMED, move id, gid, mut tracked, evts, ready, why.clone())
+            }
+            EngineReq.ForgetSeed { id } => {
+                let gid = tracked_gid(tracked, id.clone())
+                engine_do_action(ACT_FORGOTTEN, move id, gid, mut tracked, evts, ready, why.clone())
+            }
+            EngineReq.Shutdown => break,
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    std.sync.Sink.release(move evts)
+}
+
+pub fn engine_worker(reqs: std.sync.Channel<EngineReq>, move evts: std.sync.Sink<AppEvent>, download_dir: str, exe_dir: str) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
+    match spawn_aria2(download_dir.clone(), exe_dir) {
+        .Ok(child) => engine_run(move child, reqs, move evts, download_dir),
+        .Err(why) => engine_run_down(why, reqs, move evts),
+    }
+}
+
+test "aria phase keeps followed metadata downloads in the download list" {
+    assert aria_phase("complete".clone(), false, true) == 1u64
+    assert aria_phase("complete".clone(), false, false) == 6u64
+    assert aria_phase("active".clone(), true, false) == 3u64
+    assert aria_phase("active".clone(), false, false) == 1u64
+    assert aria_phase("paused".clone(), false, false) == 2u64
+    assert aria_phase("error".clone(), false, false) == 4u64
+}
+
+test "aria status parses followedBy and string numbers" {
+    let json = "{\"gid\":\"aaa\",\"status\":\"complete\",\"totalLength\":\"20857\",\"completedLength\":\"20857\",\"downloadSpeed\":\"0\",\"uploadSpeed\":\"0\",\"uploaded\":\"0\",\"connections\":\"7\",\"seeder\":\"false\",\"errorMessage\":\"\",\"followedBy\":[\"bbb\"],\"infoHash\":\"abc\",\"dir\":\"C:\\\\tmp\"}"
+    let raw: Vec<u8> = std.bytes.of_str(json)
+    let direct = std.json.Cursor.new(raw)
+    let st = parse_aria_status(direct)
+    assert st.gid == "aaa"
+    assert st.total == 20857u64
+    assert st.connections == 7u64
+    assert st.followed_by == "bbb"
+    assert !st.seeder
+}

@@ -42,7 +42,8 @@ static int g_have_last_rect = 0;
 static HANDLE g_proc = NULL;
 static HANDLE g_thread = NULL;
 static DWORD g_pid = 0;
-static HANDLE g_pipe = INVALID_HANDLE_VALUE;
+static HANDLE g_pipe_r = INVALID_HANDLE_VALUE;
+static HANDLE g_pipe_w = INVALID_HANDLE_VALUE;
 static CRITICAL_SECTION g_pipe_cs;
 static int g_pipe_cs_ready = 0;
 static volatile LONG g_pipe_stop = 0;
@@ -58,6 +59,12 @@ static volatile LONG g_core_idle = 1;
 static volatile LONG64 g_time_ms = 0;
 static volatile LONG64 g_dur_ms = 0;
 static volatile LONG g_pending_fs = -1;
+static volatile LONG g_osc_shown = 0;
+static POINT g_last_cursor;
+static int g_have_cursor = 0;
+static ULONGLONG g_last_cursor_tick = 0;
+static WNDPROC g_prev_main_proc = NULL;
+static HWND g_key_hook_hwnd = NULL;
 
 static void mpv_apply_bounds(void);
 static void mpv_send_line(const char *line);
@@ -77,6 +84,40 @@ static BOOL CALLBACK mpv_enum_main_cb(HWND hwnd, LPARAM lp) {
         return FALSE;
     }
     return TRUE;
+}
+
+static LRESULT CALLBACK mpv_main_key_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_open && msg == WM_KEYDOWN) {
+        int repeat = (lp & 0x40000000) != 0;
+        if (wp == VK_SPACE && !repeat) {
+            mpv_send_line("{\"command\":[\"cycle\",\"pause\"]}");
+            return 0;
+        }
+        if (wp == VK_LEFT && !repeat) {
+            mpv_send_line("{\"command\":[\"seek\",-10,\"relative+exact\"]}");
+            return 0;
+        }
+        if (wp == VK_RIGHT && !repeat) {
+            mpv_send_line("{\"command\":[\"seek\",10,\"relative+exact\"]}");
+            return 0;
+        }
+        if (wp == VK_ESCAPE && InterlockedCompareExchange(&g_custom_fs, 0, 0) != 0) {
+            InterlockedExchange(&g_pending_fs, 0);
+            return 0;
+        }
+    }
+    if (g_prev_main_proc != NULL) return CallWindowProcW(g_prev_main_proc, hwnd, msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void mpv_install_key_hook(HWND main) {
+    if (main == NULL || !IsWindow(main)) return;
+    if (g_key_hook_hwnd == main) return;
+    if (g_key_hook_hwnd != NULL && IsWindow(g_key_hook_hwnd) && g_prev_main_proc != NULL) {
+        SetWindowLongPtrW(g_key_hook_hwnd, GWLP_WNDPROC, (LONG_PTR)g_prev_main_proc);
+    }
+    g_prev_main_proc = (WNDPROC)SetWindowLongPtrW(main, GWLP_WNDPROC, (LONG_PTR)mpv_main_key_proc);
+    g_key_hook_hwnd = main;
 }
 
 static HWND mpv_find_main_hwnd(void) {
@@ -280,14 +321,27 @@ static void mpv_apply_bounds(void) {
     }
 }
 
+static void mpv_write_handle(HANDLE h, const char *line) {
+    if (h == INVALID_HANDLE_VALUE || line == NULL) return;
+    DWORD wrote = 0;
+    WriteFile(h, line, (DWORD)strlen(line), &wrote, NULL);
+    char nl = '\n';
+    WriteFile(h, &nl, 1, &wrote, NULL);
+}
+
 static void mpv_send_line(const char *line) {
     if (line == NULL || !g_pipe_cs_ready) return;
     EnterCriticalSection(&g_pipe_cs);
-    if (g_pipe != INVALID_HANDLE_VALUE) {
-        DWORD wrote = 0;
-        WriteFile(g_pipe, line, (DWORD)strlen(line), &wrote, NULL);
-        char nl = '\n';
-        WriteFile(g_pipe, &nl, 1, &wrote, NULL);
+    if (g_pipe_w != INVALID_HANDLE_VALUE) {
+        mpv_write_handle(g_pipe_w, line);
+        /* Drain command replies so the reply pipe buffer can never fill. */
+        DWORD avail = 0;
+        while (PeekNamedPipe(g_pipe_w, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            char tmp[512];
+            DWORD want = avail < (DWORD)sizeof(tmp) ? avail : (DWORD)sizeof(tmp);
+            DWORD got = 0;
+            if (!ReadFile(g_pipe_w, tmp, want, &got, NULL) || got == 0) break;
+        }
     }
     LeaveCriticalSection(&g_pipe_cs);
 }
@@ -395,13 +449,27 @@ static DWORD WINAPI mpv_reader_thread(LPVOID arg) {
     }
     if (h == INVALID_HANDLE_VALUE) return 0;
 
-    EnterCriticalSection(&g_pipe_cs);
-    if (InterlockedCompareExchange(&g_pipe_stop, 0, 0) != 0) {
-        LeaveCriticalSection(&g_pipe_cs);
+    HANDLE wh = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 40; i++) {
+        wh = CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (wh != INVALID_HANDLE_VALUE) break;
+        if (InterlockedCompareExchange(&g_pipe_stop, 0, 0) != 0) break;
+        Sleep(25);
+    }
+    if (wh == INVALID_HANDLE_VALUE) {
         CloseHandle(h);
         return 0;
     }
-    g_pipe = h;
+
+    EnterCriticalSection(&g_pipe_cs);
+    if (InterlockedCompareExchange(&g_pipe_stop, 0, 0) != 0) {
+        LeaveCriticalSection(&g_pipe_cs);
+        CloseHandle(wh);
+        CloseHandle(h);
+        return 0;
+    }
+    g_pipe_r = h;
+    g_pipe_w = wh;
     LeaveCriticalSection(&g_pipe_cs);
 
     static const char *obs[] = {
@@ -413,8 +481,12 @@ static DWORD WINAPI mpv_reader_thread(LPVOID arg) {
         "{\"command\":[\"observe_property\",6,\"fullscreen\"]}",
     };
     for (size_t i = 0; i < sizeof(obs) / sizeof(obs[0]); i++) {
-        mpv_send_line(obs[i]);
+        mpv_write_handle(h, obs[i]);
     }
+    mpv_write_handle(h, "{\"command\":[\"script-message\",\"osc-show\"]}");
+    InterlockedExchange(&g_osc_shown, 1);
+    g_last_cursor_tick = GetTickCount64();
+    g_have_cursor = 0;
 
     char line[8192];
     size_t len = 0;
@@ -440,14 +512,21 @@ static DWORD WINAPI mpv_reader_thread(LPVOID arg) {
     }
 
     EnterCriticalSection(&g_pipe_cs);
-    if (g_pipe == h) g_pipe = INVALID_HANDLE_VALUE;
+    int close_h = (g_pipe_r == h);
+    if (close_h) g_pipe_r = INVALID_HANDLE_VALUE;
+    int close_w = (wh != INVALID_HANDLE_VALUE && g_pipe_w == wh);
+    if (close_w) g_pipe_w = INVALID_HANDLE_VALUE;
     LeaveCriticalSection(&g_pipe_cs);
-    CloseHandle(h);
+    if (close_w) CloseHandle(wh);
+    if (close_h) CloseHandle(h);
     return 0;
 }
 
 static void mpv_reset_state(void) {
     InterlockedExchange(&g_pending_fs, -1);
+    InterlockedExchange(&g_osc_shown, 0);
+    g_have_cursor = 0;
+    g_last_cursor_tick = 0;
     InterlockedExchange(&g_loading, 0);
     InterlockedExchange(&g_failed, 0);
     InterlockedExchange(&g_found, 0);
@@ -460,7 +539,7 @@ static void mpv_reset_state(void) {
 
 static void mpv_stop_process(void) {
     InterlockedExchange(&g_pipe_stop, 1);
-    if (g_pipe != INVALID_HANDLE_VALUE) {
+    if (g_pipe_w != INVALID_HANDLE_VALUE) {
         mpv_send_line("{\"command\":[\"quit\"]}");
     }
     if (g_proc != NULL) {
@@ -476,9 +555,13 @@ static void mpv_stop_process(void) {
     }
     if (g_pipe_cs_ready) {
         EnterCriticalSection(&g_pipe_cs);
-        if (g_pipe != INVALID_HANDLE_VALUE) {
-            CloseHandle(g_pipe);
-            g_pipe = INVALID_HANDLE_VALUE;
+        if (g_pipe_r != INVALID_HANDLE_VALUE) {
+            CloseHandle(g_pipe_r);
+            g_pipe_r = INVALID_HANDLE_VALUE;
+        }
+        if (g_pipe_w != INVALID_HANDLE_VALUE) {
+            CloseHandle(g_pipe_w);
+            g_pipe_w = INVALID_HANDLE_VALUE;
         }
         LeaveCriticalSection(&g_pipe_cs);
     }
@@ -528,6 +611,7 @@ __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_
     HWND main = mpv_find_main_hwnd();
     if (main == NULL) return 0;
     g_main = main;
+    mpv_install_key_hook(main);
     if (!mpv_ensure_host()) return 0;
 
     mpv_stop_process();
@@ -548,8 +632,8 @@ __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_
     if (!mpv_append_w(cmd, 12000, &clen,
                       L" --no-config --no-terminal --idle=yes --keep-open=yes --force-window=yes"
                       L" --no-resume-playback --save-position-on-quit=no --hwdec=auto-safe"
-                      L" --sub-auto=fuzzy --osc=yes"
-                      L" --script-opts=osc-visibility=always")) return 0;
+                      L" --sub-auto=fuzzy --osc=yes --cursor-autohide=1000"
+                      L" --script-opts=osc-visibility=auto")) return 0;
 
     wchar_t opt[512];
     swprintf(opt, 512, L" --wid=%llu", (unsigned long long)(uintptr_t)g_host);
@@ -662,6 +746,35 @@ __declspec(dllexport) uint32_t torlink_mpv_flags(void) {
     if ((esc & 0x0001) != 0 && InterlockedCompareExchange(&g_custom_fs, 0, 0) != 0
         && mpv_foreground_is_ours()) {
         InterlockedExchange(&g_pending_fs, 0);
+    }
+    if (g_open && g_host != NULL && IsWindow(g_host) && g_pipe_w != INVALID_HANDLE_VALUE) {
+        POINT pt;
+        RECT hr;
+        if (GetCursorPos(&pt) && GetWindowRect(g_host, &hr)) {
+            int inside = PtInRect(&hr, pt) ? 1 : 0;
+            int moved = !g_have_cursor || pt.x != g_last_cursor.x || pt.y != g_last_cursor.y;
+            if (moved) {
+                g_last_cursor = pt;
+                g_have_cursor = 1;
+            }
+            ULONGLONG now = GetTickCount64();
+            if (inside && moved) {
+                g_last_cursor_tick = now;
+                if (InterlockedExchange(&g_osc_shown, 1) == 0) {
+                    mpv_send_line("{\"command\":[\"script-message\",\"osc-show\"]}");
+                }
+            } else if (inside) {
+                if (InterlockedCompareExchange(&g_osc_shown, 0, 0) != 0 && now - g_last_cursor_tick >= 1000ULL) {
+                    if (InterlockedExchange(&g_osc_shown, 0) != 0) {
+                        mpv_send_line("{\"command\":[\"script-message\",\"osc-hide\"]}");
+                    }
+                }
+            } else {
+                if (InterlockedExchange(&g_osc_shown, 0) != 0) {
+                    mpv_send_line("{\"command\":[\"script-message\",\"osc-hide\"]}");
+                }
+            }
+        }
     }
     uint32_t f = 0;
     int alive = 0;

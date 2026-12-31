@@ -1446,7 +1446,7 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
             let hint = if s.player_native {
-                "Native player: bundled FFmpeg codecs decode MKV, HEVC 10-bit, AV1 and EAC3 instantly with hardware decoding. Click the video for controls; Esc exits fullscreen. Progress syncs with Streamyfin.".clone()
+                "Native player: bundled FFmpeg codecs decode MKV, HEVC 10-bit, AV1 and EAC3 instantly with hardware decoding. Move the mouse for controls; Space pauses, Left/Right seek 10s, double-click or F toggles fullscreen, Esc exits. Progress syncs with Streamyfin.".clone()
             } else if !s.player_local_id.is_empty() {
                 "Local theater: hardware-decoded playback via WebView2. Sidecar VTT/SRT subtitles are available in the player's CC menu; progress syncs with Streamyfin.".clone()
             } else {

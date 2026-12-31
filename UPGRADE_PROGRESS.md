@@ -220,3 +220,15 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Verified isolated: header Fullscreen button enters fullscreen; double-click enters and exits fullscreen; OSC fullscreen button enters fullscreen; Esc exits fullscreen; mpv pause click still works while the main window keeps keyboard focus.
 - Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.5**.
+
+---
+
+# v0.12.6 - Cursor-synced player controls and keyboard shortcuts
+
+- [x] Native player OSC now follows cursor visibility: `osc-visibility=auto` plus Torlink-side cursor tracking over mpv IPC (`script-message osc-show/osc-hide`). Controls appear when the mouse moves over the video, hide after 1s of no movement together with mpv's cursor autohide, hide when the cursor leaves the player, and reappear on re-entry. (mpv's own auto mode does not react while the host overlay is non-activating.)
+- [x] Keyboard shortcuts for the native player: Space pauses/resumes, Left/Right seek backward/forward 10 seconds (`seek ±10 relative+exact`). Implemented by subclassing the main window WndProc so keys work while the Torlink window keeps focus; auto-repeat is ignored.
+- [x] Fixed IPC plumbing: observe commands are sent on the reader connection (mpv only delivers property events to the requesting client) and command writes use a separate full-duplex connection with response draining; commands are no longer dropped after the first reply. This also restores live player status/progress updates.
+- [x] Updated native player hint/README with the new controls.
+- Verified isolated: OSC hidden at startup after idle, shown on mouse move, hidden after 1s idle, hidden when cursor leaves and shown on re-entry; Space toggled pause both ways; Right/Left seeked about +10s/-10s; app stayed alive; status shows "Playing in native player".
+- Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.6**.

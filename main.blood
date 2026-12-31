@@ -466,9 +466,13 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 }
             } else if kind == AI_KIND_ASSISTANT {
                 if ok {
+                    s.ai_answer = text.clone()
+                    s.ai_answer_ok = true
                     s.ai_status = truncate("AI: ${text.clone()}", 170u64)
                     set_notice(mut s, "AI: ${truncate(text.clone(), 90u64)}", 1u64)
                 } else {
+                    s.ai_answer = error.clone()
+                    s.ai_answer_ok = false
                     s.ai_status = truncate(error.clone(), 160u64)
                     set_notice(mut s, "AI assistant failed: ${truncate(error, 70u64)}", 3u64)
                 }
@@ -486,6 +490,9 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 s.ai_digest_tick = s.ticks
                 if ok {
                     s.ai_digest_last = text.clone()
+                    s.ai_answer = text.clone()
+                    s.ai_answer_prompt = "Daily digest".clone()
+                    s.ai_answer_ok = true
                     s.ai_status = truncate("Digest: ${text.clone()}", 170u64)
                     let _ = notify_user("Torlink AI daily digest", truncate(text.clone(), 180u64))
                     set_notice(mut s, "AI daily digest sent to Windows notifications.", 1u64)
@@ -1607,6 +1614,34 @@ fn ai_control_poll(mut s: AppState, eng_sink: std.sync.Sink<EngineReq>) needs { 
             s.config.ai_daily_suggestions = f[1u64] == "1"
             let _ = save_config(s.config.clone())
         }
+    }
+}
+
+fn ai_submit_question(mut s: AppState, ai_sink: std.sync.Sink<AiReq>, prompt: str) needs { std.sys.Env, std.sys.Fs } {
+    let p = prompt.trim().clone()
+    if p.is_empty() {
+        set_notice(mut s, "Type a question for the AI assistant first.", 0u64)
+        return
+    }
+    if s.config.ai_provider.trim().is_empty() {
+        set_notice(mut s, "Choose an AI subscription provider in AI settings first.", 3u64)
+        return
+    }
+    if s.ai_busy {
+        set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
+        return
+    }
+    if ai_sink.try_send(ai_make_assistant_req(p.clone())) is .Ok(_) {
+        s.ai_busy = true
+        s.ai_testing = false
+        s.ai_status = "Asking AI: ${truncate(p.clone(), 80u64)}".clone()
+        s.ai_status_ok = true
+        s.ai_answer = "".clone()
+        s.ai_answer_prompt = p.clone()
+        s.ai_answer_ok = true
+        set_notice(mut s, "Asking AI about your library...", 2u64)
+    } else {
+        set_notice(mut s, "AI worker unavailable.", 3u64)
     }
 }
 
@@ -2942,6 +2977,8 @@ fn handle_msg(
                     .Some(req) => {
                         if ai_sink.try_send(req) is .Ok(_) {
                             s.ai_busy = true
+                            s.ai_answer = "".clone()
+                            s.ai_answer_prompt = "".clone()
                             s.ai_status = "AI is translating a sidecar subtitle to English...".clone()
                             s.ai_status_ok = true
                             set_notice(mut s, "AI is translating the next non-English subtitle...", 2u64)
@@ -2960,6 +2997,8 @@ fn handle_msg(
                 set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
             } else if ai_sink.try_send(ai_make_triage_req()) is .Ok(_) {
                 s.ai_busy = true
+                s.ai_answer = "".clone()
+                s.ai_answer_prompt = "".clone()
                 s.ai_status = "AI is triaging downloads...".clone()
                 s.ai_status_ok = true
                 set_notice(mut s, "AI is analyzing downloads for triage...", 2u64)
@@ -2988,6 +3027,9 @@ fn handle_msg(
                 set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
             } else if ai_sink.try_send(ai_make_digest_req()) is .Ok(_) {
                 s.ai_busy = true
+                s.ai_answer = "".clone()
+                s.ai_answer_prompt = "Daily digest".clone()
+                s.ai_answer_ok = true
                 s.ai_status = "Writing the daily AI digest...".clone()
                 s.ai_status_ok = true
                 set_notice(mut s, "Writing the daily AI digest...", 2u64)
@@ -3028,20 +3070,37 @@ fn handle_msg(
         }
         Msg.AiAskPalette(prompt) => {
             let p = prompt.trim().clone()
-            if p.is_empty() { return }
             s.palette_open = false
-            if s.config.ai_provider.trim().is_empty() {
-                set_notice(mut s, "Choose an AI subscription provider in Settings first.", 3u64)
-            } else if s.ai_busy {
-                set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
-            } else if ai_sink.try_send(ai_make_assistant_req(p.clone())) is .Ok(_) {
-                s.ai_busy = true
-                s.ai_status = "Asking AI: ${truncate(p, 80u64)}".clone()
-                s.ai_status_ok = true
-                set_notice(mut s, "Asking AI about your library...", 2u64)
-            } else {
-                set_notice(mut s, "AI worker unavailable.", 3u64)
-            }
+            s.ai_overlay_open = true
+            s.ai_prompt_input = p.clone()
+            ai_submit_question(mut s, ai_sink, p)
+        }
+        Msg.AiOverlayOpen => {
+            s.ai_overlay_open = true
+            s.palette_open = false
+            s.stream_ctx_open = false
+            s.local_ctx_open = false
+            s.ai_models_open = false
+        }
+        Msg.AiOverlayClose => {
+            s.ai_overlay_open = false
+        }
+        Msg.AiPromptChanged(text) => {
+            s.ai_prompt_input = text
+        }
+        Msg.AiAsk => {
+            let p = s.ai_prompt_input.trim().clone()
+            ai_submit_question(mut s, ai_sink, p)
+        }
+        Msg.OpenAiSettings => {
+            s.ai_overlay_open = false
+            s.palette_open = false
+            s.stream_ctx_open = false
+            s.local_ctx_open = false
+            s.ai_models_open = false
+            s.settings_filter = "AI Assistant".clone()
+            s.screen = CAT_SETTINGS
+            s.workspace = 1u64
         }
         Msg.TorrentSearchFor(q) => {
             let query = q.trim().clone()
@@ -3111,6 +3170,8 @@ fn handle_msg(
                 set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
             } else if ai_sink.try_send(ai_make_daily_req()) is .Ok(_) {
                 s.ai_busy = true
+                s.ai_answer = "".clone()
+                s.ai_answer_prompt = "".clone()
                 s.ai_status = "Generating daily AI picks...".clone()
                 s.ai_status_ok = true
                 set_notice(mut s, "Generating daily AI picks in the background...", 2u64)
@@ -3125,6 +3186,8 @@ fn handle_msg(
                 set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
             } else if ai_sink.try_send(ai_make_metadata_req()) is .Ok(_) {
                 s.ai_busy = true
+                s.ai_answer = "".clone()
+                s.ai_answer_prompt = "".clone()
                 s.ai_status = "AI is checking the Local Library for missing metadata...".clone()
                 s.ai_status_ok = true
                 set_notice(mut s, "AI is scanning the Local Library for missing metadata...", 2u64)
@@ -3139,6 +3202,8 @@ fn handle_msg(
                 set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
             } else if ai_sink.try_send(ai_make_organize_req()) is .Ok(_) {
                 s.ai_busy = true
+                s.ai_answer = "".clone()
+                s.ai_answer_prompt = "".clone()
                 s.ai_status = "AI is building an organize plan...".clone()
                 s.ai_status_ok = true
                 set_notice(mut s, "AI is analyzing file names and building an organize plan...", 2u64)

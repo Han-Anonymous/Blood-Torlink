@@ -512,6 +512,46 @@ priv fn stream_nav_item(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
     }
 }
 
+fn ai_sidebar_item(s: AppState, mut v: ui.View<Msg>) {
+    let ready = !s.config.ai_provider.trim().is_empty()
+    let tone = if ready { c_accent2() } else { c_warn() }
+    let st = if s.ai_overlay_open {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(c_sidebar(), c_accent2(), 0.20)),
+            hover_bg: .Some(ui.Color.over_srgb(c_sidebar(), c_accent2(), 0.26)),
+            border_w: 1.0,
+            border: .Some(c_accent2().scale_alpha(0.5)),
+            radius: 10.0,
+            pad: ui.Insets.xy(8.0, 6.0),
+            animate: true,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .None,
+            hover_bg: .Some(c_card()),
+            pressed_bg: .Some(c_card_hover()),
+            radius: 10.0,
+            pad: ui.Insets.xy(8.0, 6.0),
+            animate: true,
+        })
+    }
+    let lbl_face = if s.ai_overlay_open { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let lbl_c = if ready { c_text() } else { c_muted() }
+    let dot_c = if ready { c_accent2() } else { c_warn() }
+    let dot_st = v.style(ui.Style { bg: .Some(dot_c), radius: 4.0 })
+    v.row("nav_ai", ui.Box { h: .Hug, align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(Msg.AiOverlayOpen)
+        nav_icon_tile(mut v, "nav_tile", "sparkles", tone, s.ai_overlay_open)
+        v.text("label", "AI Assistant", ts(mut v, 13.0, lbl_face, lbl_c))
+        v.space()
+        if s.ai_busy {
+            ui.kit.spinner(mut v, "ai_nav_spin", 14.0, c_warn())
+        } else {
+            v.rect("ai_nav_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+        }
+    }
+}
+
 fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(c_sidebar()), pad: ui.Insets.xy(12.0, 12.0) })
     let mark_box = v.style(ui.Style {
@@ -572,6 +612,7 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
         }
         v.space()
         v.rect("divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+        ai_sidebar_item(s, mut v)
         nav_item(mut v, "nav_settings", "Settings", CAT_SETTINGS, s.screen == CAT_SETTINGS, 0u64, s.update_available)
         let eng_c = if s.engine_ready { c_good() } else { c_warn() }
         let eng_txt = ts(mut v, 10.5, ui.FACE_MEDIUM, eng_c)
@@ -612,6 +653,7 @@ fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
                 action_button(mut v, "stream_search_btn", "magnifyingglass", "Search", .Fixed { pt: 108.0 }, 42.0, 0u64, .StreamSearchSubmit)
                 action_button(mut v, "stream_home_btn", "sparkles", "Discover", .Fixed { pt: 104.0 }, 42.0, 1u64, .PickStreamView(STREAM_VIEW_HOME))
                 action_button(mut v, "palette_btn_top", "command", "Quick", .Fixed { pt: 78.0 }, 42.0, 1u64, .PaletteOpen)
+                action_button(mut v, "ai_top_btn", "sparkles", "AI", .Fixed { pt: 68.0 }, 42.0, 1u64, .AiOverlayOpen)
             }
         }
     } else {
@@ -629,6 +671,7 @@ fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
                 } else {
                     action_button(mut v, "ai_expand_btn", "sparkles", "AI expand", .Fixed { pt: 106.0 }, 42.0, 1u64, .AiExpandSearch)
                 }
+                action_button(mut v, "ai_top_btn", "sparkles", "AI", .Fixed { pt: 68.0 }, 42.0, 1u64, .AiOverlayOpen)
             }
             if !s.ai_search_variants.is_empty() {
                 v.row("ai_variants_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
@@ -1779,6 +1822,162 @@ fn pal_natural_items(s: AppState, q: str) -> Vec<LocalItem> {
     out
 }
 
+fn draw_ai_overlay(s: AppState, mut v: ui.View<Msg>) {
+    if !s.ai_overlay_open { return }
+    let provider = s.config.ai_provider.trim().clone()
+    let prov_ok = !provider.is_empty()
+    let prov_label = if provider.is_empty() { "Off".clone() } else if provider == "opencode" { "OpenCode".clone() } else { "Hermes Agent".clone() }
+    let tone = if provider == "hermes" { ui.Color.srgb(251u8, 191u8, 36u8, 1.0) } else { c_accent2() }
+    let model_txt = if s.config.ai_model.trim().is_empty() { "provider default model".clone() } else { s.config.ai_model.clone() }
+    let header_sub = if prov_ok { "${prov_label}  -  ${model_txt}".clone() } else { "Not configured - connect OpenCode or Hermes in AI settings".clone() }
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("ai_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.AiOverlayClose)
+        let bd_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(4u8, 3u8, 9u8, 0.58)) })
+        v.col("ai_backdrop", ui.Box { w: .Fill, h: .Fill, style: bd_st }) { mut v =>
+            v.on_click(Msg.AiOverlayClose)
+        }
+        v.col("ai_pos", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.spacer("ai_top", .Fill, .Fixed { pt: 64.0 })
+            let panel_st = v.style(ui.Style {
+                overlay: true,
+                blocks_input: true,
+                bg: .Some(c_panel()),
+                border_w: 1.0,
+                border: .Some(tone.scale_alpha(0.55)),
+                radius: 16.0,
+                pad: ui.Insets.all(14.0),
+                shadow_blur: 34.0,
+                shadow_dy: 12.0,
+                shadow_alpha: 0.55,
+                fade_enter: true,
+                enter_dy: 6.0,
+                animate: true,
+            })
+            v.col("ai_panel", ui.Box { w: .Fixed { pt: 760.0 }, h: .Hug, gap: 9.0, style: panel_st }) { mut v =>
+                v.row("ai_ov_head", ui.Box { h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                    icon_tile(mut v, "ai_ov_ic", "sparkles", tone.scale_alpha(0.15), tone, 34.0, 9.0)
+                    v.col("ai_ov_titles", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("ai_ov_title", "AI Assistant", ts(mut v, 16.0, ui.FACE_SEMIBOLD, c_text()))
+                        v.text("ai_ov_sub", truncate(header_sub.clone(), 78u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                    }
+                    v.space()
+                    if prov_ok {
+                        icon_pill(mut v, "ai_ov_ready", "checkmark.circle.fill", "Connected", c_good(), 9.5)
+                    } else {
+                        icon_pill(mut v, "ai_ov_off", "exclamationmark.triangle.fill", "Setup needed", c_warn(), 9.5)
+                    }
+                    action_button(mut v, "ai_ov_settings", "gearshape", "AI settings", .Hug, 30.0, 1u64, .OpenAiSettings)
+                    action_button(mut v, "ai_ov_close", "xmark", "Close", .Hug, 30.0, 3u64, .AiOverlayClose)
+                }
+                if !prov_ok {
+                    let setup_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.over_srgb(c_card(), c_warn(), 0.10)),
+                        border_w: 1.0,
+                        border: .Some(c_warn().scale_alpha(0.4)),
+                        radius: 11.0,
+                        pad: ui.Insets.xy(12.0, 10.0),
+                        animate: true,
+                    })
+                    v.col("ai_ov_setup", ui.Box { h: .Hug, gap: 7.0, style: setup_st }) { mut v =>
+                        v.text("ai_ov_setup_t", "Connect an AI subscription to enable the assistant", ts(mut v, 13.0, ui.FACE_SEMIBOLD, c_text()))
+                        v.text("ai_ov_setup_d", "Open AI settings, choose OpenCode or Hermes Agent (or a quick preset), sign in with your existing subscription, then Test connection. No API keys are stored by Torlink.".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
+                        v.row("ai_ov_setup_actions", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            action_button(mut v, "ai_ov_setup_btn", "sparkles", "Open AI settings", .Hug, 34.0, 0u64, .OpenAiSettings)
+                            v.text("ai_ov_setup_hint", "Opens Settings filtered to the AI Assistant card.".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                        }
+                    }
+                } else {
+                    v.row("ai_ov_status_row", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                        if s.config.ai_daily_suggestions { icon_pill(mut v, "ai_ov_daily", "calendar", "Daily picks on", c_accent2(), 9.5) }
+                        if s.ai_suggestions.len() > 0u64 { icon_pill(mut v, "ai_ov_picks", "star.fill", "${s.ai_suggestions.len()} picks saved", c_warn(), 9.5) }
+                        if s.ai_collections.len() > 0u64 { icon_pill(mut v, "ai_ov_cols", "sparkles", "${s.ai_collections.len()} mood collections", c_accent2(), 9.5) }
+                        if s.ai_triage_count > 0u64 { icon_pill(mut v, "ai_ov_triage", "pause.circle", "${s.ai_triage_count} triage items", c_warn(), 9.5) }
+                        if s.ai_busy {
+                            ui.kit.spinner(mut v, "ai_ov_spin", 15.0, c_warn())
+                            v.text("ai_ov_busy", truncate(s.ai_status.clone(), 58u64), ts(mut v, 11.0, ui.FACE_MEDIUM, c_warn()))
+                        }
+                        v.space()
+                        action_button(mut v, "ai_ov_login", "key", "Sign in", .Hug, 30.0, 1u64, .AiOpenLogin)
+                        action_button(mut v, "ai_ov_test", "bolt.fill", "Test", .Hug, 30.0, 0u64, .AiTestConnection)
+                    }
+                    let f_st = field_style(mut v)
+                    let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: f_st, font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR)) }
+                    v.row("ai_ov_ask_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.field("ai_ov_prompt", "Ask AI about your library, downloads, gaps, or what to watch...", s.ai_prompt_input.clone(), spec, |move text| Msg.AiPromptChanged(text))
+                        v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.AiAsk)
+                        let ask_lbl = if s.ai_busy { "Busy..." } else { "Ask" }
+                        action_button(mut v, "ai_ov_ask", "arrow.up.circle.fill", ask_lbl, .Fixed { pt: 86.0 }, 40.0, 0u64, .AiAsk)
+                    }
+                    v.row("ai_ov_tools1", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                        action_button(mut v, "ai_ov_daily_btn", "calendar", "Daily picks", .Hug, 30.0, 1u64, .AiRunDaily)
+                        action_button(mut v, "ai_ov_meta_btn", "info.circle", "Metadata + covers", .Hug, 30.0, 1u64, .AiRunMetadata)
+                        action_button(mut v, "ai_ov_org_btn", "folder", "Organize plan", .Hug, 30.0, 1u64, .AiRunOrganize)
+                        action_button(mut v, "ai_ov_sub_btn", "captions.bubble", "Translate subtitles", .Hug, 30.0, 1u64, .AiTranslateSubs)
+                    }
+                    v.row("ai_ov_tools2", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                        action_button(mut v, "ai_ov_triage_btn", "bolt.fill", "Triage downloads", .Hug, 30.0, 1u64, .AiTriage)
+                        let pause_lbl = if s.ai_triage_count > 0u64 { "Pause low-priority (${s.ai_triage_count})".clone() } else { "Pause low-priority".clone() }
+                        action_button(mut v, "ai_ov_pause_btn", "pause.circle", pause_lbl, .Hug, 30.0, 1u64, .AiApplyTriage)
+                        action_button(mut v, "ai_ov_digest_btn", "info.circle", "Daily digest", .Hug, 30.0, 1u64, .AiDigest)
+                        action_button(mut v, "ai_ov_apply_btn", "folder", "Apply organize plan", .Hug, 30.0, 1u64, .AiOrganizeApplyPrompt)
+                        action_button(mut v, "ai_ov_rollback_btn", "arrow.clockwise", "Rollback", .Hug, 30.0, 2u64, .AiOrganizeRollback)
+                    }
+                    if s.ai_confirm_apply {
+                        let confirm_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.over_srgb(c_card(), c_warn(), 0.12)),
+                            border_w: 1.0,
+                            border: .Some(c_warn().scale_alpha(0.6)),
+                            radius: 10.0,
+                            pad: ui.Insets.xy(10.0, 8.0),
+                            animate: true,
+                        })
+                        v.row("ai_ov_confirm", ui.Box { h: .Hug, align: .Center, gap: 8.0, style: confirm_st }) { mut v =>
+                            v.text("ai_ov_confirm_t", "Apply AI organize plan? Files are hardlinked (or copied) into the library; originals are never deleted. Rollback log kept.".clone(), ts(mut v, 11.0, ui.FACE_MEDIUM, c_text()))
+                            v.space()
+                            action_button(mut v, "ai_ov_confirm_yes", "checkmark", "Confirm", .Hug, 28.0, 0u64, .AiOrganizeApplyConfirm)
+                            action_button(mut v, "ai_ov_confirm_no", "xmark", "Cancel", .Hug, 28.0, 3u64, .AiOrganizeCancel)
+                        }
+                    }
+                }
+                let ans_st = v.style(ui.Style {
+                    bg: .Some(c_field()),
+                    border_w: 1.0,
+                    border: .Some(c_border()),
+                    radius: 11.0,
+                    pad: ui.Insets.xy(12.0, 10.0),
+                })
+                v.col("ai_ov_answer_box", ui.Box { h: .Hug, gap: 6.0, style: ans_st }) { mut v =>
+                    if s.ai_busy {
+                        v.row("ai_ov_ans_busy", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            ui.kit.spinner(mut v, "ai_ov_ans_spin", 16.0, c_warn())
+                            let busy_t = if s.ai_status.is_empty() { "Working...".clone() } else { s.ai_status.clone() }
+                            v.text("ai_ov_ans_busy_t", busy_t, ts(mut v, 12.0, ui.FACE_MEDIUM, c_warn()))
+                        }
+                    } else if !s.ai_answer.is_empty() {
+                        if !s.ai_answer_prompt.is_empty() {
+                            let plbl = if s.ai_answer_prompt == "Daily digest" { "Latest AI daily digest".clone() } else { "You asked: ${truncate(s.ai_answer_prompt.clone(), 96u64)}".clone() }
+                            v.text("ai_ov_ans_prompt", plbl, ts(mut v, 10.5, ui.FACE_MEDIUM, c_faint()))
+                        }
+                        let ac = if s.ai_answer_ok { c_text() } else { c_bad() }
+                        v.scroll("ai_ov_ans_scroll", ui.Box { h: .Fixed { pt: 190.0 }, gap: 4.0 }) { mut v =>
+                            v.text("ai_ov_ans_txt", s.ai_answer.clone(), ts(mut v, 12.0, ui.FACE_REGULAR, ac))
+                            v.spacer("ai_ov_ans_bottom", .Fill, .Fixed { pt: 4.0 })
+                        }
+                    } else if !s.ai_status.is_empty() {
+                        let sc = if s.ai_status_ok { c_good() } else { c_bad() }
+                        v.text("ai_ov_ans_status", s.ai_status.clone(), ts(mut v, 12.0, ui.FACE_MEDIUM, sc))
+                    } else {
+                        v.text("ai_ov_ans_hint", "Ask a question or run a quick AI tool above. Answers use your local library, progress, gaps, downloads and history as context.".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
+                    }
+                }
+                let foot = if prov_ok { "Also available via the Quick palette (Ctrl+K, type ai <question>) and torlink-cli ai / MCP. Esc closes this panel.".clone() } else { "Esc closes this panel.".clone() }
+                v.text("ai_ov_foot", foot, ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+            }
+        }
+    }
+}
+
 fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
     if !s.palette_open { return }
     let q = s.palette_query.trim().clone()
@@ -1851,7 +2050,7 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                             natural_shown = true
                             let prompt = if qlow.starts_with("ai ") { q[3u64..q.len()].clone() } else if qlow.starts_with("ask ") { q[4u64..q.len()].clone() } else { q[1u64..q.len()].clone() }
                             if s.config.ai_provider.trim().is_empty() {
-                                palette_row(mut v, "pal_ai_nokey", "sparkles", "AI assistant needs a subscription".clone(), "Open Settings > AI Assistant to connect OpenCode or Hermes".clone(), c_warn(), Msg.PickNav(CAT_SETTINGS))
+                                palette_row(mut v, "pal_ai_nokey", "sparkles", "AI assistant needs a subscription".clone(), "Open AI settings to connect OpenCode or Hermes".clone(), c_warn(), Msg.OpenAiSettings)
                             } else {
                                 palette_row(mut v, "pal_ai_ask", "sparkles", "Ask AI: ${truncate(prompt.clone(), 46u64)}".clone(), "Uses your library, progress, gaps and history".clone(), c_accent2(), Msg.AiAskPalette(prompt.clone()))
                             }
@@ -2131,6 +2330,7 @@ fn draw_ai_settings_card(s: AppState, mut v: ui.View<Msg>) {
         v.rect("ai_div2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_border()) }) })
         v.text("ai_tools_lbl", "AI-powered tools", lbl_st)
         v.row("ai_tools_a", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            action_button(mut v, "ai_open_btn", "sparkles", "Open AI assistant", .Hug, 32.0, 1u64, .AiOverlayOpen)
             action_button(mut v, "ai_daily_btn", if s.config.ai_daily_suggestions { "checkmark.circle.fill" } else { "calendar" }, if s.config.ai_daily_suggestions { "Daily picks enabled" } else { "Daily picks disabled" }, .Hug, 32.0, if s.config.ai_daily_suggestions { 4u64 } else { 1u64 }, .ToggleAiDaily)
             action_button(mut v, "ai_run_daily", "sparkles", "Generate daily picks", .Hug, 32.0, 1u64, .AiRunDaily)
             action_button(mut v, "ai_run_meta", "info.circle", "AI metadata + covers", .Hug, 32.0, 1u64, .AiRunMetadata)
@@ -2391,6 +2591,9 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         }
         if s.palette_open {
             draw_palette_overlay(s, mut v)
+        }
+        if s.ai_overlay_open {
+            draw_ai_overlay(s, mut v)
         }
         v.on_key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, Msg.PaletteOpen)
     }

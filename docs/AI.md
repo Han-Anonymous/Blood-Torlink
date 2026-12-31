@@ -112,6 +112,15 @@ Use command `torlink-cli.exe` with argument `mcp` (stdio transport). The server 
 
 The MCP server supports `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, and `prompts/list`.
 
+## Using AI in the desktop app
+
+- Click **AI Assistant** in the sidebar or **AI** in the top bar to open the AI Assistant panel.
+- If AI is off, press **Open AI settings** in the panel to jump straight to the AI card in Settings (the settings filter is set to "AI Assistant").
+- Choose OpenCode or Hermes Agent (or a quick preset), click **Sign in...** if needed, pick a model, and press **Test connection**.
+- In the panel you can ask natural-language questions about your library/downloads/gaps/history or run quick tools: Daily picks, Metadata + covers, Organize plan, Translate subtitles, Triage downloads, Pause low-priority, Daily digest, Apply organize plan, Rollback.
+- The Quick palette (`Ctrl+K`) also accepts `ai <question>`, `ask <question>` or `?<question>` and opens the assistant panel with the answer.
+- The Torrents workspace has an **AI expand** button next to the search box; generated daily picks and mood collections appear on Discover and Local Library.
+
 ## AI subscription providers (no API keys)
 
 Torlink can use an existing AI **subscription login** through local bridges — Torlink never stores provider tokens or asks for API keys.

@@ -245,3 +245,16 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified live check against the current release: Settings -> Updates shows "Installed: v0.12.6 - Latest release: v0.12.6 - You're up to date" (checked just now) with no API call.
 - Verification baseline: `blood check`, `blood test` (30/30), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.7**.
+
+---
+
+# v0.12.8 - Visible AI Assistant UI
+
+- [x] Added a visible **AI Assistant** sidebar item (always present in both workspaces, with Ready/Setup dot and busy spinner) and an **AI** button in both top bars. Previously AI features were only reachable from the lower Settings AI card, the Quick palette (`Ctrl+K`, `ai <question>`), Torrents AI expand, or CLI/MCP, so they were easy to miss.
+- [x] Added a dedicated **AI Assistant overlay**: provider/model status, Connected/Setup needed state, Sign in / Test connection, natural-language Ask box (Enter to ask), quick AI tools (Daily picks, Metadata + covers, Organize plan, Translate subtitles, Triage downloads, Pause low-priority, Daily digest, Apply organize plan + confirm, Rollback), full scrollable answer area, and AI settings shortcut.
+- [x] `Open AI settings` closes the overlay and jumps to Settings filtered to the AI Assistant card (using filter "AI Assistant" to avoid matching unrelated cards like Tailscale).
+- [x] AI assistant answers and daily digests are stored in full (`ai_answer`, `ai_answer_prompt`, `ai_answer_ok`) and shown in the overlay; palette `ai/ask/?` questions open the panel and display the answer instead of only a truncated notice.
+- [x] Added **Open AI assistant** shortcut in the Settings AI card and updated README + docs/AI.md with step-by-step usage.
+- Verified UI in isolated profile: sidebar/topbar entry points visible; setup overlay opens with Open AI settings jump (filtered AI card); connected overlay renders provider/model, tools and scrollable answer; AI settings jump works.
+- Verification baseline: `blood check`, `blood test` (30/30), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.8**.

@@ -102,6 +102,16 @@ The executable is linked as a Windows GUI-subsystem app (`/SUBSYSTEM:WINDOWS`) a
 - Queue and history live at `%LOCALAPPDATA%\torlink\data\downloads.json` and `history.json`; Stream state at `stream.json`; caches under `cache\`; staged updates under `data\updates\`.
 - “Copy magnet” uses a tiny native Win32 helper (`native/torlink_win.c`).
 
+## AI in the app
+
+Open the **AI Assistant** panel from the **AI Assistant** item in the sidebar or the **AI** button in the top bar (available in both workspaces). If AI is not configured yet, the panel shows a **Setup needed** state with an **Open AI settings** button that jumps directly to the AI Assistant card in Settings (Settings is filtered to that card).
+
+1. Choose **OpenCode** or **Hermes Agent** (or a quick preset).
+2. Click **Sign in...** if your provider bridge needs a login, pick a model, and press **Test connection**.
+3. Back in the AI Assistant panel, type a question in the Ask box (Enter or **Ask**) or run a quick tool: Daily picks, Metadata + covers, Organize plan, Translate subtitles, Triage downloads, Pause low-priority, Daily digest, Apply organize plan and Rollback.
+
+The same assistant is available from the **Quick** palette (`Ctrl+K`, then type `ai <question>`, `ask <question>` or `?<question>`), the Torrents workspace **AI expand** button, the Local Library/Discover AI picks and mood collections once daily picks are generated, and the CLI/MCP below.
+
 ## AI CLI & MCP (local agents)
 
 Torlink is AI-ready out of the box with a shared local control layer exposed two ways:

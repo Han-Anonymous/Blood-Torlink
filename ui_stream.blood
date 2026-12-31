@@ -946,6 +946,18 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                 let movie_watched = !tv && stream_is_watched(s.stream_data.clone(), watch_key("movie".clone(), media.id, 0u64, 0u64))
                 let score = format_score(d.vote_average)
                 let tagline = clean_text(d.tagline.clone())
+                let watch_ep = if tv {
+                    if s.stream_episodes.len() > 0u64 { s.stream_episodes[0u64].episode_number } else { 1u64 }
+                } else { 0u64 }
+                let (hero_qr_url, hero_qr_err) = current_stream_url(s, if tv { s.stream_season } else { 0u64 }, watch_ep)
+                let qr_tile_st = v.style(ui.Style {
+                    bg: .Some(c_card()),
+                    border_w: 1.0,
+                    border: .Some(c_border()),
+                    radius: 12.0,
+                    pad: ui.Insets.all(8.0),
+                    animate: true,
+                })
                 // Hero block
                 let hero_st = v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_border()), radius: 14.0, pad: ui.Insets.all(12.0), animate: true })
                 v.row("sd_hero", ui.Box { h: .Hug, align: .Start, gap: 14.0, style: hero_st }) { mut v =>
@@ -977,9 +989,6 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                             v.text("sd_overview", overview, ts(mut v, 12.0, ui.FACE_REGULAR, c_muted()))
                         }
                         v.row("sd_actions_a", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
-                            let watch_ep = if tv {
-                                if s.stream_episodes.len() > 0u64 { s.stream_episodes[0u64].episode_number } else { 1u64 }
-                            } else { 0u64 }
                             let watch_lbl = if tv { "Watch S${s.stream_season}E${watch_ep}" } else { "Watch now" }
                             action_button(mut v, "sd_watch", "play.fill", watch_lbl, .Hug, 34.0, 0u64, .StreamWatch { season: if tv { s.stream_season } else { 0u64 }, episode: watch_ep })
                             action_button(mut v, "sd_trailer", "play.circle", "Trailer", .Hug, 34.0, 1u64, .StreamOpenTrailer)
@@ -1000,6 +1009,36 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                                 v.text("sd_play_err", s.stream_play_error.clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_warn()))
                             }
                         }
+                    }
+                    v.col("sd_hero_qr", ui.Box { w: .Fixed { pt: 156.0 }, h: .Hug, gap: 6.0, align: .Center, style: qr_tile_st }) { mut v =>
+                        v.row("sd_qr_title_row", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                            v.system_symbol("sd_qr_ic", "qrcode", 15.0, 12.0, 1u8, ui.IconTint.Color { color: c_accent2() })
+                            v.text("sd_qr_t", "Watch on mobile", ts(mut v, 10.5, ui.FACE_SEMIBOLD, c_text()))
+                        }
+                        let has_hero_qr = !s.stream_qr_image.is_none() && s.stream_qr_image_url == hero_qr_url && !hero_qr_url.is_empty()
+                        if has_hero_qr {
+                            poster_card(mut v, "sd_qr_img", s.stream_qr_image, 122.0, 122.0, 8.0)
+                        } else {
+                            let ph_st = v.style(ui.Style { bg: .Some(c_field()), border_w: 1.0, border: .Some(c_border_hi()), radius: 8.0 })
+                            v.col("sd_qr_ph", ui.Box { w: .Fixed { pt: 122.0 }, h: .Fixed { pt: 122.0 }, align: .Center, justify: .Center, gap: 6.0, style: ph_st }) { mut v =>
+                                if hero_qr_err.is_empty() {
+                                    ui.kit.spinner(mut v, "sd_qr_spin", 20.0, c_accent2())
+                                    v.text("sd_qr_ph_t", "Generating QR...", ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+                                } else {
+                                    v.system_symbol("sd_qr_ph_ic", "exclamationmark.triangle.fill", 22.0, 18.0, 1u8, ui.IconTint.Color { color: c_warn() })
+                                    v.text("sd_qr_ph_t", "Switch source", ts(mut v, 10.0, ui.FACE_REGULAR, c_warn()))
+                                }
+                            }
+                        }
+                        let src_label = stream_source_def(s.stream_data.source.clone()).label
+                        let qr_sub = if !hero_qr_err.is_empty() {
+                            truncate(hero_qr_err, 24u64)
+                        } else if tv {
+                            "S${s.stream_season}E${watch_ep} via ${src_label}".clone()
+                        } else {
+                            "Scan on phone via ${src_label}".clone()
+                        }
+                        v.text("sd_qr_sub", truncate(qr_sub, 26u64), ts(mut v, 9.5, ui.FACE_REGULAR, if !hero_qr_err.is_empty() { c_warn() } else { c_faint() }))
                     }
                 }
                 // Stream source picker
@@ -1345,7 +1384,7 @@ pub fn draw_stream_overlay(s: AppState, mut v: ui.View<Msg>) {
     let in_pl = stream_in_playlist(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
     let vp = v.vp()
     let menu_w = 268.0
-    let est_h = 292.0
+    let est_h = 330.0
     let max_x = if vp.w - menu_w - 10.0 > 10.0 { vp.w - menu_w - 10.0 } else { 10.0 }
     let max_y = if vp.h - est_h - 10.0 > 10.0 { vp.h - est_h - 10.0 } else { 10.0 }
     let mx = s.stream_ctx_x.clamp(10.0, max_x)
@@ -1393,8 +1432,101 @@ pub fn draw_stream_overlay(s: AppState, mut v: ui.View<Msg>) {
                     v.rect("ctx_sep2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
                     ctx_item(mut v, "ctx_torrent", "arrow.down.circle", ui.Color.srgb(74u8, 222u8, 128u8, 1.0), "Download torrent", "Torrents".clone(), .StreamMediaTorrents(media.clone()))
                     ctx_item(mut v, "ctx_copy", "doc.on.doc", ui.Color.srgb(196u8, 181u8, 253u8, 1.0), "Copy title", "".clone(), .StreamCopyTitle(media.clone()))
+                    ctx_item(mut v, "ctx_qr", "qrcode", ui.Color.srgb(74u8, 222u8, 128u8, 1.0), "Show QR", "Mobile".clone(), .StreamMediaQr(media.clone()))
                 }
             }
+        }
+    }
+}
+
+pub fn draw_stream_qr_modal(s: AppState, mut v: ui.View<Msg>) {
+    if !s.stream_qr_modal { return }
+    let media = s.stream_qr_media.clone()
+    let title = if s.stream_qr_title.is_empty() { media_title(media.clone()) } else { s.stream_qr_title.clone() }
+    let yr = media_year(media.clone())
+    let typ = media_type_label(media.clone())
+    let src = stream_source_def(s.stream_data.source.clone())
+    let url = s.stream_qr_url.clone()
+    let has_qr = !s.stream_qr_image.is_none() && s.stream_qr_image_url == url && !url.is_empty()
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("stream_qr_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.StreamCloseQr)
+        let bd_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(4u8, 3u8, 9u8, 0.60)) })
+        v.col("stream_qr_backdrop", ui.Box { w: .Fill, h: .Fill, style: bd_st }) { mut v =>
+            v.on_click(Msg.StreamCloseQr)
+        }
+        v.col("stream_qr_pos", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.spacer("sqr_top", .Fill, .Fixed { pt: 1.0 })
+            let tone = media_accent(media.clone())
+            let top = ui.Color.over_srgb(c_panel(), tone, 0.16)
+            let panel_st = v.style(ui.Style {
+                overlay: true,
+                blocks_input: true,
+                bg: .Some(c_panel()),
+                gradient: .Some(ui.Gradient { from: top, to: c_panel(), vertical: true, rim_alpha: 0.40 }),
+                border_w: 1.0,
+                border: .Some(tone.scale_alpha(0.58)),
+                radius: 16.0,
+                pad: ui.Insets.all(14.0),
+                shadow_blur: 32.0,
+                shadow_dy: 10.0,
+                shadow_alpha: 0.55,
+                fade_enter: true,
+                enter_dy: 5.0,
+                animate: true,
+            })
+            v.col("stream_qr_panel", ui.Box { w: .Fixed { pt: 430.0 }, h: .Hug, gap: 10.0, style: panel_st }) { mut v =>
+                v.row("sqr_head", ui.Box { h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                    icon_tile(mut v, "sqr_ic", "qrcode", c_good().scale_alpha(0.16), c_good(), 34.0, 10.0)
+                    v.col("sqr_titles", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("sqr_t", "Watch on mobile", ts(mut v, 15.0, ui.FACE_SEMIBOLD, c_text()))
+                        let sub = if yr.is_empty() { "${title}  /  ${typ}".clone() } else { "${title}  /  ${typ}  /  ${yr}".clone() }
+                        v.text("sqr_sub", truncate(sub, 44u64), ts(mut v, 11.0, ui.FACE_MEDIUM, c_muted()))
+                    }
+                    v.space()
+                    action_button(mut v, "sqr_close_top", "xmark", "Close", .Hug, 30.0, 3u64, .StreamCloseQr)
+                }
+                v.row("sqr_qr_row", ui.Box { h: .Hug, justify: .Center }) { mut v =>
+                    if has_qr {
+                        poster_card(mut v, "sqr_img", s.stream_qr_image, 230.0, 230.0, 12.0)
+                    } else {
+                        let ph_st = v.style(ui.Style { bg: .Some(c_field()), border_w: 1.0, border: .Some(c_border_hi()), radius: 12.0 })
+                        v.col("sqr_ph", ui.Box { w: .Fixed { pt: 230.0 }, h: .Fixed { pt: 230.0 }, align: .Center, justify: .Center, gap: 8.0, style: ph_st }) { mut v =>
+                            ui.kit.spinner(mut v, "sqr_spin", 26.0, c_accent2())
+                            let ptxt = if url.is_empty() { "No link for this source".clone() } else { "Generating QR code...".clone() }
+                            v.text("sqr_ph_t", ptxt, ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
+                        }
+                    }
+                }
+                let cap = "Scan with your phone camera to open the embedded player directly in your mobile browser. No Streamyfin app or account is needed.".clone()
+                v.text("sqr_cap", cap, ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
+                v.row("sqr_meta", ui.Box { h: .Hug, align: .Center, gap: 6.0, justify: .Center }) { mut v =>
+                    icon_pill(mut v, "sqr_src", "play.circle", src.label.clone(), c_accent2(), 10.0)
+                    if media.media_type == "tv" {
+                        icon_pill(mut v, "sqr_ep", "display", "S1E1", c_warn(), 10.0)
+                    } else {
+                        icon_pill(mut v, "sqr_kind", "video.fill", "Movie", c_good(), 10.0)
+                    }
+                    icon_pill(mut v, "sqr_open", "qrcode", "Embedded player link", c_muted(), 10.0)
+                }
+                v.row("sqr_url_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    let url_st = v.style(ui.Style {
+                        bg: .Some(c_field()),
+                        border_w: 1.0,
+                        border: .Some(c_border_hi()),
+                        radius: 8.0,
+                        pad: ui.Insets.xy(10.0, 7.0),
+                    })
+                    v.row("sqr_url_box", ui.Box { w: .Fill, h: .Hug, align: .Center, style: url_st }) { mut v =>
+                        let shown = if url.is_empty() { "Waiting for stream link...".clone() } else { url.clone() }
+                        v.text("sqr_url", truncate(shown, 62u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_accent2()))
+                    }
+                    action_button(mut v, "sqr_copy", "doc.on.doc", "Copy link", .Hug, 34.0, 1u64, .StreamQrCopy)
+                }
+                let hint = "The QR opens the same current stream source as Torlink's embedded WebView2 player. Change the stream source from the title's details page to update the link.".clone()
+                v.text("sqr_hint", hint, ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+            }
+            v.spacer("sqr_bottom", .Fill, .Fixed { pt: 1.0 })
         }
     }
 }

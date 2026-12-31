@@ -410,6 +410,10 @@ pub fn serve_qr_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\serve-qr.png".clone()
 }
 
+pub fn stream_qr_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\stream-qr.png".clone()
+}
+
 pub fn serve_read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read(path)?) } catch {
         std.sys.IoError { .. } => .None,

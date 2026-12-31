@@ -542,7 +542,7 @@ fn schedule_thumbs(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
 }
 
 fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
-    if s.retired_images.is_empty() && s.thumb_uploads.is_empty() && s.retired_stream_imgs.is_empty() && s.stream_img_uploads.is_empty() && !s.serve_qr_pending { return }
+    if s.retired_images.is_empty() && s.thumb_uploads.is_empty() && s.retired_stream_imgs.is_empty() && s.stream_img_uploads.is_empty() && !s.serve_qr_pending && !s.stream_qr_pending { return }
     let retired: Vec<ui.ImageId> = std.mem.replace<Vec<ui.ImageId>>(mut s.retired_images, [])
     let uploads: Vec<ThumbUpload> = std.mem.replace<Vec<ThumbUpload>>(mut s.thumb_uploads, [])
     let retired_stream: Vec<ui.ImageId> = std.mem.replace<Vec<ui.ImageId>>(mut s.retired_stream_imgs, [])
@@ -552,6 +552,12 @@ fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) nee
     let qr_w = s.serve_qr_w
     let qr_h = s.serve_qr_h
     if qr_pending { s.serve_qr_pending = false }
+    let stream_qr_pending = s.stream_qr_pending
+    let stream_qr_pixels: Vec<u8> = if stream_qr_pending { std.mem.replace<Vec<u8>>(mut s.stream_qr_pixels, []) } else { [] }
+    let stream_qr_w = s.stream_qr_w
+    let stream_qr_h = s.stream_qr_h
+    let stream_qr_content = s.stream_qr_content.clone()
+    if stream_qr_pending { s.stream_qr_pending = false }
     let changed = false
     let _ = r.with_window(ui.app.MAIN, |mut sh| {
         for id in retired { sh.release_image(id) }
@@ -562,6 +568,16 @@ fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) nee
                 let old_qr = s.serve_qr_image
                 if !old_qr.is_none() { sh.release_image(old_qr) }
                 s.serve_qr_image = qr_id
+                changed = true
+            }
+        }
+        if stream_qr_pending && !stream_qr_pixels.is_empty() {
+            let sqr_id = sh.upload_image(stream_qr_pixels.view_of(), stream_qr_w, stream_qr_h)
+            if !sqr_id.is_none() {
+                let old_sqr = s.stream_qr_image
+                if !old_sqr.is_none() { sh.release_image(old_sqr) }
+                s.stream_qr_image = sqr_id
+                s.stream_qr_image_url = stream_qr_content.clone()
                 changed = true
             }
         }
@@ -1021,15 +1037,13 @@ fn stop_stream_player(mut s: AppState) needs { WebPlayer, std.sys.Env, std.sys.F
     s.player_local_file = "".clone()
 }
 
-fn current_stream_url(s: AppState, season: u64, episode: u64) -> (str, str) {
-    let media = s.stream_selected.clone()
-    let det = s.stream_details.clone()
+fn stream_build_for(s: AppState, media: StreamMedia, season: u64, episode: u64, imdb_id: str, kp_id: str) -> (str, str) {
     let src = stream_source_def(s.stream_data.source.clone())
     let mt = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
-    let se = if mt == "tv" { if season == 0u64 { s.stream_season } else { season } } else { 0u64 }
+    let se = if mt == "tv" { season } else { 0u64 }
     let ep = if mt == "tv" { episode } else { 0u64 }
     let title = media_title(media.clone())
-    let url = build_stream_url(src.id.clone(), mt.clone(), media.id, se, ep, det.external_ids.imdb_id.clone(), det.kinopoisk_id.clone(), title)
+    let url = build_stream_url(src.id.clone(), mt.clone(), media.id, se, ep, imdb_id, kp_id, title)
     let err = if !url.is_empty() {
         "".clone()
     } else if src.movie_only && mt == "tv" {
@@ -1042,6 +1056,82 @@ fn current_stream_url(s: AppState, season: u64, episode: u64) -> (str, str) {
         "Could not build a stream URL for this source.".clone()
     }
     (url, err)
+}
+
+fn current_stream_url(s: AppState, season: u64, episode: u64) -> (str, str) {
+    let media = s.stream_selected.clone()
+    let det = s.stream_details.clone()
+    let mt = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+    let se = if mt == "tv" { if season == 0u64 { s.stream_season } else { season } } else { 0u64 }
+    let ep = if mt == "tv" { episode } else { 0u64 }
+    stream_build_for(s, media, se, ep, det.external_ids.imdb_id.clone(), det.kinopoisk_id.clone())
+}
+
+fn stream_card_qr_url(s: AppState, media: StreamMedia) -> (str, str) {
+    let tv = media.media_type == "tv"
+    let se = if tv { 1u64 } else { 0u64 }
+    let ep = if tv { 1u64 } else { 0u64 }
+    let same = media.id == s.stream_selected.id && media.media_type == s.stream_selected.media_type && s.stream_details_ok
+    let imdb = if same { s.stream_details.external_ids.imdb_id.clone() } else { "".clone() }
+    let kp = if same { s.stream_details.kinopoisk_id.clone() } else { "".clone() }
+    stream_build_for(s, media, se, ep, imdb, kp)
+}
+
+fn stream_qr_desired(s: AppState) -> (str, str) {
+    if s.stream_qr_modal {
+        return stream_card_qr_url(s, s.stream_qr_media.clone())
+    }
+    if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_DETAILS && s.stream_details_ok {
+        let tv = s.stream_selected.media_type == "tv"
+        let ep = if tv {
+            if s.stream_episodes.len() > 0u64 { s.stream_episodes[0u64].episode_number } else { 1u64 }
+        } else { 0u64 }
+        return current_stream_url(s, if tv { s.stream_season } else { 0u64 }, ep)
+    }
+    ("".clone(), "".clone())
+}
+
+fn stream_qr_sync(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    let (url, _err) = stream_qr_desired(s)
+    if url.is_empty() {
+        s.stream_qr_url = "".clone()
+        return
+    }
+    s.stream_qr_url = url.clone()
+    if s.stream_qr_content == url { return }
+    if s.stream_qr_pending { return }
+    s.stream_qr_content = url.clone()
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    let path = stream_qr_path()
+    let tb: Vec<u8> = std.bytes.of_str(url.clone())
+    let pb: Vec<u8> = std.bytes.of_str(path.clone())
+    if ServeSys.qr_png(tb.view_of(), pb.view_of()) != 1 { return }
+    match serve_read_bytes(path.clone()) {
+        .Some(bytes) => {
+            match (try std.sys.Fs.remove(path)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            match (try image.decode(bytes.view_of(), image.Caps.default())) {
+                .Ok(img) => {
+                    s.stream_qr_pixels = img.pixels.clone()
+                    s.stream_qr_w = img.w.to_u64()
+                    s.stream_qr_h = img.h.to_u64()
+                    s.stream_qr_pending = true
+                },
+                .Err(_) => (),
+            }
+        }
+        .None => {
+            match (try std.sys.Fs.remove(path)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        },
+    }
 }
 
 fn serve_display_url(s: AppState) -> str {
@@ -1190,6 +1280,7 @@ fn handle_msg(
             s.ticks += 1u64
             s.now_secs = now_secs_now()
             drain_events(mut s, evt_ch)
+            stream_qr_sync(mut s)
             local_tick(mut s, stream_sink)
             schedule_thumbs(mut s, thumb_sink)
             serve_tick(mut s)
@@ -2101,6 +2192,32 @@ fn handle_msg(
             let title = media_title(media)
             if copy_text(title.clone()) {
                 set_notice(mut s, "Copied \"${truncate(title, 44u64)}\" to the clipboard.", 1u64)
+            } else {
+                set_notice(mut s, "Could not write to the clipboard.", 3u64)
+            }
+        }
+        Msg.StreamMediaQr(media) => {
+            s.stream_ctx_open = false
+            let (url, err) = stream_card_qr_url(s, media.clone())
+            if !err.is_empty() {
+                set_notice(mut s, "Show QR: ${truncate(err, 72u64)}", 3u64)
+            } else if url.is_empty() {
+                set_notice(mut s, "Could not build a QR link for this title and source.", 3u64)
+            } else {
+                s.stream_qr_media = media.clone()
+                s.stream_qr_title = media_title(media.clone())
+                s.stream_qr_modal = true
+                set_notice(mut s, "Scan the QR code with your phone camera to open the embedded player.", 2u64)
+            }
+        }
+        Msg.StreamCloseQr => {
+            s.stream_qr_modal = false
+        }
+        Msg.StreamQrCopy => {
+            if s.stream_qr_url.is_empty() {
+                set_notice(mut s, "No QR link ready yet.", 0u64)
+            } else if copy_text(s.stream_qr_url.clone()) {
+                set_notice(mut s, "Mobile player link copied to clipboard.", 1u64)
             } else {
                 set_notice(mut s, "Could not write to the clipboard.", 3u64)
             }

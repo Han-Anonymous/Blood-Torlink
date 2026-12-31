@@ -86,3 +86,14 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified organizer/scan on isolated profile: hardlinks created with expected Movies/TV Shows paths, sample/trailer skipped, sidecar hardlinked, library TSV/subs TSV point to organized library paths, dedupe prefers library copy, original download remains hardlinked for seeding.
 - Verification baseline after final changes: `blood check`, `blood test` (27/27), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.9.0**.
+
+---
+
+# v0.9.1 - Quick mobile watch QR
+
+- [x] "Show QR" action in Stream movie/TV card right-click context menu.
+- [x] QR modal shows the current embedded stream source URL (Copy link, source/type pills, Esc/backdrop close).
+- [x] Movie/TV details hero section displays the QR live for the current stream source + season/episode, updating when the source changes.
+- [x] QR encodes the same embed URL used by the desktop WebView2 player, so scanning opens the embedded player directly in the phone browser without Streamyfin.
+- [x] QR PNG generated in memory via native `torlink_qr_png` (temp PNG deleted immediately); dedicated upload pipeline reuses GPU image cache.
+- Verification: `blood check`, `blood test` (27/27), `blood lint` (0 findings), `scripts/build.ps1`.

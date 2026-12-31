@@ -128,10 +128,17 @@ fn stream_hover_preview(s: AppState, item: StreamMedia, key: str, mut v: ui.View
         shadow_blur: 26.0,
         shadow_dy: 8.0,
         shadow_alpha: 0.55,
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: 4.0,
+        group_opacity: true,
         animate: true,
     })
     v.row("${key}_hover", ui.Box { w: .Fixed { pt: 366.0 }, h: .Fixed { pt: 194.0 }, align: .Start, gap: 11.0, style: panel_st }) { mut v =>
-        v.on_click(Msg.StreamOpenDetails(item.clone()))
+        // Purely informational overlay: marking it decorative and keeping every child
+        // non-interactive lets pointer hit-testing pass through to adjacent cards beneath,
+        // so moving the cursor across the popup shows the next/previous card preview.
+        v.decorative()
         stream_poster_box(s, item.poster_path.clone(), 108.0, 162.0, 9.0, "${key}_hposter", mut v)
         v.col("${key}_hinfo", ui.Box { w: .Fill, h: .Fixed { pt: 172.0 }, gap: 4.0 }) { mut v =>
             v.row("${key}_htop", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
@@ -154,13 +161,20 @@ fn stream_hover_preview(s: AppState, item: StreamMedia, key: str, mut v: ui.View
                 v.text("${key}_hov", overview, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
             }
             v.space()
-            v.row("${key}_hacts", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                action_button(mut v, "${key}_hdetails", "play.fill", "Details", .Hug, 27.0, 0u64, .StreamOpenDetails(item.clone()))
-                round_action_button(mut v, "${key}_hwl", if in_wl { "checkmark.circle.fill" } else { "star.fill" }, ui.Color.srgb(251u8, 191u8, 36u8, 1.0), in_wl, 27.0, "Watch Later", .StreamMediaWatchlist(item.clone()))
-                round_action_button(mut v, "${key}_hpl", if in_pl { "checkmark.circle.fill" } else { "plus.circle" }, ui.Color.srgb(56u8, 189u8, 248u8, 1.0), in_pl, 27.0, "Playlist", .StreamMediaPlaylist(item.clone()))
-                round_action_button(mut v, "${key}_hdl", "arrow.down.circle", ui.Color.srgb(74u8, 222u8, 128u8, 1.0), false, 27.0, "Download torrent", .StreamMediaTorrents(item.clone()))
+            let wl_c = ui.Color.srgb(251u8, 191u8, 36u8, 1.0)
+            let pl_c = ui.Color.srgb(56u8, 189u8, 248u8, 1.0)
+            v.row("${key}_hbadges", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                if in_wl {
+                    icon_pill(mut v, "${key}_hwlp", "star.fill", "In Watch Later", wl_c, 9.0)
+                }
+                if in_pl {
+                    icon_pill(mut v, "${key}_hplp", "checkmark.circle.fill", "In Playlist", pl_c, 9.0)
+                }
+                if !in_wl && !in_pl {
+                    icon_pill(mut v, "${key}_hready", "play.fill", "Ready to watch", tone, 9.0)
+                }
             }
-            v.text("${key}_hhint", "Right-click for Watch Later, Playlist & downloads".clone(), ts(mut v, 9.0, ui.FACE_REGULAR, c_faint()))
+            v.text("${key}_hhint", "Click for details  /  Right-click for Watch Later, Playlist & downloads".clone(), ts(mut v, 9.0, ui.FACE_REGULAR, c_faint()))
         }
     }
 }
@@ -350,9 +364,16 @@ fn draw_stream_hero(s: AppState, mut v: ui.View<Msg>) {
         shadow_blur: 24.0,
         shadow_dy: 8.0,
         shadow_alpha: 0.28,
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: 6.0,
+        group_opacity: true,
         animate: true,
     })
-    v.row("hero", ui.Box { h: .Hug, align: .Start, gap: 16.0, style: hero_st }) { mut v =>
+    // The slide row is keyed by index: when the index changes, pkg/ui fades the old
+    // slide out as an exit ghost and fades the new slide in at full frame rate.
+    v.stack("hero_stage", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("hero_slide_${idx}", ui.Box { h: .Hug, align: .Start, gap: 16.0, style: hero_st }) { mut v =>
         v.stack("hero_media", ui.Box { w: .Fixed { pt: 440.0 }, h: .Fixed { pt: 248.0 } }) { mut v =>
             stream_backdrop_box(s, item.backdrop_path.clone(), 440.0, 248.0, 12.0, "hero_bg", mut v)
             v.col("hero_media_badges", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0) }) { mut v =>
@@ -404,12 +425,14 @@ fn draw_stream_hero(s: AppState, mut v: ui.View<Msg>) {
                         v.on_click(Msg.StreamHeroGo(i))
                         v.describe_click_label("Go to slide ${i + 1u64}")
                     }
+                    v.spring_size()
                 }
                 round_action_button(mut v, "hero_next", "arrow.right", tone, false, 28.0, "Next slide", .StreamHeroNext)
                 v.text("hero_count", "${idx + 1u64} / ${count}", ts(mut v, 10.5, ui.FACE_SEMIBOLD, ui.Color.mix_srgb(tone, c_text(), 0.25)))
                 v.space()
                 v.text("hero_auto", "Auto-slides every 6s".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
             }
+        }
         }
     }
 }

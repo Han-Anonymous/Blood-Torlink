@@ -1416,6 +1416,164 @@ fn draw_app_system_card(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
+    let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
+    let small_st = ts(mut v, 11.0, ui.FACE_REGULAR, c_faint())
+    let lbl_st = ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text())
+    let card = card_style(mut v)
+    let running = s.serve_status.running
+    let enabled = s.serve_cfg.enabled
+    let ts_ok = tailscale_connected(s.tailscale.clone())
+    let url = serve_display_url(s)
+    let magic = serve_magic_url(s.tailscale.clone(), s.serve_cfg.port)
+    v.col("card_streamyfin", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
+        card_header(mut v, "sy_head", "play.circle", "Streamyfin server (Jellyfin-compatible)", "Serve your Torlink downloads to the Streamyfin mobile app over Tailscale. The background service runs torlink.exe --serve and stays reachable while Torlink is closed.")
+        v.row("sy_status_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if enabled && running {
+                icon_pill(mut v, "sy_status_pill", "checkmark.circle.fill", "Server running", c_good(), 10.5)
+                let info = "Port ${s.serve_status.port}  ·  ${s.serve_status.active_clients} active / ${s.serve_status.known_clients} known clients  ·  ${s.serve_status.library_items} playable items".clone()
+                v.text("sy_status_txt", truncate(info, 86u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+                v.space()
+                action_button(mut v, "sy_toggle", "xmark", "Stop server", .Hug, 32.0, 1u64, .ToggleServe)
+            } else if enabled {
+                if !s.serve_status.error.is_empty() {
+                    icon_pill(mut v, "sy_status_pill", "exclamationmark.triangle.fill", "Server error", c_bad(), 10.5)
+                    v.text("sy_status_txt", truncate(s.serve_status.error.clone(), 78u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_bad()))
+                } else {
+                    icon_pill(mut v, "sy_status_pill", "arrow.triangle.2.circlepath", "Server starting...", c_warn(), 10.5)
+                    v.text("sy_status_txt", "Waiting for torlink.exe --serve to listen...".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_muted()))
+                }
+                v.space()
+                action_button(mut v, "sy_toggle", "xmark", "Stop server", .Hug, 32.0, 1u64, .ToggleServe)
+            } else {
+                icon_pill(mut v, "sy_status_pill", "pause.circle", "Server off", c_faint(), 10.5)
+                v.text("sy_status_txt", "Enable to let Streamyfin connect over Tailscale.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_muted()))
+                v.space()
+                action_button(mut v, "sy_toggle", "checkmark", "Enable server", .Hug, 32.0, 0u64, .ToggleServe)
+            }
+        }
+        v.row("sy_auto_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_pill(mut v, "sy_auto_pill", if s.serve_autostart { "checkmark.circle.fill" } else { "clock" }, if s.serve_autostart { "Starts at sign-in" } else { "Not started at sign-in" }, if s.serve_autostart { c_good() } else { c_faint() }, 10.5)
+            v.text("sy_auto_txt", "Background service starts torlink.exe --serve at sign-in with no window so Streamyfin stays reachable after a reboot.".clone(), small_st)
+            v.space()
+            action_button(mut v, "sy_auto_btn", if s.serve_autostart { "xmark" } else { "checkmark" }, if s.serve_autostart { "Disable sign-in" } else { "Run at sign-in" }, .Hug, 32.0, 1u64, .ToggleServeAutostart)
+        }
+        v.row("sy_ts_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if ts_ok {
+                icon_pill(mut v, "sy_ts_pill", "checkmark.circle.fill", "Tailscale connected", c_good(), 10.5)
+                let detail = "IP ${s.tailscale.ip}  ·  ${s.tailscale.dns}  ·  ${s.tailscale.tailnet}".clone()
+                v.text("sy_ts_txt", truncate(detail, 90u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+            } else if !s.tailscale.installed {
+                icon_pill(mut v, "sy_ts_pill", "exclamationmark.triangle.fill", "Tailscale not found", c_warn(), 10.5)
+                v.text("sy_ts_txt", "Install Tailscale on this PC and sign in to reach Torlink from your phone.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_muted()))
+            } else {
+                let st = "Tailscale ${s.tailscale.state}".clone()
+                icon_pill(mut v, "sy_ts_pill", "exclamationmark.triangle.fill", st, c_warn(), 10.5)
+                v.text("sy_ts_txt", "Open Tailscale and connect to your tailnet, then press Refresh.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_muted()))
+            }
+            v.space()
+            action_button(mut v, "sy_refresh", "arrow.clockwise", "Refresh", .Hug, 32.0, 1u64, .ServeRefresh)
+        }
+        v.row("sy_url_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("sy_url_lbl", "Streamyfin server URL", lbl_st)
+            let url_st = v.style(ui.Style {
+                bg: .Some(c_field()),
+                border_w: 1.0,
+                border: .Some(c_border_hi()),
+                radius: 8.0,
+                pad: ui.Insets.xy(10.0, 6.0),
+            })
+            v.row("sy_url_box", ui.Box { w: .Hug, h: .Hug, align: .Center, style: url_st }) { mut v =>
+                v.text("sy_url", url.clone(), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_accent2()))
+            }
+            action_button(mut v, "sy_copy_url", "link", "Copy URL", .Hug, 32.0, 1u64, .ServeCopyUrl)
+            action_button(mut v, "sy_copy_login", "key", "Copy login", .Hug, 32.0, 1u64, .ServeCopyLogin)
+        }
+        if ts_ok && !magic.is_empty() && magic != url {
+            let alt = "MagicDNS address: ${magic}".clone()
+            v.text("sy_magic", alt, small_st)
+        }
+        v.row("sy_cred_row", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            v.text("sy_u_lbl", "Username", lbl_st)
+            let f_st = field_style(mut v)
+            let spec_u = ui.FieldSpec { w: .Fixed { pt: 130.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("sy_user", "torlink", s.serve_user_input.clone(), spec_u, |move text| Msg.ServeUserChanged(text))
+            v.text("sy_p_lbl", "Password", lbl_st)
+            let spec_p = ui.FieldSpec { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("sy_pass", "password", s.serve_pass_input.clone(), spec_p, |move text| Msg.ServePassChanged(text))
+            v.text("sy_port_lbl", "Port", lbl_st)
+            let spec_port = ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("sy_port", "8096", s.serve_port_input.clone(), spec_port, |move text| Msg.ServePortChanged(text))
+            v.space()
+            action_button(mut v, "sy_save", "checkmark", "Save", .Hug, 36.0, 1u64, .ServeSaveSettings)
+            action_button(mut v, "sy_gen", "arrow.triangle.2.circlepath", "Generate password", .Hug, 36.0, 1u64, .ServeGeneratePassword)
+        }
+        if !s.serve_msg.is_empty() {
+            let mc = if s.serve_msg_ok { c_good() } else { c_bad() }
+            v.row("sy_msg_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.system_symbol("sy_msg_ic", if s.serve_msg_ok { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 15.0, 12.0, 1u8, ui.IconTint.Color { color: mc })
+                v.text("sy_msg", s.serve_msg.clone(), ts(mut v, 12.0, ui.FACE_MEDIUM, mc))
+            }
+        }
+        v.row("sy_lib_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let lib_c = if s.serve_status.scan_ok { c_cyan() } else { c_warn() }
+            let lib_txt = "Library: ${s.serve_status.movies} movies  ·  ${s.serve_status.series} series  ·  ${s.serve_status.episodes} episodes".clone()
+            icon_pill(mut v, "sy_lib_pill", "video.fill", lib_txt, lib_c, 10.5)
+            let dir = "Serving video files from ${s.serve_cfg.media_dir} (rescanned automatically)".clone()
+            v.text("sy_lib_txt", truncate(dir, 86u64), small_st)
+        }
+        v.row("sy_clients_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("sy_clients_title", "Streamyfin clients", lbl_st)
+            let c_good_txt = if s.serve_status.active_clients > 0u64 { "${s.serve_status.active_clients} active" } else { "0 active" }
+            icon_pill(mut v, "sy_clients_pill", "play.circle", "${c_good_txt}  ·  ${s.serve_status.known_clients} known", if s.serve_status.active_clients > 0u64 { c_good() } else { c_faint() }, 10.5)
+            v.space()
+            let hint = if ts_ok && running { "Add the server URL in Streamyfin, then sign in with the credentials above.".clone() } else if running { "Connect this PC to Tailscale to reach the server from your phone.".clone() } else { "Enable the server to accept Streamyfin connections.".clone() }
+            v.text("sy_clients_hint", truncate(hint, 74u64), small_st)
+        }
+        let client_count = s.serve_status.clients.len()
+        if client_count == 0u64 {
+            v.text("sy_clients_empty", "No Streamyfin clients yet. Once a phone signs in it appears here with live online and playback status.".clone(), desc_st)
+        } else {
+            let shown: u64 = if client_count > 6u64 { 6u64 } else { client_count }
+            for i in 0..shown {
+                let c = s.serve_status.clients[i].clone()
+                let c_col = if c.active { c_good() } else { c_faint() }
+                let dev = if c.device.is_empty() { c.client.clone() } else if c.client.is_empty() { c.device.clone() } else { "${c.client}  ·  ${c.device}".clone() }
+                let state_txt = if c.playing {
+                    if c.paused { "Paused ${truncate(c.item.clone(), 34u64)}" } else { "Playing ${truncate(c.item.clone(), 34u64)}" }
+                } else if c.active {
+                    "Online".clone()
+                } else if c.last_seen > 0u64 {
+                    "Last seen ${format_relative(c.last_seen, s.now_secs)}".clone()
+                } else {
+                    "Saved login".clone()
+                }
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if c.active { c_card().scale_alpha(0.95) } else { c_panel().scale_alpha(0.6) }),
+                    border_w: 1.0,
+                    border: .Some(if c.active { c_col.scale_alpha(0.35) } else { c_border() }),
+                    radius: 9.0,
+                    pad: ui.Insets.xy(10.0, 7.0),
+                })
+                v.row("sy_client_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                    v.system_symbol("sy_client_ic", if c.playing { "play.circle.fill" } else { "play.circle" }, 16.0, 12.5, 1u8, ui.IconTint.Color { color: if c.playing { c_accent2() } else { c_col } })
+                    v.text("sy_client_name", truncate(dev, 42u64), ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
+                    let meta = "user ${c.user}  ·  ${c.ip}".clone()
+                    v.text("sy_client_meta", truncate(meta, 42u64), small_st)
+                    v.space()
+                    if c.ws { icon_pill(mut v, "sy_client_ws", "bolt.fill", "Live socket", c_accent2(), 9.0) }
+                    if c.active { icon_pill(mut v, "sy_client_active", "checkmark.circle.fill", "Active", c_good(), 9.0) }
+                    v.text("sy_client_state", state_txt, ts(mut v, 11.0, ui.FACE_MEDIUM, if c.playing { c_accent2() } else { c_col }))
+                }
+            }
+            if client_count > shown {
+                let more = "... and ${client_count - shown} more saved client(s)".clone()
+                v.text("sy_clients_more", more, small_st)
+            }
+        }
+    }
+}
+
 fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let title_st = ts(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
     let sub_st = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
@@ -1432,7 +1590,9 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
         v.scroll("set_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
             // Updates
             draw_update_card(s, mut v)
-        draw_app_system_card(s, mut v)
+            draw_app_system_card(s, mut v)
+            // Streamyfin server over Tailscale
+            draw_streamyfin_card(s, mut v)
             // Streaming (StreamBERT)
             draw_stream_settings_card(s, mut v)
             // Download folder

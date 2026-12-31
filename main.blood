@@ -782,6 +782,77 @@ fn current_stream_url(s: AppState, season: u64, episode: u64) -> (str, str) {
     (url, err)
 }
 
+fn serve_display_url(s: AppState) -> str {
+    if tailscale_connected(s.tailscale.clone()) {
+        return serve_public_url(s.tailscale.clone(), s.serve_cfg.port)
+    }
+    serve_local_url(s.serve_cfg.port)
+}
+
+fn serve_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    if s.serve_last_tick == 0u64 || s.ticks - s.serve_last_tick >= 10u64 {
+        s.serve_last_tick = s.ticks
+        s.serve_status = load_serve_status()
+        s.serve_autostart = serve_autostart_enabled()
+    }
+    if s.serve_relaunch_at > 0u64 && s.ticks >= s.serve_relaunch_at {
+        if !s.serve_status.running {
+            if s.serve_cfg.enabled { let _ = ServeSys.launch_serve() }
+            s.serve_relaunch_at = 0u64
+        } else if s.ticks - s.serve_relaunch_at > 50u64 {
+            s.serve_relaunch_at = 0u64
+        }
+    }
+    if s.screen == CAT_SETTINGS && (s.serve_ts_tick == 0u64 || s.ticks - s.serve_ts_tick >= 50u64) {
+        s.serve_ts_tick = s.ticks
+        s.tailscale = refresh_tailscale()
+    }
+}
+
+fn serve_save_inputs(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    let u = s.serve_user_input.trim().clone()
+    let p = s.serve_pass_input.trim().clone()
+    let port = parse_u64_loose(s.serve_port_input.trim().clone())
+    if u.is_empty() {
+        s.serve_msg = "Username cannot be empty.".clone()
+        s.serve_msg_ok = false
+        return
+    }
+    if p.is_empty() {
+        s.serve_msg = "Password cannot be empty - use Generate for a strong one.".clone()
+        s.serve_msg_ok = false
+        return
+    }
+    if port < 1024u64 || port > 65535u64 {
+        s.serve_msg = "Port must be between 1024 and 65535.".clone()
+        s.serve_msg_ok = false
+        return
+    }
+    let old_port = s.serve_cfg.port
+    let creds_changed = s.serve_cfg.username != u || s.serve_cfg.password != p
+    s.serve_cfg.username = u
+    s.serve_cfg.password = p
+    s.serve_cfg.port = port
+    s.serve_cfg.media_dir = s.config.download_dir.clone()
+    let _ = save_serve_cfg(s.serve_cfg.clone())
+    if s.serve_cfg.enabled {
+        if port != old_port && s.serve_status.running {
+            s.serve_relaunch_at = s.ticks + 20u64
+            s.serve_msg = "Saved - restarting server on port ${port}...".clone()
+        } else if !s.serve_status.running {
+            s.serve_relaunch_at = s.ticks + 5u64
+            s.serve_msg = "Saved - starting server on port ${port}...".clone()
+        } else if creds_changed {
+            s.serve_msg = "Saved - Streamyfin will ask clients to sign in again.".clone()
+        } else {
+            s.serve_msg = "Server settings saved.".clone()
+        }
+    } else {
+        s.serve_msg = "Saved - enable the server when you are ready to connect.".clone()
+    }
+    s.serve_msg_ok = true
+}
+
 fn handle_msg(
     mut s: AppState,
     move msg: Msg,
@@ -792,13 +863,14 @@ fn handle_msg(
     upd_sink: std.sync.Sink<UpdateReq>,
     stream_sink: std.sync.Sink<StreamReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, AppSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, AppSys, ServeSys } {
     match move msg {
         Msg.Tick => {
             s.ticks += 1u64
             s.now_secs = now_secs_now()
             drain_events(mut s, evt_ch)
             schedule_thumbs(mut s, thumb_sink)
+            serve_tick(mut s)
             if s.stream_home_pending && !s.stream_loading && !s.stream_data.api_key.is_empty() {
                 s.stream_home_pending = false
                 begin_stream_home(mut s, stream_sink)
@@ -1133,6 +1205,10 @@ fn handle_msg(
                         s.config.download_dir = dir.clone()
                         s.settings_dir = dir.clone()
                         let saved = save_config(s.config.clone())
+                        if s.serve_cfg.media_dir != dir {
+                            s.serve_cfg.media_dir = dir.clone()
+                            let _ = save_serve_cfg(s.serve_cfg.clone())
+                        }
                         if saved { set_notice(mut s, "Download folder saved: ${truncate(dir, 56u64)}", 1u64) }
                         else { set_notice(mut s, "Could not write config.json.", 3u64) }
                     }
@@ -1704,6 +1780,94 @@ fn handle_msg(
         Msg.DismissNotice => {
             s.notice = "".clone()
         }
+        Msg.ToggleServe => {
+            if s.serve_cfg.enabled {
+                s.serve_cfg.enabled = false
+                let _ = save_serve_cfg(s.serve_cfg.clone())
+                let _ = serve_set_autostart(false)
+                s.serve_autostart = false
+                s.serve_relaunch_at = 0u64
+                s.serve_msg = "Streamyfin server disabled.".clone()
+                s.serve_msg_ok = true
+                set_notice(mut s, "Streamyfin server disabled.", 0u64)
+            } else {
+                s.serve_cfg.enabled = true
+                s.serve_cfg.media_dir = s.config.download_dir.clone()
+                let _ = save_serve_cfg(s.serve_cfg.clone())
+                let _ = serve_set_autostart(true)
+                s.serve_autostart = true
+                s.serve_relaunch_at = 0u64
+                if ServeSys.launch_serve() == 1 {
+                    s.serve_msg = "Streamyfin server started - connect from Streamyfin with the URL below.".clone()
+                    s.serve_msg_ok = true
+                    set_notice(mut s, "Streamyfin server starting in the background...", 2u64)
+                } else {
+                    s.serve_msg = "Could not start the Streamyfin server process.".clone()
+                    s.serve_msg_ok = false
+                    set_notice(mut s, "Could not start the Streamyfin server.", 3u64)
+                }
+            }
+        }
+        Msg.ToggleServeAutostart => {
+            let target = !s.serve_autostart
+            if serve_set_autostart(target) {
+                s.serve_autostart = target
+                if target {
+                    s.serve_msg = "Background server will start at sign-in.".clone()
+                } else {
+                    s.serve_msg = "Background server will no longer start at sign-in.".clone()
+                }
+                s.serve_msg_ok = true
+            } else {
+                s.serve_msg = "Could not update the sign-in setting.".clone()
+                s.serve_msg_ok = false
+            }
+        }
+        Msg.ServeUserChanged(text) => {
+            s.serve_user_input = text
+            s.serve_msg = "".clone()
+        }
+        Msg.ServePassChanged(text) => {
+            s.serve_pass_input = text
+            s.serve_msg = "".clone()
+        }
+        Msg.ServePortChanged(text) => {
+            s.serve_port_input = text
+            s.serve_msg = "".clone()
+        }
+        Msg.ServeSaveSettings => {
+            serve_save_inputs(mut s)
+        }
+        Msg.ServeGeneratePassword => {
+            let p = serve_random_hex(12u64)
+            s.serve_pass_input = p
+            serve_save_inputs(mut s)
+            if s.serve_msg_ok { s.serve_msg = "New password generated and saved.".clone() }
+        }
+        Msg.ServeCopyUrl => {
+            let url = serve_display_url(s)
+            if copy_text(url.clone()) {
+                set_notice(mut s, "Copied Streamyfin server URL: ${url}", 1u64)
+            } else {
+                set_notice(mut s, "Could not write to the clipboard.", 3u64)
+            }
+        }
+        Msg.ServeCopyLogin => {
+            let url = serve_display_url(s)
+            let text = "Streamyfin server\nURL: ${url}\nUsername: ${s.serve_cfg.username}\nPassword: ${s.serve_cfg.password}".clone()
+            if copy_text(text) {
+                set_notice(mut s, "Copied Streamyfin URL and login credentials.", 1u64)
+            } else {
+                set_notice(mut s, "Could not write to the clipboard.", 3u64)
+            }
+        }
+        Msg.ServeRefresh => {
+            s.serve_status = load_serve_status()
+            s.serve_autostart = serve_autostart_enabled()
+            s.tailscale = refresh_tailscale()
+            s.serve_msg = "Status refreshed.".clone()
+            s.serve_msg_ok = true
+        }
     }
 }
 
@@ -1717,6 +1881,7 @@ pub fn main() -> u8 {
         UpdateSys,
         WebPlayer,
         AppSys,
+        ServeSys,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
@@ -1725,6 +1890,7 @@ pub fn main() -> u8 {
     } {
         let args = std.os.args()
         if args.len() >= 1u64 && args[0u64] == "--apply-update" { return apply_update_mode(args) }
+        if args.len() >= 1u64 && args[0u64] == "--serve" { return serve_mode() }
         if args.len() >= 1u64 && args[0u64] == "--prefetch" {
             let force = args.len() >= 2u64 && (args[1u64] == "--force" || args[1u64] == "-f")
             return prefetch_mode(force)
@@ -1738,6 +1904,18 @@ pub fn main() -> u8 {
         state.net_cost = AppSys.net_cost()
         state.cache_images = cache_image_count()
         state.cache_meta = cache_meta_count()
+        state.serve_cfg = load_serve_cfg()
+        if state.serve_cfg.media_dir != state.config.download_dir {
+            state.serve_cfg.media_dir = state.config.download_dir.clone()
+            let _ = save_serve_cfg(state.serve_cfg.clone())
+        }
+        state.serve_user_input = state.serve_cfg.username.clone()
+        state.serve_pass_input = state.serve_cfg.password.clone()
+        state.serve_port_input = "${state.serve_cfg.port}"
+        state.serve_status = load_serve_status()
+        state.serve_autostart = serve_autostart_enabled()
+        state.tailscale = refresh_tailscale()
+        if state.serve_cfg.enabled { let _ = ServeSys.launch_serve() }
         let dl_dir = state.config.download_dir.clone()
         let image_cache_dir_path = image_cache_dir()
         let meta_cache_dir_path = meta_cache_dir()

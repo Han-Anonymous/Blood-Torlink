@@ -1,0 +1,3820 @@
+/* Torlink Desktop "Streamyfin server": a compact Jellyfin-compatible HTTP API
+ * served from a background process (`torlink.exe --serve`). It exposes video
+ * files from Torlink's download folder as a small Movies / TV Shows library,
+ * supports password login, direct-play streaming with HTTP Range, playback
+ * progress, session reporting and the WebSocket endpoint Streamyfin expects.
+ *
+ * The native side owns all server state and writes a small status file that the
+ * Blood UI reads for the Settings card (active clients, library count, errors).
+ */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <bcrypt.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+#include <ctype.h>
+#include <time.h>
+
+#ifndef BCRYPT_USE_SYSTEM_PREFERRED_RNG
+#define BCRYPT_USE_SYSTEM_PREFERRED_RNG 0x00000002
+#endif
+
+#define TSERVER_MAX_FILES 4096
+#define TSERVER_MAX_SESSIONS 64
+#define TSERVER_MAX_STATES 1024
+#define TSERVER_MAX_HEADERS 64
+#define TSERVER_MAX_SEGS 16
+
+#define LIB_MOVIES_ID "10000000000000000000000000000001"
+#define LIB_TV_ID     "10000000000000000000000000000002"
+
+typedef struct {
+    int enabled;
+    int port;
+    char username[64];
+    char password[64];
+    char server_id[64];
+    char server_name[96];
+    char media_dir[1024];
+} ServeCfg;
+
+typedef struct {
+    int type; /* 0 movie, 1 series, 2 season, 3 episode */
+    char id[33];
+    char name[256];
+    char sort_name[256];
+    char series_id[33];
+    char series_name[256];
+    char season_id[33];
+    int season_num;
+    int ep_num;
+    int year;
+    char overview[512];
+    int64_t mtime;
+    int64_t file_size;
+    char container[16];
+    char path_utf8[2048];
+    int child_count;
+    int recursive_count;
+} Item;
+
+typedef struct {
+    char item_id[33];
+    int64_t position_ticks;
+    int played;
+    int favorite;
+    int64_t last_played;
+} UserState;
+
+typedef struct {
+    int used;
+    char token[33];
+    char user_id[33];
+    char username[64];
+    char device_id[128];
+    char client[64];
+    char device_name[128];
+    char version[32];
+    char ip[64];
+    int64_t created;
+    int64_t last_seen;
+    int ws_active;
+    int playing;
+    char item_id[33];
+    char item_name[256];
+    int64_t position_ticks;
+    int paused;
+    int64_t playback_start;
+} Session;
+
+typedef struct {
+    char method[12];
+    char target[4096];
+    char path[2048];
+    char query[2048];
+    char version[16];
+    char header_name[TSERVER_MAX_HEADERS][64];
+    char header_val[TSERVER_MAX_HEADERS][2048];
+    int header_count;
+    char *body;
+    size_t body_len;
+    char remote_ip[64];
+    SOCKET sock;
+} Req;
+
+typedef struct {
+    char *p;
+    size_t n;
+    size_t cap;
+} SB;
+
+static CRITICAL_SECTION g_lock;
+static int g_lock_init = 0;
+static ServeCfg g_cfg;
+static ServeCfg g_prev_cfg;
+static Session g_sessions[TSERVER_MAX_SESSIONS];
+static UserState g_states[TSERVER_MAX_STATES];
+static int g_state_count = 0;
+static Item *g_items = NULL;
+static int g_item_count = 0;
+static int g_scan_ok = 1;
+static char g_scan_error[256] = "";
+static time_t g_last_scan = 0;
+static char g_started_iso[40] = "";
+static time_t g_started_at = 0;
+static char g_data_dir[1024] = "";
+static char g_cfg_path[1200] = "";
+static char g_status_path[1200] = "";
+static char g_tokens_path[1200] = "";
+static char g_state_path[1200] = "";
+static char g_status_error[256] = "";
+static SOCKET g_listen_sock = INVALID_SOCKET;
+static volatile LONG g_stop_flag = 0;
+
+/* ---------------- small string / file helpers ---------------- */
+
+static int streqi(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int starts_withi(const char *s, const char *prefix) {
+    while (*prefix) {
+        if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return 0;
+        s++; prefix++;
+    }
+    return 1;
+}
+
+static void copy_str(char *dst, size_t cap, const char *src) {
+    if (cap == 0) return;
+    if (!src) src = "";
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+static int hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int url_decode_n(const char *src, size_t len, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; i < len; i++) {
+        int c = (unsigned char)src[i];
+        if (c == '+') c = ' ';
+        else if (c == '%' && i + 2 < len) {
+            int h = hexval((unsigned char)src[i + 1]);
+            int l = hexval((unsigned char)src[i + 2]);
+            if (h >= 0 && l >= 0) {
+                c = (h << 4) | l;
+                i += 2;
+            }
+        }
+        if (o + 1 < cap) out[o++] = (char)c;
+    }
+    if (cap) out[o] = 0;
+    return (int)o;
+}
+
+static void json_escape(SB *b, const char *s);
+static void sb_init(SB *b) {
+    b->cap = 1024;
+    b->n = 0;
+    b->p = (char *)malloc(b->cap);
+    if (b->p) b->p[0] = 0;
+}
+static void sb_free(SB *b) {
+    if (b->p) free(b->p);
+    b->p = NULL; b->n = 0; b->cap = 0;
+}
+static void sb_reserve(SB *b, size_t extra) {
+    if (!b->p) sb_init(b);
+    if (b->n + extra + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 1024;
+        while (b->n + extra + 1 > nc) nc *= 2;
+        char *np = (char *)realloc(b->p, nc);
+        if (!np) return;
+        b->p = np; b->cap = nc;
+    }
+}
+static void sb_addn(SB *b, const char *s, size_t n) {
+    sb_reserve(b, n);
+    if (b->p && b->n + n + 1 <= b->cap) {
+        memcpy(b->p + b->n, s, n);
+        b->n += n;
+        b->p[b->n] = 0;
+    }
+}
+static void sb_add(SB *b, const char *s) { if (s) sb_addn(b, s, strlen(s)); }
+static void sb_ch(SB *b, char c) { sb_addn(b, &c, 1); }
+static void sb_ll(SB *b, long long v) {
+    char tmp[48];
+    snprintf(tmp, sizeof(tmp), "%lld", v);
+    sb_add(b, tmp);
+}
+static void sb_jstr(SB *b, const char *s) { json_escape(b, s ? s : ""); }
+static void sb_kv_str(SB *b, const char *key, const char *val, int comma) {
+    if (comma) sb_ch(b, ',');
+    json_escape(b, key);
+    sb_ch(b, ':');
+    json_escape(b, val ? val : "");
+}
+static void sb_kv_ll(SB *b, const char *key, long long val, int comma) {
+    if (comma) sb_ch(b, ',');
+    json_escape(b, key);
+    sb_ch(b, ':');
+    sb_ll(b, val);
+}
+static void sb_kv_raw(SB *b, const char *key, const char *raw, int comma) {
+    if (comma) sb_ch(b, ',');
+    json_escape(b, key);
+    sb_ch(b, ':');
+    sb_add(b, raw);
+}
+static void sb_kv_bool(SB *b, const char *key, int val, int comma) {
+    if (comma) sb_ch(b, ',');
+    json_escape(b, key);
+    sb_ch(b, ':');
+    sb_add(b, val ? "true" : "false");
+}
+
+static void json_escape(SB *b, const char *s) {
+    sb_ch(b, '"');
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            unsigned char c = *p;
+            if (c == '"') sb_add(b, "\\\"");
+            else if (c == '\\') sb_add(b, "\\\\");
+            else if (c == '\n') sb_add(b, "\\n");
+            else if (c == '\r') sb_add(b, "\\r");
+            else if (c == '\t') sb_add(b, "\\t");
+            else if (c < 0x20) {
+                char tmp[8];
+                snprintf(tmp, sizeof(tmp), "\\u%04x", c);
+                sb_add(b, tmp);
+            } else sb_ch(b, (char)c);
+        }
+    }
+    sb_ch(b, '"');
+}
+
+static int read_file_utf8(const char *path, char **out, size_t *out_len) {
+    *out = NULL;
+    if (out_len) *out_len = 0;
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > 16 * 1024 * 1024) {
+        CloseHandle(h);
+        return 0;
+    }
+    size_t len = (size_t)sz.QuadPart;
+    char *buf = (char *)malloc(len + 1);
+    if (!buf) { CloseHandle(h); return 0; }
+    size_t got = 0;
+    while (got < len) {
+        DWORD n = 0;
+        if (!ReadFile(h, buf + got, (DWORD)(len - got), &n, NULL) || n == 0) break;
+        got += n;
+    }
+    CloseHandle(h);
+    buf[got] = 0;
+    *out = buf;
+    if (out_len) *out_len = got;
+    return 1;
+}
+
+static int write_file_atomic_utf8(const char *path, const char *data, size_t len) {
+    char tmp[1400];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%lu", path, (unsigned long)GetCurrentProcessId());
+    HANDLE h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    size_t sent = 0;
+    while (sent < len) {
+        DWORD n = 0;
+        if (!WriteFile(h, data + sent, (DWORD)(len - sent), &n, NULL) || n == 0) {
+            CloseHandle(h);
+            DeleteFileA(tmp);
+            return 0;
+        }
+        sent += n;
+    }
+    CloseHandle(h);
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileA(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+static void iso_time(time_t t, char *out, size_t cap) {
+    struct tm tmv;
+    if (t <= 0) {
+        if (cap) out[0] = 0;
+        return;
+    }
+    gmtime_s(&tmv, &t);
+    snprintf(out, cap, "%04d-%02d-%02dT%02d:%02d:%02d.0000000Z",
+             tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+}
+
+static uint64_t fnv1a(const char *s, uint64_t seed) {
+    uint64_t h = seed;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)*p;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void hash32(const char *s, char out[33]) {
+    uint64_t a = fnv1a(s, 1469598103934665603ULL);
+    uint64_t b = fnv1a(s, 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL);
+    snprintf(out, 33, "%016llx%016llx", (unsigned long long)a, (unsigned long long)b);
+    out[32] = 0;
+}
+
+static int random_bytes(unsigned char *out, int n) {
+    return BCryptGenRandom(NULL, out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+}
+static void random_hex(char *out, int hex_chars) {
+    static const char *hex = "0123456789abcdef";
+    unsigned char buf[64];
+    if (hex_chars > 128) hex_chars = 128;
+    int bytes = (hex_chars + 1) / 2;
+    if (!random_bytes(buf, bytes)) {
+        uint64_t r = (uint64_t)GetTickCount64() ^ ((uint64_t)GetCurrentProcessId() << 32);
+        for (int i = 0; i < bytes; i++) buf[i] = (unsigned char)((r >> ((i & 7) * 8)) & 0xff);
+    }
+    for (int i = 0; i < hex_chars; i++) {
+        unsigned char v = buf[i / 2];
+        int nib = (i & 1) ? (v & 0x0f) : (v >> 4);
+        out[i] = hex[nib];
+    }
+    out[hex_chars] = 0;
+}
+
+static int utf8_to_wide_alloc(const char *s, wchar_t **out) {
+    *out = NULL;
+    if (!s) return 0;
+    int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (need <= 0) return 0;
+    wchar_t *w = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!w) return 0;
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, need);
+    *out = w;
+    return 1;
+}
+
+static void wide_to_utf8(const wchar_t *w, char *out, size_t cap) {
+    if (cap == 0) return;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w ? w : L"", -1, out, (int)cap, NULL, NULL);
+    if (n <= 0) out[0] = 0;
+    out[cap - 1] = 0;
+}
+
+/* ---------------- JSON value helpers (flat objects) ---------------- */
+
+static const char *json_value_ptr(const char *json, const char *key) {
+    if (!json) return NULL;
+    char pat[160];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    size_t pl = strlen(pat);
+    const char *p = json;
+    while ((p = strstr(p, pat)) != NULL) {
+        const char *q = p + pl;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q == ':') {
+            q++;
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+            return q;
+        }
+        p += pl;
+    }
+    return NULL;
+}
+
+static int json_str_value(const char *json, const char *key, char *out, size_t cap) {
+    if (cap) out[0] = 0;
+    const char *p = json_value_ptr(json, key);
+    if (!p || *p != '"') return 0;
+    p++;
+    size_t o = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            p++;
+            char c = *p;
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+            else if (c == 't') c = '\t';
+            else if (c == 'u' && p[1] && p[2] && p[3] && p[4]) {
+                int h0 = hexval((unsigned char)p[1]);
+                int h1 = hexval((unsigned char)p[2]);
+                int h2 = hexval((unsigned char)p[3]);
+                int h3 = hexval((unsigned char)p[4]);
+                if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    unsigned int code = (unsigned int)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+                    if (code < 0x80) c = (char)code;
+                    else c = '?';
+                    p += 4;
+                } else c = '?';
+            }
+            if (o + 1 < cap) out[o++] = c;
+            p++;
+        } else {
+            if (o + 1 < cap) out[o++] = *p;
+            p++;
+        }
+    }
+    if (cap) out[o] = 0;
+    return *p == '"';
+}
+
+static int json_int_value(const char *json, const char *key, int *out) {
+    const char *p = json_value_ptr(json, key);
+    if (!p) return 0;
+    if (*p != '-' && !isdigit((unsigned char)*p)) return 0;
+    *out = (int)strtol(p, NULL, 10);
+    return 1;
+}
+
+static int json_i64_value(const char *json, const char *key, int64_t *out) {
+    const char *p = json_value_ptr(json, key);
+    if (!p) return 0;
+    if (*p != '-' && !isdigit((unsigned char)*p)) return 0;
+    *out = (int64_t)strtoll(p, NULL, 10);
+    return 1;
+}
+
+static int json_bool_value(const char *json, const char *key, int *out) {
+    const char *p = json_value_ptr(json, key);
+    if (!p) return 0;
+    if (strncmp(p, "true", 4) == 0) { *out = 1; return 1; }
+    if (strncmp(p, "false", 5) == 0) { *out = 0; return 1; }
+    return 0;
+}
+
+/* ---------------- config / data paths ---------------- */
+
+static void get_local_app_data(char *out, size_t cap) {
+    wchar_t w[1024];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", w, 1024);
+    if (n > 0 && n < 1024) wide_to_utf8(w, out, cap);
+    else copy_str(out, cap, ".");
+}
+
+static void init_paths(void) {
+    char local[1024];
+    get_local_app_data(local, sizeof(local));
+    snprintf(g_data_dir, sizeof(g_data_dir), "%s\\torlink\\data", local);
+    snprintf(g_cfg_path, sizeof(g_cfg_path), "%s\\serve.json", g_data_dir);
+    snprintf(g_status_path, sizeof(g_status_path), "%s\\serve-status.json", g_data_dir);
+    snprintf(g_tokens_path, sizeof(g_tokens_path), "%s\\serve-tokens.tsv", g_data_dir);
+    snprintf(g_state_path, sizeof(g_state_path), "%s\\serve-state.tsv", g_data_dir);
+    wchar_t wpath[1400];
+    wchar_t *tmp = NULL;
+    if (utf8_to_wide_alloc(g_data_dir, &tmp)) {
+        wcscpy(wpath, tmp);
+        free(tmp);
+        CreateDirectoryW(wpath, NULL);
+    }
+}
+
+static void ensure_dir_for_data(void) {
+    wchar_t w[1024];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", w, 1024);
+    if (n > 0 && n < 1024) {
+        wcscat(w, L"\\torlink");
+        CreateDirectoryW(w, NULL);
+        wcscat(w, L"\\data");
+        CreateDirectoryW(w, NULL);
+    }
+}
+
+static int load_cfg_file(ServeCfg *out) {
+    memset(out, 0, sizeof(*out));
+    out->enabled = 0;
+    out->port = 8096;
+    copy_str(out->username, sizeof(out->username), "torlink");
+    copy_str(out->password, sizeof(out->password), "");
+    copy_str(out->server_id, sizeof(out->server_id), "");
+    copy_str(out->server_name, sizeof(out->server_name), "Torlink Stream");
+    out->media_dir[0] = 0;
+    char *txt = NULL;
+    if (!read_file_utf8(g_cfg_path, &txt, NULL)) return 0;
+    json_bool_value(txt, "enabled", &out->enabled);
+    int port = 8096;
+    if (json_int_value(txt, "port", &port) && port >= 1024 && port <= 65535) out->port = port;
+    json_str_value(txt, "username", out->username, sizeof(out->username));
+    json_str_value(txt, "password", out->password, sizeof(out->password));
+    json_str_value(txt, "server_id", out->server_id, sizeof(out->server_id));
+    json_str_value(txt, "server_name", out->server_name, sizeof(out->server_name));
+    json_str_value(txt, "media_dir", out->media_dir, sizeof(out->media_dir));
+    free(txt);
+    if (out->username[0] == 0) copy_str(out->username, sizeof(out->username), "torlink");
+    if (out->server_name[0] == 0) copy_str(out->server_name, sizeof(out->server_name), "Torlink Stream");
+    if (strlen(out->server_id) != 32) hash32("torlink-streamyfin-server", out->server_id);
+    if (out->media_dir[0] == 0) {
+        wchar_t w[1024];
+        DWORD n = GetEnvironmentVariableW(L"USERPROFILE", w, 1024);
+        if (n > 0 && n < 1024) {
+            char home[1024];
+            wide_to_utf8(w, home, sizeof(home));
+            snprintf(out->media_dir, sizeof(out->media_dir), "%s\\Downloads\\torlink", home);
+        } else copy_str(out->media_dir, sizeof(out->media_dir), "Downloads\\torlink");
+    }
+    return 1;
+}
+
+static int cfg_equal(const ServeCfg *a, const ServeCfg *b) {
+    return a->enabled == b->enabled && a->port == b->port &&
+           strcmp(a->username, b->username) == 0 &&
+           strcmp(a->password, b->password) == 0 &&
+           strcmp(a->server_id, b->server_id) == 0 &&
+           strcmp(a->server_name, b->server_name) == 0 &&
+           strcmp(a->media_dir, b->media_dir) == 0;
+}
+
+/* ---------------- user state (played / progress / favorite) ---------------- */
+
+static UserState *state_find_or_add(const char *item_id, int *is_new) {
+    if (is_new) *is_new = 0;
+    for (int i = 0; i < g_state_count; i++) {
+        if (strcmp(g_states[i].item_id, item_id) == 0) return &g_states[i];
+    }
+    if (g_state_count >= TSERVER_MAX_STATES) return NULL;
+    if (is_new) *is_new = 1;
+    UserState *st = &g_states[g_state_count++];
+    memset(st, 0, sizeof(*st));
+    copy_str(st->item_id, sizeof(st->item_id), item_id);
+    return st;
+}
+
+static void save_states_locked(void) {
+    SB b;
+    sb_init(&b);
+    for (int i = 0; i < g_state_count; i++) {
+        UserState *st = &g_states[i];
+        char line[256];
+        snprintf(line, sizeof(line), "%s\t%lld\t%d\t%d\t%lld\n", st->item_id,
+                 (long long)st->position_ticks, st->played, st->favorite, (long long)st->last_played);
+        sb_add(&b, line);
+    }
+    write_file_atomic_utf8(g_state_path, b.p ? b.p : "", b.n);
+    sb_free(&b);
+}
+
+static void load_states_locked(void) {
+    g_state_count = 0;
+    char *txt = NULL;
+    if (!read_file_utf8(g_state_path, &txt, NULL)) return;
+    char *save = NULL;
+    char *line = strtok_s(txt, "\r\n", &save);
+    while (line && g_state_count < TSERVER_MAX_STATES) {
+        char *parts[5] = {0};
+        int np = 0;
+        char *p = line;
+        while (np < 5) {
+            parts[np++] = p;
+            char *tab = strchr(p, '\t');
+            if (!tab) break;
+            *tab = 0;
+            p = tab + 1;
+        }
+        if (np >= 4 && strlen(parts[0]) == 32) {
+            UserState *st = &g_states[g_state_count++];
+            memset(st, 0, sizeof(*st));
+            copy_str(st->item_id, sizeof(st->item_id), parts[0]);
+            st->position_ticks = (int64_t)strtoll(parts[1], NULL, 10);
+            st->played = atoi(parts[2]);
+            st->favorite = atoi(parts[3]);
+            st->last_played = np >= 5 ? (int64_t)strtoll(parts[4], NULL, 10) : 0;
+        }
+        line = strtok_s(NULL, "\r\n", &save);
+    }
+    free(txt);
+}
+
+/* ---------------- sessions ---------------- */
+
+static int session_find_token_locked(const char *token) {
+    if (!token || !token[0]) return -1;
+    for (int i = 0; i < TSERVER_MAX_SESSIONS; i++) {
+        if (g_sessions[i].used && strcmp(g_sessions[i].token, token) == 0) return i;
+    }
+    return -1;
+}
+
+static void save_tokens_locked(void) {
+    SB b;
+    sb_init(&b);
+    for (int i = 0; i < TSERVER_MAX_SESSIONS; i++) {
+        Session *s = &g_sessions[i];
+        if (!s->used) continue;
+        char line[768];
+        snprintf(line, sizeof(line), "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%lld\n",
+                 s->token, s->user_id, s->username, s->device_id, s->client, s->device_name,
+                 s->version, (long long)s->created);
+        sb_add(&b, line);
+    }
+    write_file_atomic_utf8(g_tokens_path, b.p ? b.p : "", b.n);
+    sb_free(&b);
+}
+
+static void clear_sessions_locked(void) {
+    memset(g_sessions, 0, sizeof(g_sessions));
+    DeleteFileA(g_tokens_path);
+}
+
+static void load_tokens_locked(const ServeCfg *cfg) {
+    memset(g_sessions, 0, sizeof(g_sessions));
+    char *txt = NULL;
+    if (!read_file_utf8(g_tokens_path, &txt, NULL)) return;
+    char *save = NULL;
+    char *line = strtok_s(txt, "\r\n", &save);
+    int count = 0;
+    while (line && count < TSERVER_MAX_SESSIONS) {
+        char *parts[8] = {0};
+        int np = 0;
+        char *p = line;
+        while (np < 8) {
+            parts[np++] = p;
+            char *tab = strchr(p, '\t');
+            if (!tab) break;
+            *tab = 0;
+            p = tab + 1;
+        }
+        if (np >= 4 && parts[0][0]) {
+            Session *s = &g_sessions[count++];
+            memset(s, 0, sizeof(*s));
+            s->used = 1;
+            copy_str(s->token, sizeof(s->token), parts[0]);
+            copy_str(s->user_id, sizeof(s->user_id), parts[1]);
+            copy_str(s->username, sizeof(s->username), parts[2]);
+            copy_str(s->device_id, sizeof(s->device_id), parts[3]);
+            if (np > 4) copy_str(s->client, sizeof(s->client), parts[4]);
+            if (np > 5) copy_str(s->device_name, sizeof(s->device_name), parts[5]);
+            if (np > 6) copy_str(s->version, sizeof(s->version), parts[6]);
+            if (np > 7) s->created = (int64_t)strtoll(parts[7], NULL, 10);
+            s->last_seen = 0;
+        }
+        line = strtok_s(NULL, "\r\n", &save);
+    }
+    free(txt);
+}
+
+static Session *session_for_login_locked(const char *username, const char *user_id,
+                                         const char *device_id, const char *client,
+                                         const char *device_name, const char *version,
+                                         const char *ip) {
+    Session *slot = NULL;
+    if (device_id && device_id[0]) {
+        for (int i = 0; i < TSERVER_MAX_SESSIONS; i++) {
+            if (g_sessions[i].used && strcmp(g_sessions[i].device_id, device_id) == 0 &&
+                strcmp(g_sessions[i].username, username) == 0) {
+                slot = &g_sessions[i];
+                break;
+            }
+        }
+    }
+    if (!slot) {
+        for (int i = 0; i < TSERVER_MAX_SESSIONS; i++) {
+            if (!g_sessions[i].used) { slot = &g_sessions[i]; break; }
+        }
+    }
+    if (!slot) {
+        /* evict the least recently seen slot */
+        int oldest = 0;
+        for (int i = 1; i < TSERVER_MAX_SESSIONS; i++) {
+            if (g_sessions[i].last_seen < g_sessions[oldest].last_seen) oldest = i;
+        }
+        slot = &g_sessions[oldest];
+    }
+    if (!slot->used || !slot->token[0]) {
+        memset(slot, 0, sizeof(*slot));
+        slot->used = 1;
+        random_hex(slot->token, 32);
+        slot->created = (int64_t)time(NULL);
+    }
+    slot->used = 1;
+    copy_str(slot->user_id, sizeof(slot->user_id), user_id);
+    copy_str(slot->username, sizeof(slot->username), username);
+    copy_str(slot->device_id, sizeof(slot->device_id), device_id);
+    copy_str(slot->client, sizeof(slot->client), client);
+    copy_str(slot->device_name, sizeof(slot->device_name), device_name);
+    copy_str(slot->version, sizeof(slot->version), version);
+    copy_str(slot->ip, sizeof(slot->ip), ip);
+    slot->last_seen = (int64_t)time(NULL);
+    return slot;
+}
+
+static int session_active(const Session *s, int64_t now) {
+    if (!s->used) return 0;
+    return s->ws_active || s->playing || (s->last_seen > 0 && now - s->last_seen <= 120);
+}
+
+/* ---------------- library scan ---------------- */
+
+typedef struct {
+    char *paths[TSERVER_MAX_FILES];
+    int64_t mtime[TSERVER_MAX_FILES];
+    int64_t size[TSERVER_MAX_FILES];
+    int count;
+} PathList;
+
+static int is_video_ext(const char *ext) {
+    static const char *exts[] = {
+        "mp4", "mkv", "webm", "avi", "mov", "m4v", "wmv", "flv", "ts", "m2ts",
+        "mpg", "mpeg", "ogv", "3gp", "mts", NULL
+    };
+    for (int i = 0; exts[i]; i++) if (streqi(ext, exts[i])) return 1;
+    return 0;
+}
+
+static void scan_dir_w(const wchar_t *dir, int depth, PathList *pl) {
+    if (depth > 8 || pl->count >= TSERVER_MAX_FILES) return;
+    wchar_t pat[2048];
+    if (swprintf(pat, 2048, L"%ls\\*", dir) <= 0) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (pl->count >= TSERVER_MAX_FILES) break;
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        if (fd.cFileName[0] == L'.') continue;
+        if (wcscmp(fd.cFileName, L"System Volume Information") == 0 ||
+            wcscmp(fd.cFileName, L"$RECYCLE.BIN") == 0) continue;
+        wchar_t child[2048];
+        if (swprintf(child, 2048, L"%ls\\%ls", dir, fd.cFileName) <= 0) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+            scan_dir_w(child, depth + 1, pl);
+        } else {
+            const wchar_t *dot = wcsrchr(fd.cFileName, L'.');
+            if (!dot || dot[1] == 0) continue;
+            char ext[32];
+            wide_to_utf8(dot + 1, ext, sizeof(ext));
+            if (!is_video_ext(ext)) continue;
+            int need = WideCharToMultiByte(CP_UTF8, 0, child, -1, NULL, 0, NULL, NULL);
+            if (need <= 0) continue;
+            char *u = (char *)malloc((size_t)need);
+            if (!u) continue;
+            WideCharToMultiByte(CP_UTF8, 0, child, -1, u, need, NULL, NULL);
+            pl->paths[pl->count] = u;
+            ULARGE_INTEGER sz;
+            sz.LowPart = fd.nFileSizeLow;
+            sz.HighPart = fd.nFileSizeHigh;
+            pl->size[pl->count] = (int64_t)sz.QuadPart;
+            ULARGE_INTEGER ft;
+            ft.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+            ft.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+            pl->mtime[pl->count] = (int64_t)((ft.QuadPart / 10000000ULL) - 11644473600ULL);
+            pl->count++;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static int path_cmp(const void *a, const void *b) {
+    const char *sa = *(const char * const *)a;
+    const char *sb = *(const char * const *)b;
+    return _stricmp(sa, sb);
+}
+
+static void clean_title(char *s) {
+    char tmp[512];
+    size_t o = 0;
+    int last_space = 1;
+    for (size_t i = 0; s[i] && o + 1 < sizeof(tmp); i++) {
+        char c = s[i];
+        if (c == '.' || c == '_') c = ' ';
+        if (c == ' ') {
+            if (last_space) continue;
+            last_space = 1;
+        } else {
+            last_space = 0;
+        }
+        tmp[o++] = c;
+    }
+    while (o > 0 && (tmp[o - 1] == ' ' || tmp[o - 1] == '-' || tmp[o - 1] == '(')) o--;
+    size_t start = 0;
+    while (start < o && (tmp[start] == ' ' || tmp[start] == '-')) start++;
+    tmp[o] = 0;
+    copy_str(s, 512, tmp + start);
+}
+
+static const char *base_name_of(const char *path) {
+    const char *last = path;
+    for (const char *p = path; *p; p++) if (*p == '\\' || *p == '/') last = p + 1;
+    return last;
+}
+
+static void parent_dir_name(const char *path, char *out, size_t cap) {
+    out[0] = 0;
+    const char *last = path;
+    for (const char *p = path; *p; p++) if (*p == '\\' || *p == '/') last = p + 1;
+    if (last == path) return;
+    const char *end = last - 1;
+    if (end > path && (*(end) == '\\' || *(end) == '/')) end--;
+    const char *start = end;
+    while (start > path && *(start - 1) != '\\' && *(start - 1) != '/') start--;
+    size_t n = (size_t)(end - start + 1);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, start, n);
+    out[n] = 0;
+}
+
+static int find_se_pattern(const char *s, size_t *pos, size_t *len, int *season, int *ep) {
+    size_t n = strlen(s);
+    for (size_t i = 0; i < n; i++) {
+        char c = (char)tolower((unsigned char)s[i]);
+        if (c == 's' && (i == 0 || !isalnum((unsigned char)s[i - 1]))) {
+            size_t j = i + 1;
+            int sn = 0, sd = 0;
+            while (j < n && isdigit((unsigned char)s[j]) && sd < 2) { sn = sn * 10 + (s[j] - '0'); j++; sd++; }
+            if (sd >= 1 && j < n && (s[j] == 'e' || s[j] == 'E')) {
+                size_t k = j + 1;
+                int en = 0, ed = 0;
+                while (k < n && isdigit((unsigned char)s[k]) && ed < 3) { en = en * 10 + (s[k] - '0'); k++; ed++; }
+                if (ed >= 1 && (k == n || !isalnum((unsigned char)s[k]) || s[k] == '.' || s[k] == ' ' || s[k] == '_' || s[k] == '-')) {
+                    *pos = i; *len = k - i; *season = sn; *ep = en;
+                    return 1;
+                }
+            }
+        }
+        if (isdigit((unsigned char)s[i]) && (i == 0 || !isalnum((unsigned char)s[i - 1]))) {
+            size_t j = i;
+            int sn = 0, sd = 0;
+            while (j < n && isdigit((unsigned char)s[j]) && sd < 2) { sn = sn * 10 + (s[j] - '0'); j++; sd++; }
+            if (sd >= 1 && j < n && (s[j] == 'x' || s[j] == 'X')) {
+                size_t k = j + 1;
+                int en = 0, ed = 0;
+                while (k < n && isdigit((unsigned char)s[k]) && ed < 3) { en = en * 10 + (s[k] - '0'); k++; ed++; }
+                if (ed >= 2 && (k == n || !isalnum((unsigned char)s[k]) || s[k] == '.' || s[k] == ' ')) {
+                    *pos = i; *len = k - i; *season = sn; *ep = en;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int token_is_quality(const char *tok) {
+    static const char *q[] = {
+        "1080p", "720p", "2160p", "480p", "4k", "uhd", "webrip", "web-dl", "web", "bluray",
+        "blu-ray", "brrip", "bdrip", "hdtv", "dvdrip", "hdrip", "remux", "x264", "x265",
+        "h264", "h265", "hevc", "xvid", "divx", "aac", "ac3", "eac3", "dts", "truehd",
+        "atmos", "ddp5", "dd5", "hdr", "hdr10", "dv", "proper", "repack", "internal",
+        "nf", "amzn", "dsnp", "hulu", "max", "multi", "dual", "subbed", "dubbed", NULL
+    };
+    for (int i = 0; q[i]; i++) if (streqi(tok, q[i])) return 1;
+    return 0;
+}
+
+static int parse_year_token(const char *s, size_t *pos, int *year) {
+    size_t n = strlen(s);
+    for (size_t i = 0; i + 4 <= n; i++) {
+        if (i > 0 && isalnum((unsigned char)s[i - 1])) continue;
+        if (i + 4 < n && isalnum((unsigned char)s[i + 4])) continue;
+        if ((s[i] == '1' && s[i + 1] == '9') || (s[i] == '2' && s[i + 1] == '0')) {
+            if (isdigit((unsigned char)s[i + 2]) && isdigit((unsigned char)s[i + 3])) {
+                *pos = i;
+                *year = (s[i] - '0') * 1000 + (s[i + 1] - '0') * 100 + (s[i + 2] - '0') * 10 + (s[i + 3] - '0');
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void cut_quality_tokens(char *s) {
+    size_t n = strlen(s);
+    size_t o = 0;
+    int last_space = 1;
+    size_t i = 0;
+    while (i < n) {
+        size_t start = i;
+        while (i < n && s[i] != ' ') i++;
+        size_t len = i - start;
+        char tok[64];
+        if (len >= sizeof(tok)) len = sizeof(tok) - 1;
+        memcpy(tok, s + start, len);
+        tok[len] = 0;
+        if (token_is_quality(tok)) break;
+        if (!last_space && o + 1 < 512) s[o++] = ' ';
+        for (size_t k = 0; k < len && o + 1 < 512; k++) s[o++] = tok[k];
+        last_space = 0;
+        while (i < n && s[i] == ' ') i++;
+    }
+    s[o] = 0;
+}
+
+static Item *items_find(Item *arr, int n, const char *id) {
+    for (int i = 0; i < n; i++) if (strcmp(arr[i].id, id) == 0) return &arr[i];
+    return NULL;
+}
+
+static void items_push(Item **arr, int *n, int *cap, const Item *it) {
+    if (*n >= *cap) {
+        int nc = *cap ? *cap * 2 : 64;
+        Item *na = (Item *)realloc(*arr, (size_t)nc * sizeof(Item));
+        if (!na) return;
+        *arr = na; *cap = nc;
+    }
+    (*arr)[*n] = *it;
+    (*n)++;
+}
+
+static int scan_library_locked(const char *media_dir) {
+    PathList *pl = (PathList *)calloc(1, sizeof(PathList));
+    if (!pl) return 0;
+    wchar_t *wdir = NULL;
+    if (utf8_to_wide_alloc(media_dir, &wdir)) {
+        scan_dir_w(wdir, 0, pl);
+        free(wdir);
+    }
+    qsort(pl->paths, (size_t)pl->count, sizeof(char *), path_cmp);
+
+    Item *arr = NULL;
+    int n = 0, cap = 0;
+    int ok = 1;
+    for (int i = 0; i < pl->count; i++) {
+        const char *path = pl->paths[i];
+        const char *base = base_name_of(path);
+        char stem[512];
+        copy_str(stem, sizeof(stem), base);
+        char *dot = strrchr(stem, '.');
+        char ext[32] = "";
+        if (dot) {
+            copy_str(ext, sizeof(ext), dot + 1);
+            *dot = 0;
+        }
+        char base_clean[512];
+        copy_str(base_clean, sizeof(base_clean), stem);
+        clean_title(base_clean);
+
+        size_t se_pos = 0, se_len = 0;
+        int season = 0, ep = 0;
+        int is_ep = find_se_pattern(stem, &se_pos, &se_len, &season, &ep);
+        if (is_ep) {
+            char show[256];
+            size_t sl = se_pos;
+            while (sl > 0 && (stem[sl - 1] == '.' || stem[sl - 1] == ' ' || stem[sl - 1] == '-' || stem[sl - 1] == '_')) sl--;
+            if (sl == 0) {
+                char parent[256];
+                parent_dir_name(path, parent, sizeof(parent));
+                copy_str(show, sizeof(show), parent);
+            } else {
+                memset(show, 0, sizeof(show));
+                size_t cpy = sl < sizeof(show) - 1 ? sl : sizeof(show) - 1;
+                memcpy(show, stem, cpy);
+            }
+            clean_title(show);
+            if (show[0] == 0) copy_str(show, sizeof(show), "Unknown Series");
+            char show_lower[256];
+            copy_str(show_lower, sizeof(show_lower), show);
+            for (char *p = show_lower; *p; p++) *p = (char)tolower((unsigned char)*p);
+            char key[320];
+            snprintf(key, sizeof(key), "series:%s", show_lower);
+            char series_id[33];
+            hash32(key, series_id);
+            Item *series = items_find(arr, n, series_id);
+            if (!series) {
+                Item it;
+                memset(&it, 0, sizeof(it));
+                it.type = 1;
+                copy_str(it.id, sizeof(it.id), series_id);
+                copy_str(it.name, sizeof(it.name), show);
+                copy_str(it.sort_name, sizeof(it.sort_name), show_lower);
+                copy_str(it.overview, sizeof(it.overview), "TV series served from your Torlink library.");
+                items_push(&arr, &n, &cap, &it);
+            }
+            char skey[128];
+            snprintf(skey, sizeof(skey), "season:%s:%d", series_id, season);
+            char season_id[33];
+            hash32(skey, season_id);
+            Item *se = items_find(arr, n, season_id);
+            if (!se) {
+                char sname[64];
+                if (season == 0) copy_str(sname, sizeof(sname), "Specials");
+                else snprintf(sname, sizeof(sname), "Season %d", season);
+                Item it;
+                memset(&it, 0, sizeof(it));
+                it.type = 2;
+                copy_str(it.id, sizeof(it.id), season_id);
+                copy_str(it.name, sizeof(it.name), sname);
+                copy_str(it.sort_name, sizeof(it.sort_name), sname);
+                copy_str(it.series_id, sizeof(it.series_id), series_id);
+                copy_str(it.series_name, sizeof(it.series_name), show);
+                it.season_num = season;
+                items_push(&arr, &n, &cap, &it);
+            }
+            char ename[256];
+            size_t ep_start = se_pos + se_len;
+            while (stem[ep_start] == '.' || stem[ep_start] == ' ' || stem[ep_start] == '-' || stem[ep_start] == '_') ep_start++;
+            copy_str(ename, sizeof(ename), stem + ep_start);
+            clean_title(ename);
+            cut_quality_tokens(ename);
+            if (ename[0] == 0) snprintf(ename, sizeof(ename), "Episode %d", ep);
+            Item e;
+            memset(&e, 0, sizeof(e));
+            e.type = 3;
+            hash32(path, e.id);
+            copy_str(e.name, sizeof(e.name), ename);
+            copy_str(e.sort_name, sizeof(e.sort_name), ename);
+            copy_str(e.series_id, sizeof(e.series_id), series_id);
+            copy_str(e.series_name, sizeof(e.series_name), show);
+            copy_str(e.season_id, sizeof(e.season_id), season_id);
+            e.season_num = season;
+            e.ep_num = ep;
+            copy_str(e.container, sizeof(e.container), ext);
+            for (char *p = e.container; *p; p++) *p = (char)tolower((unsigned char)*p);
+            copy_str(e.path_utf8, sizeof(e.path_utf8), path);
+            e.mtime = pl->mtime[i];
+            e.file_size = pl->size[i];
+            copy_str(e.overview, sizeof(e.overview), "Episode from your Torlink library.");
+            items_push(&arr, &n, &cap, &e);
+        } else {
+            char title[512];
+            copy_str(title, sizeof(title), stem);
+            size_t yp = 0;
+            int year = 0;
+            int has_year = parse_year_token(title, &yp, &year);
+            if (has_year) {
+                title[yp] = 0;
+            } else {
+                char parent[256];
+                parent_dir_name(path, parent, sizeof(parent));
+                size_t pp = 0;
+                int py = 0;
+                if (parse_year_token(parent, &pp, &py)) {
+                    copy_str(title, sizeof(title), parent);
+                    title[pp] = 0;
+                    year = py;
+                    has_year = 1;
+                }
+            }
+            clean_title(title);
+            if (!has_year) cut_quality_tokens(title);
+            if (title[0] == 0) copy_str(title, sizeof(title), base_clean);
+            if (title[0] == 0) copy_str(title, sizeof(title), "Untitled");
+            Item m;
+            memset(&m, 0, sizeof(m));
+            m.type = 0;
+            hash32(path, m.id);
+            copy_str(m.name, sizeof(m.name), title);
+            char lower[256];
+            copy_str(lower, sizeof(lower), title);
+            for (char *p = lower; *p; p++) *p = (char)tolower((unsigned char)*p);
+            copy_str(m.sort_name, sizeof(m.sort_name), lower);
+            m.year = has_year ? year : 0;
+            copy_str(m.container, sizeof(m.container), ext);
+            for (char *p = m.container; *p; p++) *p = (char)tolower((unsigned char)*p);
+            copy_str(m.path_utf8, sizeof(m.path_utf8), path);
+            m.mtime = pl->mtime[i];
+            m.file_size = pl->size[i];
+            copy_str(m.overview, sizeof(m.overview), "Movie served from your Torlink library.");
+            items_push(&arr, &n, &cap, &m);
+        }
+        free(pl->paths[i]);
+    }
+    free(pl);
+
+    for (int i = 0; i < n; i++) {
+        if (arr[i].type == 1) {
+            int seasons = 0, eps = 0;
+            for (int j = 0; j < n; j++) {
+                if (arr[j].type == 2 && strcmp(arr[j].series_id, arr[i].id) == 0) seasons++;
+                if (arr[j].type == 3 && strcmp(arr[j].series_id, arr[i].id) == 0) eps++;
+            }
+            arr[i].child_count = seasons;
+            arr[i].recursive_count = eps;
+        } else if (arr[i].type == 2) {
+            int eps = 0;
+            for (int j = 0; j < n; j++) {
+                if (arr[j].type == 3 && strcmp(arr[j].season_id, arr[i].id) == 0) eps++;
+            }
+            arr[i].child_count = eps;
+            arr[i].recursive_count = eps;
+        }
+    }
+
+    Item *old = g_items;
+    g_items = arr;
+    g_item_count = n;
+    g_last_scan = time(NULL);
+    g_scan_ok = ok;
+    g_scan_error[0] = 0;
+    if (old) free(old);
+    return n;
+}
+
+static int copy_item_locked(const char *id, Item *out) {
+    for (int i = 0; i < g_item_count; i++) {
+        if (strcmp(g_items[i].id, id) == 0) {
+            *out = g_items[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---------------- status file ---------------- */
+
+static void write_status_file(char *err) {
+    if (err && err[0]) copy_str(g_status_error, sizeof(g_status_error), err);
+    else if (!err) g_status_error[0] = 0;
+    SB b;
+    sb_init(&b);
+    int64_t now = (int64_t)time(NULL);
+    int active = 0, known = 0;
+    char seen_dev[TSERVER_MAX_SESSIONS][128];
+    int seen_n = 0;
+    int movies = 0, series = 0, episodes = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_item_count; i++) {
+        if (g_items[i].type == 0) movies++;
+        else if (g_items[i].type == 1) series++;
+        else if (g_items[i].type == 3) episodes++;
+    }
+    for (int i = 0; i < TSERVER_MAX_SESSIONS; i++) {
+        Session *s = &g_sessions[i];
+        if (!s->used) continue;
+        known++;
+        if (session_active(s, now)) {
+            const char *dev = s->device_id[0] ? s->device_id : s->token;
+            int dup = 0;
+            for (int k = 0; k < seen_n; k++) if (strcmp(seen_dev[k], dev) == 0) { dup = 1; break; }
+            if (!dup && seen_n < TSERVER_MAX_SESSIONS) {
+                copy_str(seen_dev[seen_n], sizeof(seen_dev[seen_n]), dev);
+                seen_n++;
+                active++;
+            }
+        }
+    }
+    sb_add(&b, "{\"running\":true");
+    sb_kv_ll(&b, "pid", (long long)GetCurrentProcessId(), 1);
+    sb_kv_ll(&b, "port", g_cfg.port, 1);
+    sb_kv_ll(&b, "started_at", (long long)g_started_at, 1);
+    sb_kv_ll(&b, "active_clients", active, 1);
+    sb_kv_ll(&b, "known_clients", known, 1);
+    sb_kv_ll(&b, "library_items", movies + episodes, 1);
+    sb_kv_ll(&b, "movies", movies, 1);
+    sb_kv_ll(&b, "series", series, 1);
+    sb_kv_ll(&b, "episodes", episodes, 1);
+    sb_kv_bool(&b, "scan_ok", g_scan_ok, 1);
+    sb_kv_ll(&b, "last_scan", (long long)g_last_scan, 1);
+    sb_kv_str(&b, "error", g_status_error, 1);
+    sb_add(&b, ",\"clients\":[");
+    int first = 1;
+    for (int i = 0; i < TSERVER_MAX_SESSIONS; i++) {
+        Session *s = &g_sessions[i];
+        if (!s->used) continue;
+        int is_active = session_active(s, now);
+        if (!first) sb_ch(&b, ',');
+        first = 0;
+        sb_ch(&b, '{');
+        sb_kv_str(&b, "client", s->client, 0);
+        sb_kv_str(&b, "device", s->device_name, 1);
+        sb_kv_str(&b, "device_id", s->device_id, 1);
+        sb_kv_str(&b, "user", s->username, 1);
+        sb_kv_str(&b, "ip", s->ip, 1);
+        sb_kv_bool(&b, "active", is_active, 1);
+        sb_kv_bool(&b, "ws", s->ws_active, 1);
+        sb_kv_ll(&b, "last_seen", (long long)s->last_seen, 1);
+        sb_kv_bool(&b, "playing", s->playing, 1);
+        sb_kv_str(&b, "item", s->item_name, 1);
+        sb_kv_ll(&b, "position_ticks", (long long)s->position_ticks, 1);
+        sb_kv_bool(&b, "paused", s->paused, 1);
+        sb_ch(&b, '}');
+    }
+    sb_add(&b, "]}");
+    LeaveCriticalSection(&g_lock);
+    write_file_atomic_utf8(g_status_path, b.p ? b.p : "", b.n);
+    sb_free(&b);
+}
+
+static void write_stopped_status(const char *err) {
+    if (err && err[0]) copy_str(g_status_error, sizeof(g_status_error), err);
+    else g_status_error[0] = 0;
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"running\":false,\"pid\":");
+    sb_ll(&b, (long long)GetCurrentProcessId());
+    sb_add(&b, ",\"port\":");
+    EnterCriticalSection(&g_lock);
+    sb_ll(&b, g_cfg.port);
+    LeaveCriticalSection(&g_lock);
+    sb_add(&b, ",\"started_at\":0,\"active_clients\":0,\"known_clients\":0,\"library_items\":0,\"movies\":0,\"series\":0,\"episodes\":0,\"scan_ok\":true,\"last_scan\":0,\"error\":");
+    sb_jstr(&b, g_status_error);
+    sb_add(&b, ",\"clients\":[]}");
+    write_file_atomic_utf8(g_status_path, b.p ? b.p : "{}", b.n);
+    sb_free(&b);
+}
+
+/* ---------------- HTTP helpers ---------------- */
+
+typedef struct {
+    SOCKET s;
+    char buf[8192];
+    size_t pos;
+    size_t len;
+} Rx;
+
+static int rx_fill(Rx *rx) {
+    if (rx->pos < rx->len) return 1;
+    rx->pos = 0;
+    rx->len = 0;
+    int n = recv(rx->s, rx->buf, (int)sizeof(rx->buf), 0);
+    if (n <= 0) return 0;
+    rx->len = (size_t)n;
+    return 1;
+}
+
+static int rx_read_byte(Rx *rx, char *c) {
+    if (!rx_fill(rx)) return 0;
+    *c = rx->buf[rx->pos++];
+    return 1;
+}
+
+static int rx_read_line(Rx *rx, char *out, size_t cap) {
+    size_t o = 0;
+    for (;;) {
+        char c;
+        if (!rx_read_byte(rx, &c)) {
+            if (cap) out[o < cap ? o : cap - 1] = 0;
+            return 0;
+        }
+        if (c == '\n') break;
+        if (c != '\r' && o + 1 < cap) out[o++] = c;
+    }
+    if (cap) out[o] = 0;
+    return 1;
+}
+
+static int rx_read_exact(Rx *rx, char *out, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        if (rx->pos >= rx->len && !rx_fill(rx)) return 0;
+        size_t avail = rx->len - rx->pos;
+        size_t take = n - got;
+        if (take > avail) take = avail;
+        memcpy(out + got, rx->buf + rx->pos, take);
+        rx->pos += take;
+        got += take;
+    }
+    return 1;
+}
+
+static int send_all(SOCKET s, const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(s, data + sent, (int)(len - sent), 0);
+        if (n <= 0) return 0;
+        sent += (size_t)n;
+    }
+    return 1;
+}
+
+static const char *status_text(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 201: return "Created";
+        case 204: return "No Content";
+        case 206: return "Partial Content";
+        case 301: return "Moved Permanently";
+        case 302: return "Found";
+        case 304: return "Not Modified";
+        case 400: return "Bad Request";
+        case 401: return "Unauthorized";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 416: return "Range Not Satisfiable";
+        case 500: return "Internal Server Error";
+        default: return "OK";
+    }
+}
+
+static void send_response_raw(SOCKET s, int code, const char *content_type,
+                              const char *extra_headers, const char *body, size_t body_len,
+                              int head_only, int no_length) {
+    char head[4096];
+    int n = snprintf(head, sizeof(head),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Connection: close\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Access-Control-Allow-Origin: *\r\n"
+                     "Access-Control-Allow-Headers: *\r\n"
+                     "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS, HEAD\r\n",
+                     code, status_text(code), content_type ? content_type : "application/octet-stream");
+    if (n < 0) n = 0;
+    if (extra_headers && extra_headers[0]) {
+        int m = snprintf(head + n, sizeof(head) - (size_t)n, "%s\r\n", extra_headers);
+        if (m > 0) n += m;
+    }
+    if (!no_length) {
+        int m = snprintf(head + n, sizeof(head) - (size_t)n, "Content-Length: %zu\r\n", body_len);
+        if (m > 0) n += m;
+    }
+    int m = snprintf(head + n, sizeof(head) - (size_t)n, "\r\n");
+    if (m > 0) n += m;
+    if (!send_all(s, head, (size_t)n)) return;
+    if (!head_only && body && body_len > 0) send_all(s, body, body_len);
+}
+
+static void respond_json(SOCKET s, int code, SB *b) {
+    send_response_raw(s, code, "application/json; charset=utf-8", NULL,
+                      b && b->p ? b->p : "{}", b && b->p ? b->n : 2, 0, 0);
+}
+static void respond_json_err(SOCKET s, int code, const char *msg) {
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"error\":");
+    sb_jstr(&b, msg ? msg : status_text(code));
+    sb_ch(&b, '}');
+    respond_json(s, code, &b);
+    sb_free(&b);
+}
+static void respond_empty(SOCKET s, int code) {
+    send_response_raw(s, code, "text/plain", NULL, "", 0, 0, 0);
+}
+
+static int req_header(const Req *r, const char *name, char *out, size_t cap) {
+    if (cap) out[0] = 0;
+    for (int i = 0; i < r->header_count; i++) {
+        if (streqi(r->header_name[i], name)) {
+            copy_str(out, cap, r->header_val[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int req_query(const Req *r, const char *key, char *out, size_t cap) {
+    if (cap) out[0] = 0;
+    if (!r->query[0]) return 0;
+    const char *p = r->query;
+    size_t klen = strlen(key);
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        const char *end = amp ? amp : p + strlen(p);
+        const char *eq = memchr(p, '=', (size_t)(end - p));
+        const char *kend = eq ? eq : end;
+        char kbuf[128];
+        url_decode_n(p, (size_t)(kend - p), kbuf, sizeof(kbuf));
+        if (streqi(kbuf, key)) {
+            if (eq) url_decode_n(eq + 1, (size_t)(end - (eq + 1)), out, cap);
+            else if (cap) out[0] = 0;
+            return 1;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    (void)klen;
+    return 0;
+}
+
+static int query_has(const Req *r, const char *key, const char *val) {
+    char buf[128];
+    if (!req_query(r, key, buf, sizeof(buf))) return 0;
+    return streqi(buf, val);
+}
+
+static void split_path(const char *path, char segs[TSERVER_MAX_SEGS][256], int *count) {
+    int n = 0;
+    const char *p = path;
+    while (*p == '/') p++;
+    while (*p && n < TSERVER_MAX_SEGS) {
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len > 0) {
+            if (len >= 256) len = 255;
+            memcpy(segs[n], p, len);
+            segs[n][len] = 0;
+            n++;
+        }
+        if (!slash) break;
+        p = slash + 1;
+        while (*p == '/') p++;
+    }
+    *count = n;
+}
+
+static void extract_device_from_auth_header(const char *hdr, char *client, size_t ccap,
+                                            char *device, size_t dcap, char *device_id, size_t idcap,
+                                            char *version, size_t vcap) {
+    if (!hdr) return;
+    struct { const char *key; char *out; size_t cap; } fields[] = {
+        {"Client", client, ccap}, {"Device", device, dcap},
+        {"DeviceId", device_id, idcap}, {"Version", version, vcap}
+    };
+    for (int f = 0; f < 4; f++) {
+        const char *p = hdr;
+        size_t kl = strlen(fields[f].key);
+        while ((p = strstr(p, fields[f].key)) != NULL) {
+            p += kl;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p != '=') continue;
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '"') p++;
+            const char *end = p;
+            while (*end && *end != '"' && *end != ',' && *end != ';') end++;
+            size_t n = (size_t)(end - p);
+            if (n >= fields[f].cap) n = fields[f].cap - 1;
+            memcpy(fields[f].out, p, n);
+            fields[f].out[n] = 0;
+            if (fields[f].out[0]) break;
+            p = end;
+        }
+    }
+}
+
+static void extract_token_header(const char *hdr, char *out, size_t cap) {
+    if (cap) out[0] = 0;
+    if (!hdr) return;
+    const char *p = hdr;
+    while ((p = strstr(p, "Token")) != NULL) {
+        p += 5;
+        if (*p != '=' && *p != ' ') { continue; }
+        while (*p == ' ' || *p == '=') p++;
+        if (*p == '"') p++;
+        const char *end = p;
+        while (*end && *end != '"' && *end != ',' && *end != ';' && *end != ' ') end++;
+        size_t n = (size_t)(end - p);
+        if (n > 0 && n < cap) {
+            memcpy(out, p, n);
+            out[n] = 0;
+            return;
+        }
+        p += 1;
+    }
+}
+
+static int extract_token(const Req *r, char *out, size_t cap) {
+    if (cap) out[0] = 0;
+    if (req_query(r, "api_key", out, cap) && out[0]) return 1;
+    if (req_query(r, "ApiKey", out, cap) && out[0]) return 1;
+    if (req_query(r, "Token", out, cap) && out[0]) return 1;
+    char h[2048];
+    if (req_header(r, "X-Emby-Token", h, sizeof(h)) && h[0]) { copy_str(out, cap, h); return 1; }
+    if (req_header(r, "X-MediaBrowser-Token", h, sizeof(h)) && h[0]) { copy_str(out, cap, h); return 1; }
+    if (req_header(r, "Authorization", h, sizeof(h)) && h[0]) {
+        extract_token_header(h, out, cap);
+        if (out[0]) return 1;
+    }
+    if (req_header(r, "X-Emby-Authorization", h, sizeof(h)) && h[0]) {
+        extract_token_header(h, out, cap);
+        if (out[0]) return 1;
+    }
+    return 0;
+}
+
+static void compute_user_id(const char *username, char out[33]) {
+    char key[128];
+    snprintf(key, sizeof(key), "user:%s", username ? username : "");
+    hash32(key, out);
+}
+
+static int auth_session(Req *r, Session *copy) {
+    char token[128];
+    if (!extract_token(r, token, sizeof(token)) || !token[0]) {
+        respond_json_err(r->sock, 401, "Missing authentication token");
+        return 0;
+    }
+    int64_t now = (int64_t)time(NULL);
+    EnterCriticalSection(&g_lock);
+    int idx = session_find_token_locked(token);
+    if (idx < 0) {
+        LeaveCriticalSection(&g_lock);
+        respond_json_err(r->sock, 401, "Invalid or expired access token");
+        return 0;
+    }
+    Session *s = &g_sessions[idx];
+    s->last_seen = now;
+    if (r->remote_ip[0]) copy_str(s->ip, sizeof(s->ip), r->remote_ip);
+    char client[64] = "", device[128] = "", device_id[128] = "", version[32] = "";
+    char h[2048];
+    if (req_header(r, "X-Emby-Authorization", h, sizeof(h)) ||
+        req_header(r, "Authorization", h, sizeof(h))) {
+        extract_device_from_auth_header(h, client, sizeof(client), device, sizeof(device),
+                                        device_id, sizeof(device_id), version, sizeof(version));
+    }
+    if (!device_id[0] && req_header(r, "X-Emby-Device-Id", h, sizeof(h))) copy_str(device_id, sizeof(device_id), h);
+    if (!device[0] && req_header(r, "X-Emby-Device-Name", h, sizeof(h))) copy_str(device, sizeof(device), h);
+    if (!client[0] && req_header(r, "X-Emby-Client", h, sizeof(h))) copy_str(client, sizeof(client), h);
+    if (client[0]) copy_str(s->client, sizeof(s->client), client);
+    if (device[0]) copy_str(s->device_name, sizeof(s->device_name), device);
+    if (device_id[0]) copy_str(s->device_id, sizeof(s->device_id), device_id);
+    if (version[0]) copy_str(s->version, sizeof(s->version), version);
+    if (copy) *copy = *s;
+    LeaveCriticalSection(&g_lock);
+    return 1;
+}
+
+/* ---------------- JSON DTO helpers ---------------- */
+
+static void user_dto_json(SB *b, const char *username) {
+    char uid[33];
+    compute_user_id(username, uid);
+    char nowiso[40];
+    iso_time(time(NULL), nowiso, sizeof(nowiso));
+    sb_add(b, "{");
+    sb_kv_str(b, "Name", username, 0);
+    sb_kv_str(b, "ServerId", g_cfg.server_id, 1);
+    sb_kv_str(b, "Id", uid, 1);
+    sb_kv_ll(b, "HasPassword", 1, 1);
+    sb_kv_ll(b, "HasConfiguredPassword", g_cfg.password[0] ? 1 : 0, 1);
+    sb_kv_ll(b, "PrimaryImageAspectRatio", 0, 1);
+    sb_kv_ll(b, "EnableAutoLogin", 0, 1);
+    sb_kv_str(b, "LastLoginDate", nowiso, 1);
+    sb_kv_str(b, "LastActivityDate", nowiso, 1);
+    sb_add(b, ",\"Policy\":{\"IsAdministrator\":true,\"IsHidden\":false,\"EnableAllFolders\":true,"
+              "\"EnabledFolders\":[],\"EnableContentDownloading\":true,\"EnableMediaPlayback\":true,"
+              "\"EnableAudioPlaybackTranscoding\":false,\"EnableVideoPlaybackTranscoding\":false,"
+              "\"EnablePlaybackRemuxing\":false,\"ForceRemoteSourceTranscoding\":false,"
+              "\"EnableRemoteControlOfOtherUsers\":false,\"EnableSharedDeviceControl\":false,"
+              "\"EnableLiveTvAccess\":false,\"EnableLiveTvManagement\":false,\"EnableSyncTranscoding\":false,"
+              "\"EnableCollectionManagement\":false,\"EnableSubtitleManagement\":false,"
+              "\"EnableSubtitleDownloading\":false,\"EnableAllDevices\":true}");
+    sb_add(b, ",\"Configuration\":{\"AudioLanguagePreference\":\"\",\"PlayDefaultAudioTrack\":true,"
+              "\"SubtitleLanguagePreference\":\"\",\"DisplayMissingEpisodes\":false,\"GroupedFolders\":[],"
+              "\"SubtitleMode\":\"Default\",\"DisplayCollectionsView\":false,\"EnableLocalPassword\":false,"
+              "\"OrderedViews\":[],\"LatestItemsExcludes\":[],\"MyMediaExcludes\":[],\"HidePlayedInLatest\":false,"
+              "\"RememberAudioSelections\":true,\"RememberSubtitleSelections\":true,\"EnableNextEpisodeAutoPlay\":true}");
+    sb_ch(b, '}');
+}
+
+static void session_dto_json(SB *b, const Session *s, int include_token) {
+    (void)include_token;
+    char nowiso[40], lastiso[40], playiso[40];
+    int64_t now = (int64_t)time(NULL);
+    iso_time(now, nowiso, sizeof(nowiso));
+    iso_time(s->last_seen > 0 ? s->last_seen : now, lastiso, sizeof(lastiso));
+    iso_time(s->playing ? (s->playback_start > 0 ? s->playback_start : now) : 0, playiso, sizeof(playiso));
+    int active = session_active(s, now);
+    sb_ch(b, '{');
+    sb_kv_str(b, "Id", s->token, 0);
+    sb_kv_str(b, "UserId", s->user_id, 1);
+    sb_kv_str(b, "UserName", s->username, 1);
+    sb_kv_str(b, "Client", s->client, 1);
+    sb_kv_str(b, "DeviceName", s->device_name, 1);
+    sb_kv_str(b, "DeviceId", s->device_id, 1);
+    sb_kv_str(b, "ApplicationVersion", s->version, 1);
+    sb_kv_str(b, "LastActivityDate", lastiso, 1);
+    if (s->playing) sb_kv_str(b, "LastPlaybackCheckIn", playiso, 1);
+    sb_kv_ll(b, "IsActive", active, 1);
+    sb_kv_ll(b, "SupportsRemoteControl", 0, 1);
+    sb_kv_ll(b, "SupportsMediaControl", 0, 1);
+    sb_kv_str(b, "RemoteEndPoint", s->ip, 1);
+    sb_kv_str(b, "Protocol", "Http", 1);
+    sb_add(b, ",\"PlayableMediaTypes\":[\"Video\"],\"SupportedCommands\":[\"VolumeUp\",\"VolumeDown\",\"Mute\",\"Unmute\",\"SetVolume\"]");
+    if (s->playing && s->item_id[0]) {
+        Item it;
+        int has = 0;
+        EnterCriticalSection(&g_lock);
+        has = copy_item_locked(s->item_id, &it);
+        LeaveCriticalSection(&g_lock);
+        if (has) {
+            sb_add(b, ",\"NowPlayingItem\":");
+            UserState tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            int64_t pos = s->position_ticks, played = 0, fav = 0, lastp = 0;
+            EnterCriticalSection(&g_lock);
+            UserState *st = NULL;
+            for (int i = 0; i < g_state_count; i++) if (strcmp(g_states[i].item_id, it.id) == 0) { st = &g_states[i]; break; }
+            if (st) { pos = st->position_ticks; played = st->played; fav = st->favorite; lastp = st->last_played; }
+            LeaveCriticalSection(&g_lock);
+            /* build a compact item DTO */
+            {
+                char dateiso[40];
+                iso_time(it.mtime, dateiso, sizeof(dateiso));
+                sb_ch(b, '{');
+                sb_kv_str(b, "Name", it.name, 0);
+                sb_kv_str(b, "Id", it.id, 1);
+                const char *type = it.type == 0 ? "Movie" : (it.type == 3 ? "Episode" : (it.type == 1 ? "Series" : "Season"));
+                sb_kv_str(b, "Type", type, 1);
+                sb_kv_ll(b, "IsFolder", it.type == 0 || it.type == 3 ? 0 : 1, 1);
+                sb_kv_str(b, "MediaType", it.type == 0 || it.type == 3 ? "Video" : "", 1);
+                sb_kv_str(b, "LocationType", it.type == 0 || it.type == 3 ? "FileSystem" : "Virtual", 1);
+                if (it.year > 0) sb_kv_ll(b, "ProductionYear", it.year, 1);
+                if (it.series_id[0]) sb_kv_str(b, "SeriesId", it.series_id, 1);
+                if (it.series_name[0]) sb_kv_str(b, "SeriesName", it.series_name, 1);
+                if (it.season_id[0]) sb_kv_str(b, "SeasonId", it.season_id, 1);
+                if (it.type == 3) {
+                    sb_kv_ll(b, "IndexNumber", it.ep_num, 1);
+                    sb_kv_ll(b, "ParentIndexNumber", it.season_num, 1);
+                }
+                sb_kv_ll(b, "RunTimeTicks", 0, 1);
+                sb_kv_str(b, "DateCreated", dateiso, 1);
+                sb_add(b, ",\"ImageTags\":{\"Primary\":\"tl1\"},\"PrimaryImageTag\":\"tl1\",\"BackdropImageTags\":[]");
+                sb_add(b, ",\"UserData\":{");
+                sb_kv_ll(b, "PlaybackPositionTicks", (long long)pos, 0);
+                sb_kv_ll(b, "PlayCount", played ? 1 : 0, 1);
+                sb_kv_ll(b, "IsPlayed", played, 1);
+                sb_kv_ll(b, "Played", played, 1);
+                sb_kv_ll(b, "IsFavorite", fav, 1);
+                sb_kv_str(b, "Key", it.id, 1);
+                if (lastp > 0) {
+                    char piso[40];
+                    iso_time((time_t)lastp, piso, sizeof(piso));
+                    sb_kv_str(b, "LastPlayedDate", piso, 1);
+                }
+                sb_ch(b, '}');
+                sb_ch(b, '}');
+            }
+            sb_add(b, ",\"PlayState\":{");
+            sb_kv_ll(b, "PositionTicks", (long long)s->position_ticks, 0);
+            sb_kv_ll(b, "CanSeek", 1, 1);
+            sb_kv_ll(b, "IsPaused", s->paused, 1);
+            sb_kv_ll(b, "IsMuted", 0, 1);
+            sb_kv_str(b, "PlayMethod", "DirectPlay", 1);
+            sb_kv_str(b, "RepeatMode", "RepeatNone", 1);
+            sb_kv_ll(b, "VolumeLevel", 100, 1);
+            sb_kv_ll(b, "AudioStreamIndex", 1, 1);
+            sb_kv_ll(b, "SubtitleStreamIndex", -1, 1);
+            sb_kv_ll(b, "PlaybackStartTimeTicks", 0, 1);
+            sb_ch(b, '}');
+        }
+    }
+    sb_ch(b, '}');
+}
+
+static void item_dto_json(SB *b, const Item *it, int include_media) {
+    char dateiso[40];
+    iso_time((time_t)it->mtime, dateiso, sizeof(dateiso));
+    int64_t pos = 0, played = 0, fav = 0, lastp = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_state_count; i++) {
+        if (strcmp(g_states[i].item_id, it->id) == 0) {
+            pos = g_states[i].position_ticks;
+            played = g_states[i].played;
+            fav = g_states[i].favorite;
+            lastp = g_states[i].last_played;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    sb_ch(b, '{');
+    sb_kv_str(b, "Name", it->name, 0);
+    sb_kv_str(b, "Id", it->id, 1);
+    const char *type = it->type == 0 ? "Movie" : (it->type == 3 ? "Episode" : (it->type == 1 ? "Series" : "Season"));
+    sb_kv_str(b, "Type", type, 1);
+    sb_kv_ll(b, "IsFolder", it->type == 0 || it->type == 3 ? 0 : 1, 1);
+    if (it->type == 0 || it->type == 3) {
+        sb_kv_str(b, "MediaType", "Video", 1);
+        sb_kv_str(b, "LocationType", "FileSystem", 1);
+        sb_kv_str(b, "Container", it->container, 1);
+        sb_kv_str(b, "Path", it->path_utf8, 1);
+        sb_kv_ll(b, "Size", (long long)it->file_size, 1);
+    } else {
+        sb_kv_str(b, "LocationType", "Virtual", 1);
+    }
+    if (it->year > 0) sb_kv_ll(b, "ProductionYear", it->year, 1);
+    sb_kv_str(b, "SortName", it->sort_name, 1);
+    if (it->overview[0]) sb_kv_str(b, "Overview", it->overview, 1);
+    sb_kv_str(b, "DateCreated", dateiso, 1);
+    sb_kv_ll(b, "RunTimeTicks", 0, 1);
+    if (it->type == 1) {
+        sb_kv_ll(b, "ChildCount", it->child_count, 1);
+        sb_kv_ll(b, "RecursiveItemCount", it->recursive_count, 1);
+    } else if (it->type == 2) {
+        sb_kv_ll(b, "IndexNumber", it->season_num, 1);
+        sb_kv_ll(b, "ChildCount", it->child_count, 1);
+        sb_kv_str(b, "SeriesId", it->series_id, 1);
+        sb_kv_str(b, "SeriesName", it->series_name, 1);
+        sb_kv_str(b, "ParentId", it->series_id, 1);
+    } else if (it->type == 3) {
+        sb_kv_ll(b, "IndexNumber", it->ep_num, 1);
+        sb_kv_ll(b, "ParentIndexNumber", it->season_num, 1);
+        sb_kv_str(b, "SeriesId", it->series_id, 1);
+        sb_kv_str(b, "SeriesName", it->series_name, 1);
+        sb_kv_str(b, "SeasonId", it->season_id, 1);
+        sb_kv_str(b, "ParentId", it->season_id, 1);
+    }
+    sb_add(b, ",\"ImageTags\":{\"Primary\":\"tl1\"},\"PrimaryImageTag\":\"tl1\",\"BackdropImageTags\":[],\"ParentBackdropImageTags\":[]");
+    sb_add(b, ",\"MediaSources\":");
+    if (include_media && (it->type == 0 || it->type == 3)) {
+        sb_ch(b, '[');
+        sb_ch(b, '{');
+        sb_kv_str(b, "Id", it->id, 0);
+        sb_kv_str(b, "Name", it->name, 1);
+        sb_kv_str(b, "Path", it->path_utf8, 1);
+        sb_kv_str(b, "Protocol", "File", 1);
+        sb_kv_str(b, "Container", it->container, 1);
+        sb_kv_str(b, "Type", "Default", 1);
+        sb_kv_ll(b, "IsRemote", 0, 1);
+        sb_kv_ll(b, "SupportsDirectPlay", 1, 1);
+        sb_kv_ll(b, "SupportsDirectStream", 1, 1);
+        sb_kv_ll(b, "SupportsTranscoding", 0, 1);
+        sb_kv_ll(b, "RunTimeTicks", 0, 1);
+        sb_kv_ll(b, "Size", (long long)it->file_size, 1);
+        sb_kv_ll(b, "Bitrate", 0, 1);
+        sb_add(b, ",\"MediaStreams\":[");
+        sb_add(b, "{\"Index\":0,\"Type\":\"Video\",\"Codec\":\"h264\",\"VideoRange\":\"SDR\",\"DisplayTitle\":\"Video\",\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false},");
+        sb_add(b, "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"aac\",\"Channels\":2,\"DisplayTitle\":\"Audio\",\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false}");
+        sb_add(b, "],\"DefaultAudioStreamIndex\":1");
+        sb_kv_str(b, "ETag", it->id, 1);
+        sb_ch(b, '}');
+        sb_ch(b, ']');
+    } else sb_add(b, "[]");
+    sb_add(b, ",\"UserData\":{");
+    sb_kv_ll(b, "PlaybackPositionTicks", (long long)pos, 0);
+    sb_kv_ll(b, "PlayCount", played ? 1 : 0, 1);
+    sb_kv_ll(b, "IsPlayed", played, 1);
+    sb_kv_ll(b, "Played", played, 1);
+    sb_kv_ll(b, "IsFavorite", fav, 1);
+    sb_kv_str(b, "Key", it->id, 1);
+    if (lastp > 0) {
+        char piso[40];
+        iso_time((time_t)lastp, piso, sizeof(piso));
+        sb_kv_str(b, "LastPlayedDate", piso, 1);
+    }
+    sb_ch(b, '}');
+    sb_ch(b, '}');
+}
+
+static void library_dto_json(SB *b, const char *id, const char *name, const char *ctype, int child_count) {
+    sb_ch(b, '{');
+    sb_kv_str(b, "Name", name, 0);
+    sb_kv_str(b, "Id", id, 1);
+    sb_kv_str(b, "Type", "CollectionFolder", 1);
+    sb_kv_str(b, "CollectionType", ctype, 1);
+    sb_kv_ll(b, "IsFolder", 1, 1);
+    sb_kv_ll(b, "ChildCount", child_count, 1);
+    sb_add(b, ",\"ImageTags\":{\"Primary\":\"tl1\"},\"PrimaryImageTag\":\"tl1\",\"BackdropImageTags\":[]");
+    sb_ch(b, '}');
+}
+
+/* ---------------- query / items handlers ---------------- */
+
+typedef struct {
+    char parent[64];
+    char include_types[256];
+    char exclude_types[256];
+    char search[256];
+    char ids[2048];
+    char sort_by[64];
+    char sort_order[32];
+    int start;
+    int limit;
+    int recursive;
+    int has_search;
+    int has_limit;
+    int has_parent;
+} ItemQuery;
+
+static void parse_item_query(const Req *r, ItemQuery *q) {
+    memset(q, 0, sizeof(*q));
+    char buf[256];
+    if (req_query(r, "parentId", buf, sizeof(buf))) { copy_str(q->parent, sizeof(q->parent), buf); q->has_parent = 1; }
+    if (req_query(r, "includeItemTypes", buf, sizeof(buf))) copy_str(q->include_types, sizeof(q->include_types), buf);
+    if (req_query(r, "excludeItemTypes", buf, sizeof(buf))) copy_str(q->exclude_types, sizeof(q->exclude_types), buf);
+    if (req_query(r, "searchTerm", buf, sizeof(buf))) { url_decode_n(buf, strlen(buf), q->search, sizeof(q->search)); q->has_search = 1; }
+    if (req_query(r, "ids", buf, sizeof(buf))) copy_str(q->ids, sizeof(q->ids), buf);
+    if (req_query(r, "sortBy", buf, sizeof(buf))) copy_str(q->sort_by, sizeof(q->sort_by), buf);
+    if (req_query(r, "sortOrder", buf, sizeof(buf))) copy_str(q->sort_order, sizeof(q->sort_order), buf);
+    if (req_query(r, "startIndex", buf, sizeof(buf))) { int v = atoi(buf); if (v > 0) q->start = v; }
+    if (req_query(r, "limit", buf, sizeof(buf))) { int v = atoi(buf); q->limit = v; q->has_limit = 1; }
+    if (req_query(r, "recursive", buf, sizeof(buf))) q->recursive = streqi(buf, "true");
+}
+
+static int type_allowed(const ItemQuery *q, int type) {
+    const char *name = type == 0 ? "Movie" : (type == 1 ? "Series" : (type == 2 ? "Season" : "Episode"));
+    if (q->include_types[0]) {
+        int found = 0;
+        char copy[256];
+        copy_str(copy, sizeof(copy), q->include_types);
+        char *save = NULL;
+        for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+            while (*tok == ' ') tok++;
+            if (streqi(tok, name)) { found = 1; break; }
+        }
+        if (!found) return 0;
+    }
+    if (q->exclude_types[0]) {
+        char copy[256];
+        copy_str(copy, sizeof(copy), q->exclude_types);
+        char *save = NULL;
+        for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+            while (*tok == ' ') tok++;
+            if (streqi(tok, name)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int contains_i(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return 1;
+    size_t nl = strlen(needle);
+    if (nl > strlen(hay)) return 0;
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    const Item *it;
+    int64_t key_i;
+    const char *key_s;
+} SortWrap;
+
+static int sort_desc = 0;
+static int sort_mode = 0;
+static int wrap_cmp(const void *a, const void *b) {
+    const SortWrap *x = (const SortWrap *)a;
+    const SortWrap *y = (const SortWrap *)b;
+    int r = 0;
+    if (sort_mode == 1) { /* date */
+        r = (x->it->mtime < y->it->mtime) ? -1 : (x->it->mtime > y->it->mtime ? 1 : 0);
+    } else if (sort_mode == 2) { /* year */
+        r = (x->it->year < y->it->year) ? -1 : (x->it->year > y->it->year ? 1 : 0);
+    } else if (sort_mode == 3) { /* random-ish */
+        uint64_t ha = fnv1a(x->it->id, 0x1234567ULL);
+        uint64_t hb = fnv1a(y->it->id, 0x1234567ULL);
+        r = (ha < hb) ? -1 : (ha > hb ? 1 : 0);
+    } else {
+        r = _stricmp(x->it->sort_name, y->it->sort_name);
+    }
+    if (r == 0) r = _stricmp(x->it->name, y->it->name);
+    return sort_desc ? -r : r;
+}
+
+static int item_matches_parent(const Item *it, const ItemQuery *q) {
+    if (!q->has_parent || !q->parent[0]) return 1;
+    if (streqi(q->parent, LIB_MOVIES_ID)) return it->type == 0;
+    if (streqi(q->parent, LIB_TV_ID)) {
+        if (it->type == 0) return 0;
+        if (q->include_types[0]) {
+            if (!q->recursive && it->type != 1 && strcmp(it->series_id, q->parent) != 0) return 0;
+            return 1;
+        }
+        return it->type == 1;
+    }
+    if (it->type == 2) return strcmp(it->series_id, q->parent) == 0;
+    if (it->type == 3) {
+        if (strcmp(it->season_id, q->parent) == 0) return 1;
+        if (strcmp(it->series_id, q->parent) == 0) return 1;
+    }
+    return 0;
+}
+
+static int collect_items_locked(const ItemQuery *q, const Item **sorted, int *count_out) {
+    const Item **list = (const Item **)malloc(sizeof(Item *) * (size_t)(g_item_count + 1));
+    if (!list) { *count_out = 0; return 0; }
+    int n = 0;
+    for (int i = 0; i < g_item_count; i++) {
+        const Item *it = &g_items[i];
+        if (!type_allowed(q, it->type)) continue;
+        if (!item_matches_parent(it, q)) continue;
+        if (q->ids[0]) {
+            int match = 0;
+            char copy[2048];
+            copy_str(copy, sizeof(copy), q->ids);
+            char *save = NULL;
+            for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+                if (streqi(tok, it->id)) { match = 1; break; }
+            }
+            if (!match) continue;
+        }
+        if (q->has_search && q->search[0]) {
+            if (!contains_i(it->name, q->search) && !contains_i(it->series_name, q->search) &&
+                !contains_i(it->overview, q->search)) continue;
+        }
+        list[n++] = it;
+    }
+    SortWrap *wraps = (SortWrap *)malloc(sizeof(SortWrap) * (size_t)(n + 1));
+    if (!wraps) { free(list); *count_out = 0; return 0; }
+    sort_desc = starts_withi(q->sort_order, "desc") || contains_i(q->sort_order, "desc");
+    sort_mode = 0;
+    if (q->sort_by[0]) {
+        if (contains_i(q->sort_by, "DateCreated") || contains_i(q->sort_by, "DatePlayed")) sort_mode = 1;
+        else if (contains_i(q->sort_by, "ProductionYear")) sort_mode = 2;
+        else if (contains_i(q->sort_by, "Random")) sort_mode = 3;
+    } else sort_mode = 0;
+    for (int i = 0; i < n; i++) { wraps[i].it = list[i]; wraps[i].key_i = 0; wraps[i].key_s = list[i]->sort_name; }
+    qsort(wraps, (size_t)n, sizeof(SortWrap), wrap_cmp);
+    for (int i = 0; i < n; i++) list[i] = wraps[i].it;
+    free(wraps);
+    int start = q->start > 0 ? q->start : 0;
+    int limit = n;
+    if (q->has_limit && q->limit > 0) limit = q->limit;
+    if (start > n) start = n;
+    int avail = n - start;
+    int take = avail;
+    if (q->has_limit && q->limit > 0 && limit < take) take = limit;
+    for (int i = 0; i < take; i++) sorted[i] = list[start + i];
+    *count_out = take;
+    int total = n;
+    free(list);
+    return total;
+}
+
+static void respond_items_query(Req *r, const ItemQuery *q, int latest_mode, int resume_mode) {
+    /* gather under lock into a response buffer */
+    SB b;
+    sb_init(&b);
+    EnterCriticalSection(&g_lock);
+    const Item **sorted = (const Item **)malloc(sizeof(Item *) * (size_t)(g_item_count + 64));
+    int count = 0;
+    int total = 0;
+    if (!sorted) { LeaveCriticalSection(&g_lock); respond_json_err(r->sock, 500, "out of memory"); sb_free(&b); return; }
+    if (resume_mode) {
+        const Item **all = (const Item **)malloc(sizeof(Item *) * (size_t)(g_item_count + 1));
+        int n = 0;
+        if (all) {
+            for (int i = 0; i < g_item_count; i++) {
+                const Item *it = &g_items[i];
+                if (it->type != 0 && it->type != 3) continue;
+                if (!type_allowed(q, it->type)) continue;
+                int64_t pos = 0, played = 0, lastp = 0;
+                for (int k = 0; k < g_state_count; k++) {
+                    if (strcmp(g_states[k].item_id, it->id) == 0) {
+                        pos = g_states[k].position_ticks; played = g_states[k].played;
+                        lastp = g_states[k].last_played; break;
+                    }
+                }
+                if (pos > 0 && !played) all[n++] = it;
+                (void)lastp;
+            }
+            SortWrap *wraps = (SortWrap *)malloc(sizeof(SortWrap) * (size_t)(n + 1));
+            if (wraps) {
+                sort_desc = 1; sort_mode = 1;
+                for (int i = 0; i < n; i++) { wraps[i].it = all[i]; wraps[i].key_i = 0; wraps[i].key_s = all[i]->sort_name; }
+                qsort(wraps, (size_t)n, sizeof(SortWrap), wrap_cmp);
+                for (int i = 0; i < n; i++) all[i] = wraps[i].it;
+                free(wraps);
+            }
+            int start = q->start > 0 ? q->start : 0;
+            if (start > n) start = n;
+            int take = n - start;
+            if (q->has_limit && q->limit > 0 && take > q->limit) take = q->limit;
+            for (int i = 0; i < take; i++) sorted[i] = all[start + i];
+            total = n;
+            count = take;
+            free(all);
+        }
+    } else if (latest_mode) {
+        const Item **all = (const Item **)malloc(sizeof(Item *) * (size_t)(g_item_count + 1));
+        int n = 0;
+        if (all) {
+            for (int i = 0; i < g_item_count; i++) {
+                const Item *it = &g_items[i];
+                if (!type_allowed(q, it->type)) continue;
+                if (!item_matches_parent(it, q)) continue;
+                if (it->type != 0 && it->type != 1 && it->type != 3) continue;
+                all[n++] = it;
+            }
+            SortWrap *wraps = (SortWrap *)malloc(sizeof(SortWrap) * (size_t)(n + 1));
+            if (wraps) {
+                sort_desc = 1; sort_mode = 1;
+                for (int i = 0; i < n; i++) { wraps[i].it = all[i]; wraps[i].key_i = 0; wraps[i].key_s = all[i]->sort_name; }
+                qsort(wraps, (size_t)n, sizeof(SortWrap), wrap_cmp);
+                for (int i = 0; i < n; i++) all[i] = wraps[i].it;
+                free(wraps);
+            }
+            int lim = q->has_limit && q->limit > 0 ? q->limit : 24;
+            for (int i = 0; i < n && i < lim; i++) sorted[i] = all[i];
+            count = n < lim ? n : lim;
+            total = count;
+            free(all);
+        }
+    } else {
+        total = collect_items_locked(q, sorted, &count);
+    }
+    if (latest_mode) {
+        sb_ch(&b, '[');
+        for (int i = 0; i < count; i++) {
+            if (i) sb_ch(&b, ',');
+            item_dto_json(&b, sorted[i], 0);
+        }
+        sb_ch(&b, ']');
+    } else {
+        sb_add(&b, "{\"Items\":[");
+        for (int i = 0; i < count; i++) {
+            if (i) sb_ch(&b, ',');
+            item_dto_json(&b, sorted[i], 0);
+        }
+        sb_add(&b, "],");
+        sb_kv_ll(&b, "TotalRecordCount", total, 0);
+        sb_ch(&b, ',');
+        sb_kv_ll(&b, "StartIndex", q->start, 0);
+        sb_ch(&b, '}');
+    }
+    free(sorted);
+    LeaveCriticalSection(&g_lock);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+/* ---------------- Tailscale helper / exported process helpers ---------------- */
+
+static int tailscale_exe_path(wchar_t *out, size_t cap) {
+    const wchar_t *candidates[] = {
+        L"C:\\Program Files\\Tailscale\\tailscale.exe",
+        L"C:\\Program Files (x86)\\Tailscale\\tailscale.exe",
+        NULL
+    };
+    for (int i = 0; candidates[i]; i++) {
+        if (GetFileAttributesW(candidates[i]) != INVALID_FILE_ATTRIBUTES) {
+            wcsncpy(out, candidates[i], cap - 1);
+            out[cap - 1] = 0;
+            return 1;
+        }
+    }
+    wchar_t found[MAX_PATH];
+    if (SearchPathW(NULL, L"tailscale.exe", NULL, MAX_PATH, found, NULL) > 0) {
+        wcsncpy(out, found, cap - 1);
+        out[cap - 1] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+__declspec(dllexport) int32_t torlink_tailscale_refresh(void) {
+    char local[1024];
+    get_local_app_data(local, sizeof(local));
+    char data_dir[1200];
+    snprintf(data_dir, sizeof(data_dir), "%s\\torlink\\data", local);
+    wchar_t *wdir = NULL;
+    if (utf8_to_wide_alloc(data_dir, &wdir)) {
+        CreateDirectoryW(wdir, NULL);
+        free(wdir);
+    }
+    char out_path[1400];
+    snprintf(out_path, sizeof(out_path), "%s\\tailscale-status.json", data_dir);
+    wchar_t exe[1024];
+    if (!tailscale_exe_path(exe, 1024)) {
+        const char *none = "{\"BackendState\":\"NotInstalled\"}";
+        write_file_atomic_utf8(out_path, none, strlen(none));
+        return 1;
+    }
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return 0;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    wchar_t cmdline[1400];
+    swprintf(cmdline, 1400, L"\"%ls\" status --json", exe);
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.hStdInput = NULL;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessW(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(rd); CloseHandle(wr);
+        const char *none = "{\"BackendState\":\"NotInstalled\"}";
+        write_file_atomic_utf8(out_path, none, strlen(none));
+        return 1;
+    }
+    CloseHandle(wr);
+    char buf[65536];
+    size_t len = 0;
+    DWORD start = GetTickCount();
+    int timed_out = 0;
+    for (;;) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+            DWORD n = 0;
+            if (avail > sizeof(buf) - 1 - len) avail = (DWORD)(sizeof(buf) - 1 - len);
+            if (avail > 0 && ReadFile(rd, buf + len, avail, &n, NULL) && n > 0) len += n;
+            if (len >= sizeof(buf) - 1) break;
+        } else {
+            DWORD wait = WaitForSingleObject(pi.hProcess, 20);
+            if (wait == WAIT_OBJECT_0) {
+                while (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+                    DWORD n = 0;
+                    if (avail > sizeof(buf) - 1 - len) avail = (DWORD)(sizeof(buf) - 1 - len);
+                    if (avail == 0 || !ReadFile(rd, buf + len, avail, &n, NULL) || n == 0) break;
+                    len += n;
+                }
+                break;
+            }
+        }
+        if (GetTickCount() - start > 1500) { timed_out = 1; break; }
+    }
+    if (timed_out) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 200);
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(rd);
+    buf[len] = 0;
+    if (len == 0) {
+        const char *err = timed_out ? "{\"BackendState\":\"Timeout\"}" : "{\"BackendState\":\"NotRunning\"}";
+        write_file_atomic_utf8(out_path, err, strlen(err));
+    } else {
+        write_file_atomic_utf8(out_path, buf, len);
+    }
+    return 1;
+}
+
+__declspec(dllexport) int32_t torlink_serve_autostart_enabled(void) {
+    wchar_t cmd[4096];
+    DWORD size = (DWORD)sizeof(cmd);
+    DWORD type = 0;
+    LONG rc = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                           L"Torlink Stream Server", RRF_RT_REG_SZ, &type, cmd, &size);
+    return (rc == ERROR_SUCCESS && cmd[0] != L'\0') ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t torlink_set_serve_autostart(int32_t on) {
+    HKEY key = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, NULL, 0,
+                        KEY_SET_VALUE, NULL, &key, NULL) != ERROR_SUCCESS) return 0;
+    LONG rc = ERROR_SUCCESS;
+    if (on != 0) {
+        wchar_t exe[4096];
+        DWORD n = GetModuleFileNameW(NULL, exe, 4096);
+        if (n == 0 || n >= 4096) { RegCloseKey(key); return 0; }
+        wchar_t cmd[4200];
+        int m = swprintf(cmd, 4200, L"\"%ls\" --serve", exe);
+        if (m <= 0 || m >= 4200) { RegCloseKey(key); return 0; }
+        rc = RegSetValueExW(key, L"Torlink Stream Server", 0, REG_SZ, (const BYTE *)cmd,
+                            (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
+    } else {
+        rc = RegDeleteValueW(key, L"Torlink Stream Server");
+        if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+    }
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t torlink_launch_serve(void) {
+    wchar_t exe[4096];
+    DWORD n = GetModuleFileNameW(NULL, exe, 4096);
+    if (n == 0 || n >= 4096) return 0;
+    wchar_t cmd[4200];
+    int m = swprintf(cmd, 4200, L"\"%ls\" --serve", exe);
+    if (m <= 0 || m >= 4200) return 0;
+    wchar_t cwd[4096];
+    wcscpy(cwd, exe);
+    wchar_t *slash = wcsrchr(cwd, L'\\');
+    if (slash) *slash = 0; else cwd[0] = 0;
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL,
+                        cwd[0] ? cwd : NULL, &si, &pi)) return 0;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+
+__declspec(dllexport) uint64_t torlink_random_u64(void) {
+    uint64_t v = 0;
+    if (!random_bytes((unsigned char *)&v, (int)sizeof(v))) {
+        v = (uint64_t)GetTickCount64() ^ ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)(uintptr_t)&v;
+    }
+    return v;
+}
+
+/* ---------------- generated poster artwork (PNG via GDI + stored deflate) ---------------- */
+
+static unsigned long g_crc_table[256];
+static int g_crc_ready = 0;
+static void crc_init(void) {
+    if (g_crc_ready) return;
+    for (unsigned long i = 0; i < 256; i++) {
+        unsigned long c = i;
+        for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320UL ^ (c >> 1)) : (c >> 1);
+        g_crc_table[i] = c;
+    }
+    g_crc_ready = 1;
+}
+static unsigned long crc32_update(unsigned long crc, const unsigned char *data, size_t len) {
+    crc_init();
+    for (size_t i = 0; i < len; i++) crc = g_crc_table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+    return crc;
+}
+static unsigned long adler32_calc(const unsigned char *data, size_t len) {
+    unsigned long a = 1, b = 0;
+    for (size_t i = 0; i < len; i++) {
+        a = (a + data[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+static void png_be32(unsigned char *p, unsigned long v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+static void png_chunk(SB *out, const char *type, const unsigned char *data, size_t len) {
+    unsigned char lenb[4];
+    png_be32(lenb, (unsigned long)len);
+    sb_addn(out, (const char *)lenb, 4);
+    size_t type_at = out->n;
+    sb_addn(out, type, 4);
+    if (len && data) sb_addn(out, (const char *)data, len);
+    unsigned long crc = crc32_update(0xFFFFFFFFUL, (const unsigned char *)out->p + type_at, 4 + len) ^ 0xFFFFFFFFUL;
+    unsigned char crcb[4];
+    png_be32(crcb, crc);
+    sb_addn(out, (const char *)crcb, 4);
+}
+
+static int encode_png_rgb(SB *out, int w, int h, const unsigned char *rgb) {
+    if (w <= 0 || h <= 0) return 0;
+    size_t stride = (size_t)w * 3;
+    size_t raw_len = (size_t)h * (1 + stride);
+    unsigned char *raw = (unsigned char *)malloc(raw_len);
+    if (!raw) return 0;
+    for (int y = 0; y < h; y++) {
+        unsigned char *row = raw + (size_t)y * (1 + stride);
+        row[0] = 0;
+        memcpy(row + 1, rgb + (size_t)y * stride, stride);
+    }
+    SB z;
+    sb_init(&z);
+    sb_ch(&z, 0x78);
+    sb_ch(&z, 0x01);
+    size_t off = 0;
+    while (off < raw_len) {
+        size_t take = raw_len - off;
+        if (take > 65535) take = 65535;
+        int final = (off + take >= raw_len) ? 1 : 0;
+        sb_ch(&z, (char)(final ? 1 : 0));
+        unsigned short len = (unsigned short)take;
+        unsigned short nlen = (unsigned short)~len;
+        char hdr[4];
+        hdr[0] = (char)(len & 0xff);
+        hdr[1] = (char)((len >> 8) & 0xff);
+        hdr[2] = (char)(nlen & 0xff);
+        hdr[3] = (char)((nlen >> 8) & 0xff);
+        sb_addn(&z, hdr, 4);
+        sb_addn(&z, (const char *)raw + off, take);
+        off += take;
+    }
+    unsigned long adl = adler32_calc(raw, raw_len);
+    free(raw);
+    unsigned char adlb[4];
+    png_be32(adlb, adl);
+    sb_addn(&z, (const char *)adlb, 4);
+
+    static const unsigned char sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    sb_addn(out, (const char *)sig, 8);
+    unsigned char ihdr[13];
+    png_be32(ihdr, (unsigned long)w);
+    png_be32(ihdr + 4, (unsigned long)h);
+    ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    png_chunk(out, "IHDR", ihdr, 13);
+    png_chunk(out, "IDAT", (const unsigned char *)z.p, z.n);
+    png_chunk(out, "IEND", NULL, 0);
+    sb_free(&z);
+    return 1;
+}
+
+static int render_poster_png(const char *title, const char *subtitle, const char *tag, SB *out) {
+    (void)tag;
+    int w = 300, h = 450;
+    HDC screen = GetDC(NULL);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(mem);
+        ReleaseDC(NULL, screen);
+        return 0;
+    }
+    HGDIOBJ oldbmp = SelectObject(mem, bmp);
+    uint64_t hsh = fnv1a(title ? title : "", 1469598103934665603ULL);
+    int tr = 45 + (int)((hsh >> 0) & 0x5f);
+    int tg = 24 + (int)((hsh >> 9) & 0x37);
+    int tb = 72 + (int)((hsh >> 17) & 0x63);
+    unsigned char *px = (unsigned char *)bits;
+    for (int y = 0; y < h; y++) {
+        float t = (float)y / (float)(h - 1);
+        int r = (int)(tr * (1.0f - t) + 11 * t);
+        int g = (int)(tg * (1.0f - t) + 9 * t);
+        int b = (int)(tb * (1.0f - t) + 20 * t);
+        if (r > 255) r = 255;
+        if (g > 255) g = 255;
+        if (b > 255) b = 255;
+        for (int x = 0; x < w; x++) {
+            unsigned char *p = px + ((size_t)y * w + x) * 4;
+            p[0] = (unsigned char)b;
+            p[1] = (unsigned char)g;
+            p[2] = (unsigned char)r;
+            p[3] = 255;
+        }
+    }
+    SetBkMode(mem, TRANSPARENT);
+    wchar_t wtitle[512], wsub[512];
+    MultiByteToWideChar(CP_UTF8, 0, title ? title : "Untitled", -1, wtitle, 512);
+    MultiByteToWideChar(CP_UTF8, 0, subtitle ? subtitle : "", -1, wsub, 512);
+
+    HFONT smallf = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HGDIOBJ oldfont = SelectObject(mem, smallf);
+    SetTextColor(mem, RGB(205, 193, 245));
+    RECT rcTop = {22, 22, w - 22, 48};
+    DrawTextW(mem, L"TORLINK", -1, &rcTop, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+
+    int tlen = (int)wcslen(wtitle);
+    int fsize = tlen <= 14 ? 34 : (tlen <= 26 ? 28 : 22);
+    HFONT titlef = CreateFontW(-fsize, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                               DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    SelectObject(mem, titlef);
+    SetTextColor(mem, RGB(244, 241, 255));
+    RECT calc = {0, 0, w - 44, 0};
+    DrawTextW(mem, wtitle, -1, &calc, DT_CALCRECT | DT_WORDBREAK | DT_CENTER | DT_NOPREFIX);
+    int th = calc.bottom - calc.top;
+    int ty = (h - th) / 2 - 18;
+    if (ty < 70) ty = 70;
+    if (ty + th > h - 80) ty = h - 80 - th;
+    if (ty < 60) ty = 60;
+    RECT rcTitle = {22, ty, w - 22, ty + th + 8};
+    DrawTextW(mem, wtitle, -1, &rcTitle, DT_WORDBREAK | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    SelectObject(mem, smallf);
+    SetTextColor(mem, RGB(186, 176, 212));
+    RECT rcSub = {22, h - 64, w - 22, h - 28};
+    DrawTextW(mem, wsub, -1, &rcSub, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    SelectObject(mem, oldfont);
+    DeleteObject(titlef);
+    DeleteObject(smallf);
+    GdiFlush();
+
+    unsigned char *rgb = (unsigned char *)malloc((size_t)w * h * 3);
+    int ok = 0;
+    if (rgb) {
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                unsigned char *p = px + ((size_t)y * w + x) * 4;
+                unsigned char *o = rgb + ((size_t)y * w + x) * 3;
+                o[0] = p[2]; o[1] = p[1]; o[2] = p[0];
+            }
+        }
+        ok = encode_png_rgb(out, w, h, rgb);
+        free(rgb);
+    }
+    SelectObject(mem, oldbmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+    return ok;
+}
+
+static void respond_item_image(Req *r, const char *item_id) {
+    char title[256] = "", subtitle[256] = "", tag[32] = "";
+    Item it;
+    int has;
+    EnterCriticalSection(&g_lock);
+    has = copy_item_locked(item_id, &it);
+    LeaveCriticalSection(&g_lock);
+    if (has) {
+        if (it.type == 0) {
+            copy_str(title, sizeof(title), it.name);
+            if (it.year > 0) snprintf(subtitle, sizeof(subtitle), "%d  ·  Movie", it.year);
+            else copy_str(subtitle, sizeof(subtitle), "Movie");
+            copy_str(tag, sizeof(tag), "movie");
+        } else if (it.type == 1) {
+            copy_str(title, sizeof(title), it.name);
+            snprintf(subtitle, sizeof(subtitle), "Series  ·  %d episodes", it.recursive_count);
+            copy_str(tag, sizeof(tag), "series");
+        } else if (it.type == 2) {
+            copy_str(title, sizeof(title), it.series_name[0] ? it.series_name : it.name);
+            copy_str(subtitle, sizeof(subtitle), it.name);
+            copy_str(tag, sizeof(tag), "season");
+        } else {
+            copy_str(title, sizeof(title), it.series_name[0] ? it.series_name : it.name);
+            snprintf(subtitle, sizeof(subtitle), "S%02dE%02d  ·  %s", it.season_num, it.ep_num, it.name);
+            copy_str(tag, sizeof(tag), "episode");
+        }
+    } else if (streqi(item_id, LIB_MOVIES_ID)) {
+        copy_str(title, sizeof(title), "Movies");
+        copy_str(subtitle, sizeof(subtitle), "Torlink library");
+        copy_str(tag, sizeof(tag), "library");
+    } else if (streqi(item_id, LIB_TV_ID)) {
+        copy_str(title, sizeof(title), "TV Shows");
+        copy_str(subtitle, sizeof(subtitle), "Torlink library");
+        copy_str(tag, sizeof(tag), "library");
+    } else {
+        send_response_raw(r->sock, 404, "image/jpeg", NULL, "", 0, 0, 0);
+        return;
+    }
+    SB png;
+    sb_init(&png);
+    if (!render_poster_png(title, subtitle, tag, &png)) {
+        sb_free(&png);
+        send_response_raw(r->sock, 500, "text/plain", NULL, "image error", 11, 0, 0);
+        return;
+    }
+    send_response_raw(r->sock, 200, "image/png", NULL, png.p ? png.p : "", png.n, 0, 0);
+    sb_free(&png);
+}
+
+/* ---------------- vector / session routes (implemented below) ---------------- */
+static void route_request(Req *r);
+static void serve_file_response(Req *r, const Item *it);
+
+static int item_is_playable(const Item *it) {
+    return it && (it->type == 0 || it->type == 3);
+}
+
+static const char *content_type_for_container(const char *ext) {
+    if (streqi(ext, "mp4") || streqi(ext, "m4v")) return "video/mp4";
+    if (streqi(ext, "mkv")) return "video/x-matroska";
+    if (streqi(ext, "webm")) return "video/webm";
+    if (streqi(ext, "avi")) return "video/x-msvideo";
+    if (streqi(ext, "mov")) return "video/quicktime";
+    if (streqi(ext, "wmv")) return "video/x-ms-wmv";
+    if (streqi(ext, "flv")) return "video/x-flv";
+    if (streqi(ext, "ts") || streqi(ext, "m2ts") || streqi(ext, "mts")) return "video/mp2t";
+    if (streqi(ext, "mpg") || streqi(ext, "mpeg")) return "video/mpeg";
+    if (streqi(ext, "ogv")) return "video/ogg";
+    if (streqi(ext, "3gp")) return "video/3gpp";
+    return "application/octet-stream";
+}
+
+static void serve_file_response(Req *r, const Item *it) {
+    if (!item_is_playable(it) || !it->path_utf8[0]) {
+        respond_json_err(r->sock, 404, "No media file for this item");
+        return;
+    }
+    wchar_t *wpath = NULL;
+    if (!utf8_to_wide_alloc(it->path_utf8, &wpath)) {
+        respond_json_err(r->sock, 404, "Media path unavailable");
+        return;
+    }
+    HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        respond_json_err(r->sock, 404, "Media file not found");
+        return;
+    }
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
+        CloseHandle(h);
+        respond_json_err(r->sock, 500, "Could not stat media file");
+        return;
+    }
+    int64_t size = (int64_t)sz.QuadPart;
+    int64_t start = 0, end = size > 0 ? size - 1 : 0;
+    int is_partial = 0;
+    char range[256];
+    if (req_header(r, "Range", range, sizeof(range)) && starts_withi(range, "bytes=")) {
+        const char *p = range + 6;
+        while (*p == ' ') p++;
+        const char *dash = strchr(p, '-');
+        if (dash) {
+            int64_t a = 0, b = size - 1;
+            int ok = 1;
+            if (dash == p) {
+                int64_t suffix = strtoll(dash + 1, NULL, 10);
+                if (suffix <= 0) ok = 0;
+                else {
+                    a = size - suffix;
+                    if (a < 0) a = 0;
+                }
+            } else {
+                a = strtoll(p, NULL, 10);
+                if (dash[1]) b = strtoll(dash + 1, NULL, 10);
+                if (b >= size) b = size - 1;
+                if (a < 0) a = 0;
+                if (b < a || a >= size) ok = 0;
+            }
+            if (!ok) {
+                char hdr[96];
+                snprintf(hdr, sizeof(hdr), "Content-Range: bytes */%lld", (long long)size);
+                send_response_raw(r->sock, 416, "text/plain", hdr, "", 0, 1, 0);
+                CloseHandle(h);
+                return;
+            }
+            start = a; end = b; is_partial = 1;
+        }
+    }
+    int64_t len = end >= start ? (end - start + 1) : 0;
+    int is_head = streqi(r->method, "HEAD");
+    char headers[512];
+    snprintf(headers, sizeof(headers), "Accept-Ranges: bytes\r\n");
+    if (is_partial) {
+        char h2[768];
+        snprintf(h2, sizeof(h2), "%sContent-Range: bytes %lld-%lld/%lld\r\n", headers,
+                 (long long)start, (long long)end, (long long)size);
+        copy_str(headers, sizeof(headers), h2);
+    }
+    const char *ctype = content_type_for_container(it->container);
+    int code = is_partial ? 206 : 200;
+    char head[2048];
+    int hn = snprintf(head, sizeof(head),
+                      "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lld\r\n"
+                      "Connection: close\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n%s\r\n",
+                      code, status_text(code), ctype, (long long)len, headers);
+    if (!send_all(r->sock, head, (size_t)hn)) { CloseHandle(h); return; }
+    if (is_head || len <= 0) { CloseHandle(h); return; }
+    LARGE_INTEGER pos;
+    pos.QuadPart = start;
+    SetFilePointerEx(h, pos, NULL, FILE_BEGIN);
+    char *buf = (char *)malloc(65536);
+    if (!buf) { CloseHandle(h); return; }
+    int64_t remaining = len;
+    while (remaining > 0) {
+        DWORD want = (DWORD)(remaining > 65536 ? 65536 : remaining);
+        DWORD got = 0;
+        if (!ReadFile(h, buf, want, &got, NULL) || got == 0) break;
+        if (!send_all(r->sock, buf, got)) break;
+        remaining -= got;
+    }
+    free(buf);
+    CloseHandle(h);
+}
+
+static void respond_user_item_data(Req *r, const char *item_id) {
+    int64_t pos = 0, lastp = 0;
+    int played = 0, fav = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_state_count; i++) {
+        if (strcmp(g_states[i].item_id, item_id) == 0) {
+            pos = g_states[i].position_ticks; played = g_states[i].played;
+            fav = g_states[i].favorite; lastp = g_states[i].last_played;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"PlaybackPositionTicks\":");
+    sb_ll(&b, (long long)pos);
+    sb_add(&b, ",\"PlayCount\":");
+    sb_ll(&b, played ? 1 : 0);
+    sb_add(&b, ",\"IsPlayed\":");
+    sb_add(&b, played ? "true" : "false");
+    sb_add(&b, ",\"Played\":");
+    sb_add(&b, played ? "true" : "false");
+    sb_add(&b, ",\"IsFavorite\":");
+    sb_add(&b, fav ? "true" : "false");
+    sb_add(&b, ",\"Key\":");
+    sb_jstr(&b, item_id);
+    if (lastp > 0) {
+        char piso[40];
+        iso_time((time_t)lastp, piso, sizeof(piso));
+        sb_add(&b, ",\"LastPlayedDate\":");
+        sb_jstr(&b, piso);
+    }
+    sb_ch(&b, '}');
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_item_detail(Req *r, const char *id) {
+    Item it;
+    EnterCriticalSection(&g_lock);
+    int has = copy_item_locked(id, &it);
+    LeaveCriticalSection(&g_lock);
+    if (!has) {
+        respond_json_err(r->sock, 404, "Item not found");
+        return;
+    }
+    SB b;
+    sb_init(&b);
+    item_dto_json(&b, &it, 1);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_playback_info(Req *r, const char *id) {
+    Item it;
+    EnterCriticalSection(&g_lock);
+    int has = copy_item_locked(id, &it);
+    LeaveCriticalSection(&g_lock);
+    if (!has) {
+        respond_json_err(r->sock, 404, "Item not found");
+        return;
+    }
+    if (!item_is_playable(&it)) {
+        SB b;
+        sb_init(&b);
+        sb_add(&b, "{\"MediaSources\":[],\"ErrorCode\":\"NoCompatibleStream\"}");
+        respond_json(r->sock, 200, &b);
+        sb_free(&b);
+        return;
+    }
+    char play_session[33];
+    char got_ps[64];
+    if (req_query(r, "playSessionId", got_ps, sizeof(got_ps)) && strlen(got_ps) == 32) copy_str(play_session, sizeof(play_session), got_ps);
+    else random_hex(play_session, 32);
+    SB b;
+    sb_init(&b);
+    sb_ch(&b, '{');
+    sb_kv_str(&b, "PlaySessionId", play_session, 0);
+    sb_add(&b, ",\"MediaSources\":[{");
+    sb_kv_str(&b, "Id", it.id, 0);
+    sb_kv_str(&b, "Name", it.name, 1);
+    sb_kv_str(&b, "Path", it.path_utf8, 1);
+    sb_kv_str(&b, "Protocol", "File", 1);
+    sb_kv_str(&b, "Container", it.container, 1);
+    sb_kv_str(&b, "Type", "Default", 1);
+    sb_kv_ll(&b, "IsRemote", 0, 1);
+    sb_kv_ll(&b, "SupportsDirectPlay", 1, 1);
+    sb_kv_ll(&b, "SupportsDirectStream", 1, 1);
+    sb_kv_ll(&b, "SupportsTranscoding", 0, 1);
+    sb_kv_ll(&b, "RunTimeTicks", 0, 1);
+    sb_kv_ll(&b, "Size", (long long)it.file_size, 1);
+    sb_kv_ll(&b, "Bitrate", 0, 1);
+    sb_add(&b, ",\"MediaStreams\":[");
+    sb_add(&b, "{\"Index\":0,\"Type\":\"Video\",\"Codec\":\"h264\",\"VideoRange\":\"SDR\",\"DisplayTitle\":\"Video\",\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false},");
+    sb_add(&b, "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"aac\",\"Channels\":2,\"DisplayTitle\":\"Audio\",\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false}");
+    sb_add(&b, "],\"DefaultAudioStreamIndex\":1,");
+    sb_kv_str(&b, "ETag", it.id, 0);
+    sb_add(&b, "}]}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_views(Req *r) {
+    int movies = 0, series = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_item_count; i++) {
+        if (g_items[i].type == 0) movies++;
+        else if (g_items[i].type == 1) series++;
+    }
+    LeaveCriticalSection(&g_lock);
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"Items\":[");
+    library_dto_json(&b, LIB_MOVIES_ID, "Movies", "movies", movies);
+    sb_ch(&b, ',');
+    library_dto_json(&b, LIB_TV_ID, "TV Shows", "tvshows", series);
+    sb_add(&b, "],");
+    sb_kv_ll(&b, "TotalRecordCount", 2, 0);
+    sb_add(&b, ",\"StartIndex\":0}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_empty_query(Req *r) {
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"Items\":[],\"TotalRecordCount\":0,\"StartIndex\":0}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_filters(Req *r) {
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"Genres\":[],\"Tags\":[],\"OfficialRatings\":[],\"Years\":[],\"AudioLanguages\":[],\"SubtitleLanguages\":[]}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_similar(Req *r, const char *id) {
+    Item base;
+    int has;
+    EnterCriticalSection(&g_lock);
+    has = copy_item_locked(id, &base);
+    LeaveCriticalSection(&g_lock);
+    if (!has) { respond_json_err(r->sock, 404, "Item not found"); return; }
+    int want_type = base.type == 0 ? 0 : 3;
+    int limit = 12;
+    char buf[64];
+    if (req_query(r, "limit", buf, sizeof(buf))) {
+        int v = atoi(buf);
+        if (v > 0) limit = v;
+    }
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"Items\":[");
+    int count = 0, total = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_item_count; i++) {
+        const Item *it = &g_items[i];
+        if (it->type != want_type) continue;
+        if (strcmp(it->id, id) == 0) continue;
+        total++;
+        if (count < limit) {
+            if (count) sb_ch(&b, ',');
+            item_dto_json(&b, it, 0);
+            count++;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    sb_add(&b, "],");
+    sb_kv_ll(&b, "TotalRecordCount", total, 0);
+    sb_add(&b, ",\"StartIndex\":0}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_show_children(Req *r, const char *series_id, int episodes_mode) {
+    char season_filter[64] = "";
+    req_query(r, "seasonId", season_filter, sizeof(season_filter));
+    int start = 0, limit = 0;
+    char buf[64];
+    if (req_query(r, "startIndex", buf, sizeof(buf))) start = atoi(buf);
+    if (req_query(r, "limit", buf, sizeof(buf))) limit = atoi(buf);
+    const Item **list = (const Item **)malloc(sizeof(Item *) * (size_t)(g_item_count + 16));
+    if (!list) { respond_json_err(r->sock, 500, "out of memory"); return; }
+    int n = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_item_count; i++) {
+        const Item *it = &g_items[i];
+        if (episodes_mode) {
+            if (it->type != 3 || strcmp(it->series_id, series_id) != 0) continue;
+            if (season_filter[0] && strcmp(it->season_id, season_filter) != 0) continue;
+        } else {
+            if (it->type != 2 || strcmp(it->series_id, series_id) != 0) continue;
+        }
+        list[n++] = it;
+    }
+    if (episodes_mode) {
+        for (int i = 1; i < n; i++) {
+            const Item *key = list[i];
+            int j = i - 1;
+            while (j >= 0 && (list[j]->season_num > key->season_num ||
+                              (list[j]->season_num == key->season_num && list[j]->ep_num > key->ep_num))) {
+                list[j + 1] = list[j];
+                j--;
+            }
+            list[j + 1] = key;
+        }
+    } else {
+        for (int i = 1; i < n; i++) {
+            const Item *key = list[i];
+            int j = i - 1;
+            while (j >= 0 && list[j]->season_num > key->season_num) {
+                list[j + 1] = list[j];
+                j--;
+            }
+            list[j + 1] = key;
+        }
+    }
+    int total = n;
+    if (start < 0) start = 0;
+    if (start > n) start = n;
+    int take = n - start;
+    if (limit > 0 && take > limit) take = limit;
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"Items\":[");
+    for (int i = 0; i < take; i++) {
+        if (i) sb_ch(&b, ',');
+        item_dto_json(&b, list[start + i], 0);
+    }
+    sb_add(&b, "],");
+    sb_kv_ll(&b, "TotalRecordCount", total, 0);
+    sb_ch(&b, ',');
+    sb_kv_ll(&b, "StartIndex", start, 0);
+    sb_ch(&b, '}');
+    LeaveCriticalSection(&g_lock);
+    free(list);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_cultures(Req *r) {
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "[{\"Name\":\"en-US\",\"DisplayName\":\"English\",\"TwoLetterISOLanguageName\":\"en\",\"ThreeLetterISOLanguageName\":\"eng\"},");
+    sb_add(&b, "{\"Name\":\"en-GB\",\"DisplayName\":\"English (UK)\",\"TwoLetterISOLanguageName\":\"en\",\"ThreeLetterISOLanguageName\":\"eng\"},");
+    sb_add(&b, "{\"Name\":\"de-DE\",\"DisplayName\":\"Deutsch\",\"TwoLetterISOLanguageName\":\"de\",\"ThreeLetterISOLanguageName\":\"deu\"},");
+    sb_add(&b, "{\"Name\":\"es-ES\",\"DisplayName\":\"Espa\\u00f1ol\",\"TwoLetterISOLanguageName\":\"es\",\"ThreeLetterISOLanguageName\":\"spa\"},");
+    sb_add(&b, "{\"Name\":\"fr-FR\",\"DisplayName\":\"Fran\\u00e7ais\",\"TwoLetterISOLanguageName\":\"fr\",\"ThreeLetterISOLanguageName\":\"fra\"},");
+    sb_add(&b, "{\"Name\":\"ja-JP\",\"DisplayName\":\"\\u65e5\\u672c\\u8a9e\",\"TwoLetterISOLanguageName\":\"ja\",\"ThreeLetterISOLanguageName\":\"jpn\"}]");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_system_info_public(Req *r, int full) {
+    ServeCfg cfg;
+    EnterCriticalSection(&g_lock);
+    cfg = g_cfg;
+    LeaveCriticalSection(&g_lock);
+    SB b;
+    sb_init(&b);
+    sb_ch(&b, '{');
+    sb_kv_str(&b, "ServerName", cfg.server_name, 0);
+    sb_kv_str(&b, "Version", "10.11.0", 1);
+    sb_kv_str(&b, "ProductName", "Jellyfin Server", 1);
+    sb_kv_str(&b, "OperatingSystem", "Windows", 1);
+    sb_kv_str(&b, "Id", cfg.server_id, 1);
+    sb_add(&b, ",\"StartupWizardCompleted\":true,\"HasPendingRestart\":false,\"IsShuttingDown\":false,\"SupportsLibraryMonitor\":false");
+    sb_kv_ll(&b, "WebSocketPortNumber", cfg.port, 1);
+    char local[256];
+    snprintf(local, sizeof(local), "http://localhost:%d", cfg.port);
+    sb_kv_str(&b, "LocalAddress", local, 1);
+    sb_kv_str(&b, "ServerVersion", "10.11.0", 1);
+    if (full) {
+        sb_kv_str(&b, "DataPath", g_data_dir, 1);
+        sb_kv_str(&b, "LogPath", g_data_dir, 1);
+        sb_kv_str(&b, "ConfigurationPath", g_data_dir, 1);
+        sb_kv_str(&b, "ItemsByNamePath", cfg.media_dir, 1);
+        sb_kv_str(&b, "CachePath", g_data_dir, 1);
+        sb_kv_str(&b, "MetadataPath", g_data_dir, 1);
+        sb_kv_ll(&b, "LibraryMonitorDelay", 60, 1);
+        sb_kv_ll(&b, "LibraryUpdateDuration", 30, 1);
+        sb_add(&b, ",\"CompletedInstallations\":[]");
+    }
+    sb_ch(&b, '}');
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_user_configuration(Req *r) {
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"AudioLanguagePreference\":\"\",\"PlayDefaultAudioTrack\":true,\"SubtitleLanguagePreference\":\"\",\"DisplayMissingEpisodes\":false,\"GroupedFolders\":[],\"SubtitleMode\":\"Default\",\"DisplayCollectionsView\":false,\"EnableLocalPassword\":false,\"OrderedViews\":[],\"LatestItemsExcludes\":[],\"MyMediaExcludes\":[],\"HidePlayedInLatest\":false,\"RememberAudioSelections\":true,\"RememberSubtitleSelections\":true,\"EnableNextEpisodeAutoPlay\":true}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static int parse_device_headers(const Req *r, char *client, size_t ccap, char *device, size_t dcap,
+                                char *device_id, size_t idcap, char *version, size_t vcap) {
+    char h[2048];
+    client[0] = device[0] = device_id[0] = version[0] = 0;
+    if (req_header(r, "X-Emby-Authorization", h, sizeof(h)) ||
+        req_header(r, "Authorization", h, sizeof(h))) {
+        extract_device_from_auth_header(h, client, ccap, device, dcap, device_id, idcap, version, vcap);
+    }
+    if (!device_id[0] && req_header(r, "X-Emby-Device-Id", h, sizeof(h))) copy_str(device_id, idcap, h);
+    if (!device[0] && req_header(r, "X-Emby-Device-Name", h, sizeof(h))) copy_str(device, dcap, h);
+    if (!client[0] && req_header(r, "X-Emby-Client", h, sizeof(h))) copy_str(client, ccap, h);
+    if (!client[0]) {
+        if (req_header(r, "User-Agent", h, sizeof(h))) {
+            char *sp = strchr(h, '/');
+            if (sp) *sp = 0;
+            copy_str(client, ccap, h[0] ? h : "Streamyfin");
+        } else copy_str(client, ccap, "Streamyfin");
+    }
+    if (!device[0]) copy_str(device, dcap, client);
+    return 1;
+}
+
+static void handle_auth_login(Req *r) {
+    char username[64] = "", password[64] = "";
+    if (!r->body) { respond_json_err(r->sock, 400, "Missing request body"); return; }
+    json_str_value(r->body, "Username", username, sizeof(username));
+    json_str_value(r->body, "Pw", password, sizeof(password));
+    ServeCfg cfg;
+    EnterCriticalSection(&g_lock);
+    cfg = g_cfg;
+    LeaveCriticalSection(&g_lock);
+    if (!streqi(username, cfg.username) || strcmp(password, cfg.password) != 0) {
+        respond_json_err(r->sock, 401, "Invalid username or password");
+        return;
+    }
+    char client[64], device[128], device_id[128], version[32];
+    parse_device_headers(r, client, sizeof(client), device, sizeof(device), device_id, sizeof(device_id), version, sizeof(version));
+    char uid[33];
+    compute_user_id(cfg.username, uid);
+    Session sess;
+    int session_ok = 0;
+    EnterCriticalSection(&g_lock);
+    Session *s = session_for_login_locked(cfg.username, uid, device_id, client, device, version, r->remote_ip);
+    if (s) { sess = *s; session_ok = 1; }
+    save_tokens_locked();
+    LeaveCriticalSection(&g_lock);
+    if (!session_ok) { respond_json_err(r->sock, 500, "Session table full"); return; }
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"User\":");
+    user_dto_json(&b, cfg.username);
+    sb_add(&b, ",\"SessionInfo\":");
+    session_dto_json(&b, &sess, 1);
+    sb_add(&b, ",\"AccessToken\":");
+    sb_jstr(&b, sess.token);
+    sb_add(&b, ",\"ServerId\":");
+    sb_jstr(&b, cfg.server_id);
+    sb_ch(&b, '}');
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void handle_played_favorite(Req *r, const char *item_id, int favorite_op, int delete_op) {
+    Item it;
+    int exists;
+    EnterCriticalSection(&g_lock);
+    exists = copy_item_locked(item_id, &it);
+    if (exists) {
+        int is_new = 0;
+        UserState *st = state_find_or_add(item_id, &is_new);
+        if (st) {
+            if (favorite_op) st->favorite = delete_op ? 0 : 1;
+            else {
+                st->played = delete_op ? 0 : 1;
+                if (!delete_op) st->position_ticks = 0;
+                st->last_played = (int64_t)time(NULL);
+            }
+            save_states_locked();
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    if (!exists) { respond_json_err(r->sock, 404, "Item not found"); return; }
+    respond_user_item_data(r, item_id);
+}
+
+static void handle_item_user_data_update(Req *r, const char *item_id) {
+    Item it;
+    int exists;
+    EnterCriticalSection(&g_lock);
+    exists = copy_item_locked(item_id, &it);
+    if (exists) {
+        int is_new = 0;
+        UserState *st = state_find_or_add(item_id, &is_new);
+        if (st) {
+            if (r->body) {
+                int64_t pos = 0;
+                int bval = 0;
+                if (json_i64_value(r->body, "PlaybackPositionTicks", &pos)) st->position_ticks = pos;
+                if (json_bool_value(r->body, "Played", &bval)) st->played = bval;
+                if (json_bool_value(r->body, "IsPlayed", &bval)) st->played = bval;
+                if (json_bool_value(r->body, "IsFavorite", &bval)) st->favorite = bval;
+                st->last_played = (int64_t)time(NULL);
+            }
+            save_states_locked();
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    if (!exists) { respond_json_err(r->sock, 404, "Item not found"); return; }
+    respond_user_item_data(r, item_id);
+}
+
+static void update_session_playback(Req *r, Session *sess, int kind) {
+    /* kind 0 start, 1 progress, 2 stopped */
+    char item_id[64] = "", item_name[256] = "";
+    int64_t pos = 0;
+    int paused = 0;
+    if (r->body) {
+        json_str_value(r->body, "ItemId", item_id, sizeof(item_id));
+        json_i64_value(r->body, "PositionTicks", &pos);
+        json_bool_value(r->body, "IsPaused", &paused);
+    }
+    if (!item_id[0]) copy_str(item_id, sizeof(item_id), sess->item_id);
+    if (!item_id[0]) { respond_empty(r->sock, 204); return; }
+    Item it;
+    int has;
+    EnterCriticalSection(&g_lock);
+    has = copy_item_locked(item_id, &it);
+    if (has) copy_str(item_name, sizeof(item_name), it.name);
+    int sidx = session_find_token_locked(sess->token);
+    if (sidx >= 0) {
+        Session *s = &g_sessions[sidx];
+        if (kind == 0) {
+            copy_str(s->item_id, sizeof(s->item_id), item_id);
+            copy_str(s->item_name, sizeof(s->item_name), item_name);
+            s->playing = 1;
+            s->paused = paused;
+            s->playback_start = (int64_t)time(NULL);
+            s->position_ticks = pos;
+        } else if (kind == 1) {
+            if (!s->item_id[0] || strcmp(s->item_id, item_id) != 0) {
+                copy_str(s->item_id, sizeof(s->item_id), item_id);
+                copy_str(s->item_name, sizeof(s->item_name), item_name);
+            }
+            s->playing = 1;
+            s->paused = paused;
+            s->position_ticks = pos;
+        } else {
+            s->playing = 0;
+            s->paused = 0;
+            s->position_ticks = pos;
+            s->item_id[0] = 0;
+            s->item_name[0] = 0;
+        }
+        s->last_seen = (int64_t)time(NULL);
+    }
+    if (has) {
+        int is_new = 0;
+        UserState *st = state_find_or_add(item_id, &is_new);
+        if (st) {
+            st->position_ticks = pos;
+            st->last_played = (int64_t)time(NULL);
+            if (kind == 2 && pos > 0) st->played = st->played;
+            save_states_locked();
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    respond_empty(r->sock, 204);
+}
+
+static unsigned char *sha1_bytes(const unsigned char *data, size_t len) {
+    static unsigned char digest[20];
+    BCRYPT_ALG_HANDLE alg = NULL;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, NULL, 0) != 0) return NULL;
+    NTSTATUS st = BCryptHash(alg, NULL, 0, (PUCHAR)data, (ULONG)len, digest, 20);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return st == 0 ? digest : NULL;
+}
+
+static void base64_encode(const unsigned char *in, size_t len, char *out, size_t cap) {
+    static const char *tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 5 < cap; i += 3) {
+        unsigned int v = (unsigned int)in[i] << 16;
+        if (i + 1 < len) v |= (unsigned int)in[i + 1] << 8;
+        if (i + 2 < len) v |= (unsigned int)in[i + 2];
+        out[o++] = tbl[(v >> 18) & 63];
+        out[o++] = tbl[(v >> 12) & 63];
+        out[o++] = (i + 1 < len) ? tbl[(v >> 6) & 63] : '=';
+        out[o++] = (i + 2 < len) ? tbl[v & 63] : '=';
+    }
+    if (cap) out[o < cap ? o : cap - 1] = 0;
+}
+
+static void handle_websocket(Req *r, Session *sess) {
+    char key[256];
+    if (!req_header(r, "Sec-WebSocket-Key", key, sizeof(key)) || !key[0]) {
+        respond_json_err(r->sock, 400, "Missing Sec-WebSocket-Key");
+        return;
+    }
+    char combined[512];
+    snprintf(combined, sizeof(combined), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+    unsigned char *digest = sha1_bytes((const unsigned char *)combined, strlen(combined));
+    if (!digest) { respond_json_err(r->sock, 500, "SHA1 unavailable"); return; }
+    char accept[64];
+    base64_encode(digest, 20, accept, sizeof(accept));
+    char head[512];
+    int n = snprintf(head, sizeof(head),
+                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Accept: %s\r\n\r\n", accept);
+    if (!send_all(r->sock, head, (size_t)n)) return;
+    EnterCriticalSection(&g_lock);
+    int idx = session_find_token_locked(sess->token);
+    if (idx >= 0) { g_sessions[idx].ws_active = 1; g_sessions[idx].last_seen = (int64_t)time(NULL); }
+    LeaveCriticalSection(&g_lock);
+    DWORD timeout = 1000;
+    setsockopt(r->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
+    unsigned char buf[65536];
+    for (;;) {
+        if (g_stop_flag) break;
+        int got = recv(r->sock, (char *)buf, 2, MSG_WAITALL);
+        if (got != 2) break;
+        unsigned char b0 = buf[0], b1 = buf[1];
+        int opcode = b0 & 0x0f;
+        int masked = (b1 & 0x80) != 0;
+        unsigned long long plen = b1 & 0x7f;
+        if (plen == 126) {
+            unsigned char ext[2];
+            if (recv(r->sock, (char *)ext, 2, MSG_WAITALL) != 2) break;
+            plen = ((unsigned long long)ext[0] << 8) | ext[1];
+        } else if (plen == 127) {
+            unsigned char ext[8];
+            if (recv(r->sock, (char *)ext, 8, MSG_WAITALL) != 8) break;
+            plen = 0;
+            for (int i = 0; i < 8; i++) plen = (plen << 8) | ext[i];
+        }
+        if (plen > 1024 * 1024) break;
+        unsigned char mask[4] = {0};
+        if (masked && recv(r->sock, (char *)mask, 4, MSG_WAITALL) != 4) break;
+        size_t need = (size_t)plen;
+        size_t done = 0;
+        while (done < need) {
+            int chunk = (int)((need - done) > sizeof(buf) ? sizeof(buf) : (need - done));
+            int got2 = recv(r->sock, (char *)buf + done, chunk, 0);
+            if (got2 <= 0) { done = need; break; }
+            done += (size_t)got2;
+        }
+        if (masked) for (size_t i = 0; i < need; i++) buf[i] ^= mask[i & 3];
+        EnterCriticalSection(&g_lock);
+        int idx2 = session_find_token_locked(sess->token);
+        if (idx2 >= 0) g_sessions[idx2].last_seen = (int64_t)time(NULL);
+        LeaveCriticalSection(&g_lock);
+        if (opcode == 0x8) break;
+        if (opcode == 0x9) {
+            unsigned char pong[140];
+            pong[0] = 0x8A;
+            size_t outlen = 2;
+            if (need < 126) {
+                pong[1] = (unsigned char)need;
+                memcpy(pong + 2, buf, need);
+                outlen = 2 + need;
+            } else {
+                pong[1] = 126;
+                pong[2] = (unsigned char)((need >> 8) & 0xff);
+                pong[3] = (unsigned char)(need & 0xff);
+                memcpy(pong + 4, buf, need > 120 ? 120 : need);
+                outlen = 4 + (need > 120 ? 120 : need);
+            }
+            send_all(r->sock, (char *)pong, outlen);
+        }
+    }
+    EnterCriticalSection(&g_lock);
+    int idx3 = session_find_token_locked(sess->token);
+    if (idx3 >= 0) { g_sessions[idx3].ws_active = 0; g_sessions[idx3].last_seen = (int64_t)time(NULL); }
+    LeaveCriticalSection(&g_lock);
+}
+
+static void handle_item_subroute(Req *r, const char *item_id,
+                                 char segs[TSERVER_MAX_SEGS][256], int nseg, int sub_idx, Session *sess) {
+    if (sub_idx >= nseg) {
+        respond_item_detail(r, item_id);
+        return;
+    }
+    const char *sub = segs[sub_idx];
+    if (streqi(sub, "PlaybackInfo")) {
+        respond_playback_info(r, item_id);
+    } else if (streqi(sub, "Images")) {
+        respond_item_image(r, item_id);
+    } else if (streqi(sub, "Download")) {
+        Item it;
+        int has;
+        EnterCriticalSection(&g_lock);
+        has = copy_item_locked(item_id, &it);
+        LeaveCriticalSection(&g_lock);
+        if (!has) { respond_json_err(r->sock, 404, "Item not found"); return; }
+        serve_file_response(r, &it);
+    } else if (streqi(sub, "Similar")) {
+        respond_similar(r, item_id);
+    } else if (streqi(sub, "Collections")) {
+        respond_empty_query(r);
+    } else if (streqi(sub, "SpecialFeatures")) {
+        send_response_raw(r->sock, 200, "application/json; charset=utf-8", NULL, "[]", 2, 0, 0);
+    } else if (streqi(sub, "Intros")) {
+        respond_empty_query(r);
+    } else if (streqi(sub, "UserData")) {
+        if (streqi(r->method, "POST")) handle_item_user_data_update(r, item_id);
+        else respond_user_item_data(r, item_id);
+    } else {
+        respond_json_err(r->sock, 404, "Unknown item endpoint");
+    }
+    (void)sess;
+}
+
+static void route_request(Req *r) {
+    if (streqi(r->method, "OPTIONS")) {
+        send_response_raw(r->sock, 204, "text/plain", NULL, "", 0, 0, 0);
+        return;
+    }
+    char segs[TSERVER_MAX_SEGS][256];
+    int nseg = 0;
+    split_path(r->path, segs, &nseg);
+
+    /* WebSocket upgrade: /socket?ApiKey=...&deviceId=... */
+    if (streqi(r->path, "/socket") || streqi(r->path, "/socket/")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        handle_websocket(r, &sess);
+        return;
+    }
+
+    if (nseg == 0) {
+        const char *hello = "Torlink Streamyfin server (Jellyfin-compatible API)\n";
+        send_response_raw(r->sock, 200, "text/plain; charset=utf-8", NULL,
+                          hello, strlen(hello), 0, 0);
+        return;
+    }
+
+    if (nseg >= 2 && streqi(segs[0], "System")) {
+        if (streqi(segs[1], "Info") && nseg == 3 && streqi(segs[2], "Public") && streqi(r->method, "GET")) {
+            respond_system_info_public(r, 0);
+            return;
+        }
+        if (streqi(segs[1], "Ping")) {
+            const char *pong = "Jellyfin Server";
+            send_response_raw(r->sock, 200, "text/plain", NULL, pong, strlen(pong), 0, 0);
+            return;
+        }
+        if (streqi(segs[1], "Info") && nseg == 2) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            respond_system_info_public(r, 1);
+            return;
+        }
+        if (streqi(segs[1], "Endpoint")) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            SB b;
+            sb_init(&b);
+            sb_add(&b, "{\"IsLocal\":true,\"IsInNetwork\":true,\"RemoteAddress\":");
+            sb_jstr(&b, r->remote_ip);
+            sb_add(&b, ",\"Protocol\":\"Http\",\"PlayableMediaTypes\":[\"Video\"],\"SupportedCommands\":[]}");
+            respond_json(r->sock, 200, &b);
+            sb_free(&b);
+            return;
+        }
+    }
+
+    if (nseg >= 2 && streqi(segs[0], "Branding")) {
+        if (streqi(segs[1], "Configuration")) {
+            SB b;
+            sb_init(&b);
+            sb_add(&b, "{\"LoginDisclaimer\":\"Torlink Desktop Streamyfin server. Sign in with the credentials shown in Torlink Settings.\",\"CustomCss\":\"\",\"SplashscreenEnabled\":false,\"SplashscreenLocation\":\"\",\"EnableSplashScreen\":false,\"ShowWatermark\":false}");
+            respond_json(r->sock, 200, &b);
+            sb_free(&b);
+            return;
+        }
+        if (streqi(segs[1], "Splashscreen")) {
+            send_response_raw(r->sock, 204, "text/plain", NULL, "", 0, 0, 0);
+            return;
+        }
+    }
+
+    if (nseg >= 1 && streqi(segs[0], "Localization")) {
+        if (nseg >= 2 && streqi(segs[1], "Cultures")) { respond_cultures(r); return; }
+        if (nseg >= 2 && streqi(segs[1], "Options")) {
+            send_response_raw(r->sock, 200, "application/json; charset=utf-8", NULL, "[]", 2, 0, 0);
+            return;
+        }
+    }
+
+    if (nseg == 1 && streqi(segs[0], "Users")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        ServeCfg cfg;
+        EnterCriticalSection(&g_lock); cfg = g_cfg; LeaveCriticalSection(&g_lock);
+        SB b;
+        sb_init(&b);
+        sb_ch(&b, '[');
+        user_dto_json(&b, cfg.username);
+        sb_ch(&b, ']');
+        respond_json(r->sock, 200, &b);
+        sb_free(&b);
+        return;
+    }
+
+    if (nseg >= 2 && streqi(segs[0], "Users")) {
+        if (streqi(segs[1], "Public") && nseg == 2) {
+            ServeCfg cfg;
+            EnterCriticalSection(&g_lock); cfg = g_cfg; LeaveCriticalSection(&g_lock);
+            SB b;
+            sb_init(&b);
+            sb_ch(&b, '[');
+            user_dto_json(&b, cfg.username);
+            sb_ch(&b, ']');
+            respond_json(r->sock, 200, &b);
+            sb_free(&b);
+            return;
+        }
+        if (streqi(segs[1], "AuthenticateByName") && nseg == 2 && streqi(r->method, "POST")) {
+            handle_auth_login(r);
+            return;
+        }
+        if (streqi(segs[1], "AuthenticateWithQuickConnect")) {
+            respond_json_err(r->sock, 404, "Quick Connect is not available");
+            return;
+        }
+        if (streqi(segs[1], "Me") || (nseg == 2 && strlen(segs[1]) == 32)) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            ServeCfg cfg;
+            EnterCriticalSection(&g_lock); cfg = g_cfg; LeaveCriticalSection(&g_lock);
+            SB b;
+            sb_init(&b);
+            user_dto_json(&b, cfg.username);
+            respond_json(r->sock, 200, &b);
+            sb_free(&b);
+            return;
+        }
+        if (nseg == 3 && streqi(segs[2], "Views")) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            respond_views(r);
+            return;
+        }
+        if (nseg == 3 && streqi(segs[2], "Configuration")) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            if (streqi(r->method, "GET")) respond_user_configuration(r);
+            else send_response_raw(r->sock, 204, "text/plain", NULL, "", 0, 0, 0);
+            return;
+        }
+        if (nseg == 4 && streqi(segs[2], "PlayedItems")) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            int del = streqi(r->method, "DELETE");
+            handle_played_favorite(r, segs[3], 0, del);
+            return;
+        }
+        if (nseg == 4 && streqi(segs[2], "FavoriteItems")) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            int del = streqi(r->method, "DELETE");
+            handle_played_favorite(r, segs[3], 1, del);
+            return;
+        }
+        if (nseg >= 3 && streqi(segs[2], "Items")) {
+            if (nseg >= 6 && streqi(segs[4], "Images")) {
+                respond_item_image(r, segs[3]);
+                return;
+            }
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            if (nseg == 3) {
+                ItemQuery q;
+                parse_item_query(r, &q);
+                respond_items_query(r, &q, 0, 0);
+                return;
+            }
+            if (nseg == 4 && streqi(segs[3], "Latest")) {
+                ItemQuery q;
+                parse_item_query(r, &q);
+                respond_items_query(r, &q, 1, 0);
+                return;
+            }
+            if (nseg == 4 && streqi(segs[3], "Resume")) {
+                ItemQuery q;
+                parse_item_query(r, &q);
+                respond_items_query(r, &q, 0, 1);
+                return;
+            }
+            if (nseg == 4 && streqi(segs[3], "Suggestions")) {
+                ItemQuery q;
+                parse_item_query(r, &q);
+                copy_str(q.include_types, sizeof(q.include_types), "Movie");
+                copy_str(q.sort_by, sizeof(q.sort_by), "Random");
+                respond_items_query(r, &q, 0, 0);
+                return;
+            }
+            handle_item_subroute(r, segs[3], segs, nseg, 4, &sess);
+            return;
+        }
+    }
+
+    if (nseg == 1 && streqi(segs[0], "UserViews")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        respond_views(r);
+        return;
+    }
+
+    if (nseg >= 2 && streqi(segs[0], "QuickConnect")) {
+        respond_json_err(r->sock, 404, "Quick Connect is not available");
+        return;
+    }
+
+    if (streqi(segs[0], "Streamyfin")) {
+        respond_json_err(r->sock, 404, "Streamyfin plugin is not installed");
+        return;
+    }
+
+    if (streqi(segs[0], "MediaSegments")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        respond_empty_query(r);
+        return;
+    }
+
+    if (streqi(segs[0], "GetUtcTime")) {
+        char iso[40];
+        iso_time(time(NULL), iso, sizeof(iso));
+        SB b;
+        sb_init(&b);
+        sb_jstr(&b, iso);
+        respond_json(r->sock, 200, &b);
+        sb_free(&b);
+        return;
+    }
+
+    if (streqi(segs[0], "Items")) {
+        if (nseg == 1) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            ItemQuery q;
+            parse_item_query(r, &q);
+            respond_items_query(r, &q, 0, 0);
+            return;
+        }
+        if (nseg == 3 && streqi(segs[2], "ThemeMedia")) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            const char *tm = "{\"ThemeSongs\":{\"Items\":[],\"TotalRecordCount\":0,\"StartIndex\":0},\"ThemeVideos\":{\"Items\":[],\"TotalRecordCount\":0,\"StartIndex\":0}}";
+            send_response_raw(r->sock, 200, "application/json; charset=utf-8", NULL, tm, strlen(tm), 0, 0);
+            return;
+        }
+        if (nseg == 2 && streqi(segs[1], "Suggestions")) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            ItemQuery q;
+            parse_item_query(r, &q);
+            copy_str(q.include_types, sizeof(q.include_types), "Movie");
+            copy_str(q.sort_by, sizeof(q.sort_by), "Random");
+            respond_items_query(r, &q, 0, 0);
+            return;
+        }
+        if (nseg == 2 && (streqi(segs[1], "Filters") || streqi(segs[1], "Filters2"))) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            respond_filters(r);
+            return;
+        }
+        if (nseg >= 4 && streqi(segs[2], "Images")) {
+            respond_item_image(r, segs[1]);
+            return;
+        }
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        handle_item_subroute(r, segs[1], segs, nseg, 2, &sess);
+        return;
+    }
+
+    if (streqi(segs[0], "Shows")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        if (nseg == 2 && streqi(segs[1], "NextUp")) { respond_empty_query(r); return; }
+        if (nseg == 2 && streqi(segs[1], "Upcoming")) { respond_empty_query(r); return; }
+        if (nseg == 2) { respond_item_detail(r, segs[1]); return; }
+        if (nseg == 3 && streqi(segs[2], "Seasons")) { respond_show_children(r, segs[1], 0); return; }
+        if (nseg == 3 && streqi(segs[2], "Episodes")) { respond_show_children(r, segs[1], 1); return; }
+        respond_json_err(r->sock, 404, "Unknown shows endpoint");
+        return;
+    }
+
+    if (streqi(segs[0], "Videos") && nseg >= 3) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        const char *sub = segs[2];
+        if (starts_withi(sub, "stream") || streqi(sub, "original")) {
+            Item it;
+            int has;
+            EnterCriticalSection(&g_lock);
+            has = copy_item_locked(segs[1], &it);
+            LeaveCriticalSection(&g_lock);
+            if (!has) { respond_json_err(r->sock, 404, "Item not found"); return; }
+            serve_file_response(r, &it);
+            return;
+        }
+        respond_json_err(r->sock, 404, "Unknown video endpoint");
+        return;
+    }
+
+    if (streqi(segs[0], "Sessions")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        if (nseg == 1 && streqi(r->method, "GET")) {
+            SB b;
+            sb_init(&b);
+            char filter_dev[128] = "";
+            req_query(r, "deviceId", filter_dev, sizeof(filter_dev));
+            sb_ch(&b, '[');
+            int first = 1;
+            EnterCriticalSection(&g_lock);
+            Session copy[TSERVER_MAX_SESSIONS];
+            memcpy(copy, g_sessions, sizeof(copy));
+            LeaveCriticalSection(&g_lock);
+            for (int i = 0; i < TSERVER_MAX_SESSIONS; i++) {
+                if (!copy[i].used) continue;
+                if (filter_dev[0] && strcmp(copy[i].device_id, filter_dev) != 0) continue;
+                if (!first) sb_ch(&b, ',');
+                first = 0;
+                session_dto_json(&b, &copy[i], 0);
+            }
+            sb_ch(&b, ']');
+            respond_json(r->sock, 200, &b);
+            sb_free(&b);
+            return;
+        }
+        if (nseg == 2 && streqi(segs[1], "Playing")) {
+            if (streqi(r->method, "POST")) update_session_playback(r, &sess, 0);
+            else respond_empty(r->sock, 204);
+            return;
+        }
+        if (nseg == 3 && streqi(segs[1], "Playing")) {
+            if (streqi(segs[2], "Progress")) update_session_playback(r, &sess, 1);
+            else if (streqi(segs[2], "Stopped")) update_session_playback(r, &sess, 2);
+            else if (streqi(segs[2], "Ping")) respond_empty(r->sock, 204);
+            else respond_empty(r->sock, 204);
+            return;
+        }
+        if (nseg >= 2 && streqi(segs[1], "Capabilities")) {
+            respond_empty(r->sock, 204);
+            return;
+        }
+        if (nseg == 2 && streqi(segs[1], "Logout")) {
+            EnterCriticalSection(&g_lock);
+            int idx = session_find_token_locked(sess.token);
+            if (idx >= 0) g_sessions[idx].used = 0;
+            save_tokens_locked();
+            LeaveCriticalSection(&g_lock);
+            respond_empty(r->sock, 204);
+            return;
+        }
+        if (nseg == 2 && streqi(r->method, "DELETE")) {
+            EnterCriticalSection(&g_lock);
+            for (int i = 0; i < TSERVER_MAX_SESSIONS; i++) {
+                if (g_sessions[i].used && (strcmp(g_sessions[i].token, segs[1]) == 0 ||
+                                           strcmp(g_sessions[i].device_id, segs[1]) == 0)) {
+                    g_sessions[i].used = 0;
+                }
+            }
+            save_tokens_locked();
+            LeaveCriticalSection(&g_lock);
+            respond_empty(r->sock, 204);
+            return;
+        }
+        respond_json_err(r->sock, 404, "Unknown sessions endpoint");
+        return;
+    }
+
+    respond_json_err(r->sock, 404, "Endpoint not found");
+}
+
+/* ---------------- HTTP connection / server loop ---------------- */
+
+static void handle_client(SOCKET sock, struct sockaddr_in addr) {
+    Req *r = (Req *)calloc(1, sizeof(Req));
+    if (!r) return;
+    r->sock = sock;
+    inet_ntop(AF_INET, &addr.sin_addr, r->remote_ip, sizeof(r->remote_ip));
+    Rx *rx = (Rx *)calloc(1, sizeof(Rx));
+    if (!rx) { free(r); return; }
+    rx->s = sock;
+    char line[4096];
+    if (!rx_read_line(rx, line, sizeof(line)) || !line[0]) { free(rx); free(r); return; }
+    /* method target version */
+    char *sp1 = strchr(line, ' ');
+    if (!sp1) { free(rx); free(r); return; }
+    *sp1 = 0;
+    copy_str(r->method, sizeof(r->method), line);
+    char *target = sp1 + 1;
+    char *sp2 = strchr(target, ' ');
+    if (sp2) { *sp2 = 0; copy_str(r->version, sizeof(r->version), sp2 + 1); }
+    copy_str(r->target, sizeof(r->target), target);
+    char *q = strchr(r->target, '?');
+    if (q) {
+        copy_str(r->query, sizeof(r->query), q + 1);
+        *q = 0;
+    }
+    url_decode_n(r->target, strlen(r->target), r->path, sizeof(r->path));
+    int header_bytes = 0;
+    for (;;) {
+        if (!rx_read_line(rx, line, sizeof(line))) break;
+        if (!line[0]) break;
+        header_bytes += (int)strlen(line);
+        if (header_bytes > 65536 || r->header_count >= TSERVER_MAX_HEADERS) break;
+        char *colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = 0;
+        char *val = colon + 1;
+        while (*val == ' ' || *val == '\t') val++;
+        copy_str(r->header_name[r->header_count], sizeof(r->header_name[0]), line);
+        copy_str(r->header_val[r->header_count], sizeof(r->header_val[0]), val);
+        r->header_count++;
+    }
+    char clbuf[64];
+    int has_body = 0;
+    size_t clen = 0;
+    if (req_header(r, "Content-Length", clbuf, sizeof(clbuf))) {
+        long v = strtol(clbuf, NULL, 10);
+        if (v > 0 && v < 4 * 1024 * 1024) { clen = (size_t)v; has_body = 1; }
+    }
+    char te[64];
+    int chunked = req_header(r, "Transfer-Encoding", te, sizeof(te)) && contains_i(te, "chunked");
+    if (chunked) {
+        SB body;
+        sb_init(&body);
+        for (;;) {
+            if (!rx_read_line(rx, line, sizeof(line))) break;
+            unsigned long sz = (unsigned long)strtoul(line, NULL, 16);
+            if (sz == 0) {
+                rx_read_line(rx, line, sizeof(line));
+                break;
+            }
+            if (body.n + sz > 4 * 1024 * 1024) break;
+            char *tmp = (char *)malloc(sz + 1);
+            if (!tmp) break;
+            if (!rx_read_exact(rx, tmp, sz)) { free(tmp); break; }
+            sb_addn(&body, tmp, sz);
+            free(tmp);
+            rx_read_line(rx, line, sizeof(line));
+        }
+        r->body = body.p;
+        r->body_len = body.n;
+    } else if (has_body) {
+        r->body = (char *)malloc(clen + 1);
+        if (r->body) {
+            if (rx_read_exact(rx, r->body, clen)) {
+                r->body[clen] = 0;
+                r->body_len = clen;
+            } else { r->body[0] = 0; r->body_len = 0; }
+        }
+    }
+    free(rx);
+    route_request(r);
+    if (r->body) free(r->body);
+    free(r);
+}
+
+typedef struct {
+    SOCKET sock;
+    struct sockaddr_in addr;
+} ConnArg;
+
+static DWORD WINAPI client_thread_proc(LPVOID arg) {
+    ConnArg *ca = (ConnArg *)arg;
+    SOCKET sock = ca->sock;
+    struct sockaddr_in addr = ca->addr;
+    free(ca);
+    DWORD timeout = 30000;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof(timeout));
+    handle_client(sock, addr);
+    closesocket(sock);
+    return 0;
+}
+
+static HANDLE g_singleton = NULL;
+
+__declspec(dllexport) int32_t torlink_serve_run(void) {
+    init_paths();
+    ensure_dir_for_data();
+    ServeCfg cfg;
+    if (!load_cfg_file(&cfg)) return 0;
+    if (!cfg.enabled) return 0;
+    g_singleton = CreateMutexW(NULL, TRUE, L"Local\\TorlinkServeSingleton");
+    if (!g_singleton) return 0;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(g_singleton);
+        g_singleton = NULL;
+        return 0;
+    }
+    InitializeCriticalSection(&g_lock);
+    g_lock_init = 1;
+    EnterCriticalSection(&g_lock);
+    g_cfg = cfg;
+    g_prev_cfg = cfg;
+    load_states_locked();
+    load_tokens_locked(&cfg);
+    g_started_at = time(NULL);
+    g_started_iso[0] = 0;
+    iso_time(g_started_at, g_started_iso, sizeof(g_started_iso));
+    g_scan_ok = 1;
+    g_scan_error[0] = 0;
+    scan_library_locked(cfg.media_dir);
+    LeaveCriticalSection(&g_lock);
+
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        write_stopped_status("Winsock startup failed");
+        DeleteCriticalSection(&g_lock);
+        ReleaseMutex(g_singleton);
+        CloseHandle(g_singleton);
+        g_singleton = NULL;
+        return 1;
+    }
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls == INVALID_SOCKET) {
+        write_stopped_status("Could not create server socket");
+        WSACleanup();
+        DeleteCriticalSection(&g_lock);
+        ReleaseMutex(g_singleton);
+        CloseHandle(g_singleton);
+        g_singleton = NULL;
+        return 1;
+    }
+    int opt = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    sa.sin_port = htons((u_short)cfg.port);
+    if (bind(ls, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(ls, SOMAXCONN) != 0) {
+        char err[128];
+        snprintf(err, sizeof(err), "Port %d is already in use or unavailable", cfg.port);
+        write_stopped_status(err);
+        closesocket(ls);
+        WSACleanup();
+        DeleteCriticalSection(&g_lock);
+        ReleaseMutex(g_singleton);
+        CloseHandle(g_singleton);
+        g_singleton = NULL;
+        return 1;
+    }
+    g_listen_sock = ls;
+    g_stop_flag = 0;
+    write_status_file(NULL);
+    DWORD last_cfg_check = GetTickCount();
+    DWORD last_status = GetTickCount();
+    DWORD last_scan = GetTickCount();
+    while (!g_stop_flag) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(ls, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 300000;
+        int sel = select(0, &rfds, NULL, NULL, &tv);
+        DWORD now_tick = GetTickCount();
+        if (now_tick - last_cfg_check >= 600) {
+            last_cfg_check = now_tick;
+            ServeCfg nc;
+            if (load_cfg_file(&nc)) {
+                int creds_changed = 0;
+                EnterCriticalSection(&g_lock);
+                if (strcmp(nc.username, g_cfg.username) != 0 || strcmp(nc.password, g_cfg.password) != 0) {
+                    creds_changed = 1;
+                }
+                int prev_port = g_cfg.port;
+                int dir_changed = strcmp(nc.media_dir, g_cfg.media_dir) != 0;
+                g_cfg = nc;
+                if (creds_changed) {
+                    clear_sessions_locked();
+                    load_tokens_locked(&g_cfg);
+                }
+                LeaveCriticalSection(&g_lock);
+                if (!nc.enabled) break;
+                if (nc.port != prev_port) break;
+                if (dir_changed) {
+                    EnterCriticalSection(&g_lock);
+                    scan_library_locked(g_cfg.media_dir);
+                    LeaveCriticalSection(&g_lock);
+                }
+            } else {
+                break;
+            }
+        }
+        if (now_tick - last_scan >= 8000) {
+            last_scan = now_tick;
+            EnterCriticalSection(&g_lock);
+            scan_library_locked(g_cfg.media_dir);
+            LeaveCriticalSection(&g_lock);
+        }
+        if (now_tick - last_status >= 800) {
+            last_status = now_tick;
+            write_status_file(NULL);
+        }
+        if (sel > 0 && FD_ISSET(ls, &rfds)) {
+            struct sockaddr_in peer_addr;
+            int clen = sizeof(peer_addr);
+            memset(&peer_addr, 0, sizeof(peer_addr));
+            SOCKET cs = accept(ls, (struct sockaddr *)&peer_addr, &clen);
+            if (cs != INVALID_SOCKET) {
+                ConnArg *arg = (ConnArg *)malloc(sizeof(ConnArg));
+                if (arg) {
+                    arg->sock = cs;
+                    arg->addr = peer_addr;
+                    DWORD timeout = 30000;
+                    setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
+                    setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof(timeout));
+                    HANDLE th = CreateThread(NULL, 0, client_thread_proc, arg, 0, NULL);
+                    if (th) CloseHandle(th);
+                    else { free(arg); closesocket(cs); }
+                } else closesocket(cs);
+            }
+        }
+    }
+    g_listen_sock = INVALID_SOCKET;
+    closesocket(ls);
+    write_stopped_status(NULL);
+    WSACleanup();
+    DeleteCriticalSection(&g_lock);
+    g_lock_init = 0;
+    ReleaseMutex(g_singleton);
+    CloseHandle(g_singleton);
+    g_singleton = NULL;
+    return 0;
+}
+
+static int has_socket_startup = 0;
+static int ensure_wsa(void) {
+    if (!has_socket_startup) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) has_socket_startup = 1;
+    }
+    return has_socket_startup;
+}
+

@@ -1,0 +1,296 @@
+/// Streamyfin server (Jellyfin-compatible API) configuration, status and
+/// Tailscale discovery. The actual HTTP server runs inside `torlink.exe --serve`
+/// (native/torlink_serve.c) so it keeps serving while the UI is closed.
+namespace torlink
+
+pub extern service ServeSys {
+    fn serve_run() -> i32 = "torlink_serve_run"
+    fn launch_serve() -> i32 = "torlink_launch_serve"
+    fn serve_autostart_enabled() -> i32 = "torlink_serve_autostart_enabled"
+    fn set_serve_autostart(on: i32) -> i32 = "torlink_set_serve_autostart"
+    fn tailscale_refresh() -> i32 = "torlink_tailscale_refresh"
+    fn random_u64() -> u64 = "torlink_random_u64"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ServeCfg {
+    pub enabled: bool = false,
+    pub port: u64 = 8096u64,
+    pub username: str = "torlink",
+    pub password: str = "",
+    pub server_id: str = "",
+    pub server_name: str = "Torlink Stream",
+    pub media_dir: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ServeClientInfo {
+    pub client: str = "",
+    pub device: str = "",
+    pub device_id: str = "",
+    pub user: str = "",
+    pub ip: str = "",
+    pub active: bool = false,
+    pub ws: bool = false,
+    pub last_seen: u64 = 0u64,
+    pub playing: bool = false,
+    pub item: str = "",
+    pub position_ticks: u64 = 0u64,
+    pub paused: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ServeStatus {
+    pub running: bool = false,
+    pub pid: u64 = 0u64,
+    pub port: u64 = 8096u64,
+    pub started_at: u64 = 0u64,
+    pub active_clients: u64 = 0u64,
+    pub known_clients: u64 = 0u64,
+    pub library_items: u64 = 0u64,
+    pub movies: u64 = 0u64,
+    pub series: u64 = 0u64,
+    pub episodes: u64 = 0u64,
+    pub scan_ok: bool = true,
+    pub last_scan: u64 = 0u64,
+    pub error: str = "",
+    pub clients: Vec<ServeClientInfo> = [],
+}
+
+pub struct TailscaleInfo {
+    pub installed: bool = false,
+    pub state: str = "Unknown",
+    pub ip: str = "",
+    pub ip6: str = "",
+    pub dns: str = "",
+    pub tailnet: str = "",
+    pub magic: str = "",
+}
+
+pub fn serve_cfg_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\serve.json"
+}
+
+pub fn serve_status_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\serve-status.json"
+}
+
+pub fn tailscale_status_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\tailscale-status.json"
+}
+
+fn serve_hex_u64(v: u64) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 15u64
+        out.push(hex[nib..nib + 1u64].clone())
+    }
+    out
+}
+
+pub fn serve_random_hex(chars: u64) -> str needs { ServeSys } {
+    let out = ""
+    while out.len() < chars {
+        out.push(serve_hex_u64(ServeSys.random_u64()))
+    }
+    if out.len() > chars { return out[0u64..chars].clone() }
+    out
+}
+
+fn serve_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn save_serve_cfg(cfg: ServeCfg) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let text = std.json.encode<ServeCfg>(cfg)
+    match (try std.sys.write_text(serve_cfg_path(), text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn load_serve_cfg() -> ServeCfg needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    let cfg = ServeCfg {}
+    match serve_read_text(serve_cfg_path()) {
+        .Some(text) => {
+            if !text.is_empty() && text.starts_with("{") {
+                match (try std.json.decode<ServeCfg>(text)) {
+                    .Ok(v) => { cfg = v },
+                    .Err(_) => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    let dl = load_config().download_dir.clone()
+    if cfg.port < 1024u64 || cfg.port > 65535u64 { cfg.port = 8096u64 }
+    if cfg.username.trim().is_empty() { cfg.username = "torlink".clone() }
+    if cfg.server_name.trim().is_empty() { cfg.server_name = "Torlink Stream".clone() }
+    if cfg.media_dir.trim().is_empty() { cfg.media_dir = dl }
+    let dirty = false
+    if cfg.password.is_empty() {
+        cfg.password = serve_random_hex(12u64)
+        dirty = true
+    }
+    if cfg.server_id.len() != 32u64 {
+        cfg.server_id = serve_random_hex(32u64)
+        dirty = true
+    }
+    if dirty { let _ = save_serve_cfg(cfg.clone()) }
+    cfg
+}
+
+pub fn load_serve_status() -> ServeStatus needs { std.sys.Env, std.sys.Fs } {
+    match serve_read_text(serve_status_path()) {
+        .Some(text) => {
+            if text.is_empty() || !text.starts_with("{") { return ServeStatus {} }
+            match (try std.json.decode<ServeStatus>(text)) {
+                .Ok(v) => v,
+                .Err(_) => ServeStatus {},
+            }
+        }
+        .None => ServeStatus {},
+    }
+}
+
+fn ts_str(c: std.json.Cursor, key: str) -> str {
+    match (try c.opt_str(key)) {
+        .Ok(.Some(v)) => v,
+        _ => "".clone(),
+    }
+}
+
+fn ts_trim_dot(s: str) -> str {
+    if s.ends_with(".") { return s[0u64..s.len() - 1u64].clone() }
+    s.clone()
+}
+
+pub fn refresh_tailscale() -> TailscaleInfo needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    let _ = ServeSys.tailscale_refresh()
+    let info = TailscaleInfo {}
+    let text = match serve_read_text(tailscale_status_path()) {
+        .Some(t) => t,
+        .None => return info,
+    }
+    if text.is_empty() || !text.starts_with("{") { return info }
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw)
+    let backend = ts_str(root, "BackendState")
+    info.state = if backend.is_empty() { "Unknown".clone() } else { backend.clone() }
+    if info.state == "NotInstalled" { info.installed = false; return info }
+    info.installed = true
+    info.magic = ts_str(root, "MagicDNSSuffix")
+    match (try root.get_field("CurrentTailnet")) {
+        .Ok(.Some(tn)) => {
+            info.tailnet = ts_str(tn, "Name")
+            let m = ts_str(tn, "MagicDNSSuffix")
+            if !m.is_empty() { info.magic = m }
+        }
+        _ => (),
+    }
+    match (try root.get_field("Self")) {
+        .Ok(.Some(selfc)) => {
+            info.dns = ts_trim_dot(ts_str(selfc, "DNSName"))
+            let ips_opt = match (try selfc.get_field("TailscaleIPs")) {
+                .Ok(v) => v,
+                .Err(_) => Option<std.json.Cursor>.None,
+            }
+            if ips_opt is .Some(arr) {
+                let cur = arr
+                loop {
+                    let el_opt = match (try cur.next_elem()) {
+                        .Ok(v) => v,
+                        .Err(_) => Option<std.json.Cursor>.None,
+                    }
+                    if el_opt is .Some(el) {
+                        let ip = match (try el.as_str()) {
+                            .Ok(v) => v,
+                            .Err(_) => "".clone(),
+                        }
+                        if ip.starts_with("100.") && info.ip.is_empty() {
+                            info.ip = ip
+                        } else if ip.contains(":") && info.ip6.is_empty() {
+                            info.ip6 = ip
+                        } else if info.ip.is_empty() {
+                            info.ip = ip
+                        }
+                    } else { break }
+                }
+            }
+        }
+        _ => (),
+    }
+    info
+}
+
+pub fn tailscale_connected(ts: TailscaleInfo) -> bool {
+    ts.installed && ts.state == "Running" && !ts.ip.is_empty()
+}
+
+pub fn serve_public_url(ts: TailscaleInfo, port: u64) -> str {
+    if !ts.ip.is_empty() { return "http://${ts.ip}:${port}".clone() }
+    if !ts.dns.is_empty() { return "http://${ts.dns}:${port}".clone() }
+    "http://127.0.0.1:${port}".clone()
+}
+
+pub fn serve_local_url(port: u64) -> str {
+    "http://127.0.0.1:${port}".clone()
+}
+
+pub fn serve_magic_url(ts: TailscaleInfo, port: u64) -> str {
+    if !ts.dns.is_empty() { return "http://${ts.dns}:${port}".clone() }
+    if !ts.magic.is_empty() {
+        if !ts.tailnet.is_empty() { return "http://${ts.tailnet}:${port}".clone() }
+    }
+    "".clone()
+}
+
+pub fn serve_launch_if_enabled(cfg: ServeCfg) -> bool needs { ServeSys } {
+    if !cfg.enabled { return false }
+    ServeSys.launch_serve() == 1
+}
+
+pub fn serve_autostart_enabled() -> bool needs { ServeSys } {
+    ServeSys.serve_autostart_enabled() == 1
+}
+
+pub fn serve_set_autostart(on: bool) -> bool needs { ServeSys } {
+    let v: i32 = if on { 1i32 } else { 0i32 }
+    ServeSys.set_serve_autostart(v) == 1
+}
+
+pub fn serve_mode() -> u8 needs { ServeSys } {
+    let _ = ServeSys.serve_run()
+    0u8
+}
+
+test "Streamyfin URL uses the Tailscale address and MagicDNS when connected" {
+    let ts = TailscaleInfo {
+        installed: true,
+        state: "Running".clone(),
+        ip: "100.64.1.2".clone(),
+        dns: "pc.tail.ts.net".clone(),
+        tailnet: "tail.ts.net".clone(),
+    }
+    assert tailscale_connected(ts.clone())
+    assert serve_public_url(ts.clone(), 8096u64) == "http://100.64.1.2:8096"
+    assert serve_magic_url(ts.clone(), 8096u64) == "http://pc.tail.ts.net:8096"
+    assert serve_local_url(8096u64) == "http://127.0.0.1:8096"
+}
+
+test "Streamyfin URL falls back to localhost without Tailscale" {
+    let ts = TailscaleInfo { installed: true, state: "Stopped".clone() }
+    assert !tailscale_connected(ts.clone())
+    assert serve_public_url(ts.clone(), 8096u64) == "http://127.0.0.1:8096"
+    let missing = TailscaleInfo {}
+    assert !tailscale_connected(missing.clone())
+}

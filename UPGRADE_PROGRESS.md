@@ -143,3 +143,22 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified isolated profile with legacy malformed config: `settings get` repaired ai.provider=opencode, `ai test` -> OK, `ai models` -> 29 OpenCode models; Hermes `ai models` with openai-codex cache -> 18 models.
 - Verification baseline: `blood check`, `blood test` (28/28), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.11.1**.
+
+---
+
+# v0.12.0 - All AI leverage ideas implemented
+
+- [x] Natural-language library assistant: `ai assistant <prompt>` CLI, MCP `ai_library_assistant`, palette `ai ...`/`?...`; context includes library, progress, gaps, duplicates, downloads, history.
+- [x] Subtitle intelligence: C sidecar titles detect forced/foreign/SDH/HI; native `torlink_probe_audio_langs` probes FFmpeg audio languages and local player auto-selects matching/default subtitle track; AI subtitle translation task (`ai translate-subs <id>`) writes `<name>.en.ai.srt`; worker + CLI + MCP.
+- [x] Missing poster/thumbnail pipeline: AI metadata now optionally calls public `serve_tmdb_enrich_one` for real TMDB artwork when a key exists; native GDI `torlink_generate_cover` generates 300x450 BMP fallback covers for unmatched items; `ai-metadata.tsv` stores poster/backdrop; Local Library loads local poster files via `ThumbReq.LocalFile`; verified 5/5 TMDB matches with art and 5/5 AI covers without TMDB key.
+- [x] Smart organizer apply queue: native `torlink_link_file` (hardlink with copy fallback); `local_apply_organize_plan` with path safety + applied log; `local_rollback_organize`; CLI/MCP/UI confirm flow; verified 5 files linked and rollback removed 5.
+- [x] Duplicate & quality detection: `local_find_duplicates` scores 4K/HDR/HEVC/remux/BluRay/size, picks best copy, lists others without deleting; CLI `library duplicates`, MCP tool, Local Library "Library health" section.
+- [x] Episode completion gaps: `local_series_gaps`; CLI `library gaps`, MCP tool, Local Library health section with Find torrent; verified missing S01E03.
+- [x] Natural-language torrent query expansion: `ai_task_expand_query`, CLI `ai search-expand`, MCP `ai_expand_search`, worker event `AiSearchVariants`, Torrents topbar AI expand button + clickable variant chips.
+- [x] Personalized home rows + mood collections: daily prompt returns suggestions + collections, saved to `ai-collections.tsv`; UI renders mood collection rows on Discover and Local Library; CLI `ai collections`, MCP resource.
+- [x] AI download triage: `ai_task_triage`, plan TSV, CLI `ai triage` / `ai apply-triage --yes`, MCP tools, UI buttons + status; verified pause suggestion and queued apply.
+- [x] AI daily digest notifications: `ai_task_digest`, `ai-digest.txt` + state, daily UI tick notifies via `notify_user`, CLI `ai digest`, MCP resource/tool; verified generated digest.
+- [x] Voice-style command palette: natural commands `play next episode`, `find a comedy under 2 hours`, `library gaps`, `ai <question>`; local matches play, torrent search jumps to Torrents, AI questions use assistant.
+- [x] Docs updated (`docs/AI.md` implemented feature list + further ideas, README AI section); CLI help and MCP schemas extended.
+- Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.0**.

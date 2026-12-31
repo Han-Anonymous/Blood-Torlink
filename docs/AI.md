@@ -140,15 +140,26 @@ torlink-cli ai models
 torlink-cli ai test
 torlink-cli ai ask "Which two titles in my library pair well for a movie night?"
 torlink-cli ai suggestions --refresh
+torlink-cli ai collections
 torlink-cli ai fix-metadata
 torlink-cli ai organize-plan
+torlink-cli ai apply-organize --yes                    # hardlink/copy plan into library
+torlink-cli ai rollback-organize
+torlink-cli ai translate-subs <item-id>
+torlink-cli ai assistant "what is unfinished?"
+torlink-cli ai search-expand "best 1080p x265 movie"
+torlink-cli ai triage
+torlink-cli ai apply-triage --yes                      # pause low-priority downloads
+torlink-cli ai digest
+torlink-cli library duplicates
+torlink-cli library gaps
 torlink-cli settings set ai.provider opencode          # or hermes / off
 torlink-cli settings set ai.model opencode-go/deepseek-v4.1-flash
 torlink-cli settings set ai.hermesProvider openai-codex
 torlink-cli settings set ai.dailySuggestions true
 ```
 
-MCP also exposes `ai_status`, `ai_ask`, `ai_daily_suggestions`, `ai_fix_metadata`, `ai_organize_plan`, and resource `torlink://ai-suggestions`.
+MCP also exposes `ai_status`, `ai_ask`, `ai_daily_suggestions`, `ai_collections`, `ai_fix_metadata`, `ai_organize_plan`, `ai_apply_organize_plan` (confirm=true), `ai_rollback_organize_plan`, `ai_translate_subtitles`, `ai_library_assistant`, `ai_expand_search`, `ai_triage_downloads`, `ai_apply_triage` (confirm=true), `ai_daily_digest`, `library_duplicates`, `library_gaps`, and resources `torlink://ai-suggestions`, `torlink://ai-collections`, `torlink://ai-triage`, `torlink://ai-digest`.
 
 ### AI-powered app features
 
@@ -158,41 +169,24 @@ MCP also exposes `ai_status`, `ai_ask`, `ai_daily_suggestions`, `ai_fix_metadata
 - **Ask AI**: natural-language queries from CLI/MCP using the configured subscription.
 - **Connection test / login flow**: one-click bridge test and sign-in console launcher.
 
-### Future AI ideas
+### Implemented AI-powered features (v0.12.0)
 
-- Natural-language library assistant (“find that sci-fi movie from 2016 with the desert planet”, “what is unfinished?”) using local library + progress + history context.
-- AI-assisted subtitle search/translation and forced-track naming; match sidecar tracks to audio languages.
-- Missing poster/thumbnail pipeline: AI suggests canonical title/year/TMDB id, then a TMDB lookup downloads real artwork; generate fallback AI-tagged covers for unmatched items.
-- Smart organizer apply queue: preview AI plan, then hardlink/rename safely with confirmation and rollback log.
-- Duplicate and quality detection: flag duplicate movies/episodes, prefer 4K/HDR/HEVC, suggest cleanup without deleting.
-- Episode completion gaps: detect missing seasons/episodes and auto-search torrents for the exact gaps.
-- Natural-language search query expansion for torrent indexers: “best 1080p x265 release” → query variants and source ranking.
-- Personalized home rows and mood collections generated nightly (movie night, family, short films, anime).
-- AI download triage: auto-tag/track shows, pause low-priority downloads, choose sequential order for immediate watching.
-- AI notifications: daily digest with new picks, completed downloads, missing subtitles and storage warnings.
-- Voice/command palette: “play my next episode”, “find a comedy under 2 hours”, “show my library gaps”.
+- **Natural-language library assistant** — `ai assistant` / `ai_library_assistant` and the command palette `ai <question>` / `?<question>` use library, progress, gaps, duplicates, downloads and history context to answer questions like “what is unfinished?”.
+- **Subtitle intelligence** — forced/SDH/HI sidecar titles (`en (Forced)`, `en (SDH)`, `en (HI)`); FFmpeg audio-language probe selects the matching default subtitle track in the local theater; `ai translate-subs <id>` translates a non-English sidecar to `<name>.en.ai.srt` with AI.
+- **Missing poster/thumbnail pipeline** — `ai fix-metadata` infers missing metadata, looks up real TMDB artwork when a TMDB key is configured, and generates an AI-tagged BMP fallback cover (`data/ai-covers/<id>.bmp`) for unmatched items. Local Library posters now load from local files (TMDB art or AI cover).
+- **Smart organizer apply queue** — `ai organize-plan` is a non-destructive preview; `ai apply-organize --yes` (or Settings confirm row) hardlinks/copies planned files into `library_dir` with path-traversal protection and an applied log (`ai-organize-applied.log`); `ai rollback-organize` removes linked files.
+- **Duplicate and quality detection** — `library duplicates` groups duplicate movies/episodes, scores 4K/HDR/HEVC/remux/BluRay and size, picks the best copy and lists others as cleanup suggestions (nothing deleted). Shown in Local Library “Library health”.
+- **Episode completion gaps** — `library gaps` detects missing seasons/episodes within series; Local Library shows gaps with one-click **Find torrent**.
+- **Natural-language torrent query expansion** — `ai search-expand` turns a request into 4 search variants; Torrents workspace has **AI expand** and clickable variant chips under the search bar.
+- **Personalized home rows and mood collections** — daily AI task now generates picks + 2-3 mood collections (stored in `ai-collections.tsv`); Discover and Local Library render **AI picks** and mood collection rows.
+- **AI download triage** — `ai triage` classifies downloads (movie/tv/anime/game/other, priority, watch order) and suggests low-priority pauses; `ai apply-triage --yes` (or Settings **Pause low-priority**) pauses those downloads.
+- **AI daily digest notifications** — once per 24h the app writes `ai-digest.txt` and sends a Windows notification summarizing new picks, completed downloads, missing subtitles, gaps, duplicates and failed downloads (`ai digest` in CLI).
+- **Voice-style command palette** — Ctrl+K accepts natural commands: `play next episode`, `find a comedy under 2 hours`, `library gaps`, `ai <question>`; local matches play immediately, torrent search rows jump to Torrents, and AI questions use the assistant.
 
-## Safety and AI-native behavior
+### Further ideas
 
-- **Secrets stay protected**: keys remain DPAPI-protected in `stream.json` / `serve.json`; CLI/MCP outputs only `*Configured` booleans.
-- **Scoped writes**: downloads always go to the configured download folder; `settings set` only accepts safe keys; paths/IDs/magnets are validated and control characters rejected.
-- **Queue to the GUI**: write actions that change live app state (`add_download`, `control_download`, `library_play`, and settings changes while the GUI is open) are written atomically-ish to `%LOCALAPPDATA%\torlink\data\ai-control.txt`. The GUI consumes that queue on every tick and performs the action with its real engine/player state. If the GUI is not running, write commands launch it automatically.
-- **Direct headless operations**: `library scan`, `qr play`, read queries and `settings set` when the GUI is closed work without opening the GUI.
-- **Audit log**: CLI and MCP calls are appended to `%LOCALAPPDATA%\torlink\data\ai-audit.log` (timestamp, action, argument summary, rotated after ~200 KB).
-- **Read-only hints**: MCP tools include `annotations.readOnlyHint` so hosts can apply permission policies.
-- **No public exposure**: CLI/MCP need no listening socket; only the opt-in Streamyfin server binds a port.
-
-## Architecture
-
-```
-OpenCode / shell agents  ->  torlink-cli.exe  ->  torlink.exe <cli>   ─┐
-Hermes / MCP hosts       ->  torlink-cli.exe mcp -> torlink.exe mcp    ─┤
-                                                                        ├─ shared core (ai.blood / ai_mcp.blood)
-                                                                        │    ├─ search workers
-                                                                        │    ├─ downloads.json / history.json
-                                                                        │    ├─ local library TSV + organizer
-                                                                        │    ├─ QR PNG generator
-                                                                        │    ├─ config/DPAPI redaction
-                                                                        │    └─ ai-control.txt queue -> GUI Tick
-                                                                        └─ native helpers in torlink_win_ext.c
-```
+- Local speech-to-text microphone button for the command palette (Windows Speech / whisper.cpp).
+- Apply AI metadata rows into `serve-metadata.tsv` directly for Streamyfin clients, not only the desktop Local Library.
+- Semantic embeddings of library descriptions for fuzzy natural-language search without an LLM call.
+- Auto-apply triage to reorder aria2 piece priority per download.
+- AI-generated subtitle style presets and chapter thumbnails.

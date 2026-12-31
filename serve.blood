@@ -13,6 +13,7 @@ pub extern service ServeSys {
     fn qr_png(text: [u8], path: [u8]) -> i32 = "torlink_qr_png"
     fn local_library_scan(media: [u8], library: [u8]) -> i32 = "torlink_local_library_scan"
     fn organize_library(media: [u8], library: [u8]) -> i32 = "torlink_organize_library"
+    fn link_file(src: [u8], dst: [u8]) -> i32 = "torlink_link_file"
 }
 
 @derive(Eq, Show)

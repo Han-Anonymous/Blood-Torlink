@@ -747,3 +747,195 @@ __declspec(dllexport) int32_t torlink_ai_open_login(const uint8_t *kind, size_t 
     return 1;
 }
 
+/* ---------------- AI cover generation + media audio language probe ---------------- */
+
+static int32_t cover_write_bmp(const wchar_t *path, const uint8_t *bits, int w, int h) {
+    int stride = (w * 3 + 3) & ~3;
+    DWORD img = (DWORD)(stride * h);
+    BITMAPFILEHEADER fh;
+    ZeroMemory(&fh, sizeof(fh));
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    fh.bfSize = fh.bfOffBits + img;
+    BITMAPINFOHEADER ih;
+    ZeroMemory(&ih, sizeof(ih));
+    ih.biSize = sizeof(BITMAPINFOHEADER);
+    ih.biWidth = w;
+    ih.biHeight = h;
+    ih.biPlanes = 1;
+    ih.biBitCount = 24;
+    ih.biCompression = BI_RGB;
+    ih.biSizeImage = img;
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD wrote = 0;
+    BOOL ok = WriteFile(f, &fh, sizeof(fh), &wrote, NULL) && WriteFile(f, &ih, sizeof(ih), &wrote, NULL) && WriteFile(f, bits, img, &wrote, NULL);
+    CloseHandle(f);
+    return ok ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t torlink_generate_cover(const uint8_t *path, size_t path_len,
+                                                      const uint8_t *title, size_t title_len,
+                                                      const uint8_t *subtitle, size_t subtitle_len,
+                                                      int32_t hue) {
+    if (!path || path_len == 0) return 0;
+    wchar_t wpath[1024];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, (int)path_len, wpath, 1023);
+    if (wn <= 0) return 0;
+    wpath[wn] = 0;
+    wchar_t wtitle[256] = L"";
+    if (title && title_len > 0) {
+        int tn = MultiByteToWideChar(CP_UTF8, 0, (const char *)title, (int)title_len, wtitle, 255);
+        if (tn > 0) wtitle[tn] = 0; else wtitle[0] = 0;
+    }
+    wchar_t wsub[128] = L"";
+    if (subtitle && subtitle_len > 0) {
+        int sn = MultiByteToWideChar(CP_UTF8, 0, (const char *)subtitle, (int)subtitle_len, wsub, 127);
+        if (sn > 0) wsub[sn] = 0; else wsub[0] = 0;
+    }
+    const int W = 300, H = 450;
+    BITMAPINFO bmi;
+    ZeroMemory(&bmi, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = W;
+    bmi.bmiHeader.biHeight = H;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 24;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP hbm = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!dc || !hbm || !bits) {
+        if (hbm) DeleteObject(hbm);
+        if (dc) DeleteDC(dc);
+        return 0;
+    }
+    HBITMAP old = (HBITMAP)SelectObject(dc, hbm);
+    int pal = ((hue % 5) + 5) % 5;
+    static const int accents[5][3] = {{126, 72, 214}, {52, 122, 224}, {32, 172, 154}, {226, 124, 44}, {204, 62, 136}};
+    int ar = accents[pal][0], ag = accents[pal][1], ab = accents[pal][2];
+    int stride = (W * 3 + 3) & ~3;
+    uint8_t *px = (uint8_t *)bits;
+    for (int y = 0; y < H; y++) {
+        double t = (double)y / (double)(H - 1);
+        int r = (int)(ar * (0.55 - 0.40 * t) + 10 * t);
+        int g = (int)(ag * (0.55 - 0.40 * t) + 9 * t);
+        int b = (int)(ab * (0.55 - 0.40 * t) + 20 * t);
+        for (int x = 0; x < W; x++) {
+            uint8_t *p = px + (size_t)y * (size_t)stride + (size_t)x * 3;
+            p[0] = (uint8_t)b; p[1] = (uint8_t)g; p[2] = (uint8_t)r;
+        }
+    }
+    for (int y = H - 26; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            uint8_t *p = px + (size_t)y * (size_t)stride + (size_t)x * 3;
+            p[0] = (uint8_t)(ab * 0.45); p[1] = (uint8_t)(ag * 0.45); p[2] = (uint8_t)(ar * 0.45);
+        }
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    HFONT tf = CreateFontW(-34, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HFONT sf = CreateFontW(-16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HFONT bf = CreateFontW(-11, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    RECT rc;
+    rc.left = 22; rc.top = 120; rc.right = W - 22; rc.bottom = 300;
+    if (wtitle[0]) {
+        SelectObject(dc, tf);
+        DrawTextW(dc, wtitle, -1, &rc, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+    SetTextColor(dc, RGB(225, 225, 235));
+    rc.left = 22; rc.top = 312; rc.right = W - 22; rc.bottom = 370;
+    if (wsub[0]) {
+        SelectObject(dc, sf);
+        DrawTextW(dc, wsub, -1, &rc, DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+    SetTextColor(dc, RGB(255, 255, 255));
+    rc.left = 0; rc.top = H - 22; rc.right = W - 10; rc.bottom = H - 4;
+    SelectObject(dc, bf);
+    DrawTextW(dc, L"AI COVER  -  TORLINK", -1, &rc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    GdiFlush();
+    int32_t ok = cover_write_bmp(wpath, (const uint8_t *)bits, W, H);
+    SelectObject(dc, old);
+    DeleteObject(tf); DeleteObject(sf); DeleteObject(bf);
+    DeleteObject(hbm);
+    DeleteDC(dc);
+    return ok;
+}
+
+__declspec(dllexport) int32_t torlink_probe_audio_langs(const uint8_t *input, size_t input_len,
+                                                         uint8_t *out, size_t out_cap) {
+    if (!input || input_len == 0 || !out || out_cap == 0) return 0;
+    if (out_cap > 0) out[0] = 0;
+    wchar_t ff[4096];
+    if (!find_ffmpeg_w(ff, 4096)) return 0;
+    wchar_t win[2048];
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)input, (int)input_len, win, 2047);
+    if (n <= 0) return 0;
+    win[n] = 0;
+    wchar_t cmd[9000];
+    swprintf(cmd, 9000, L"\"%ls\" -hide_banner -i \"%ls\"", ff, win);
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return 0;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    BOOL ok = CreateProcessW(ff, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) { CloseHandle(rd); return 0; }
+    WaitForSingleObject(pi.hProcess, 6000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    char buf[65536];
+    size_t len = 0;
+    for (;;) {
+        DWORD got = 0;
+        if (len + 1 >= sizeof(buf)) break;
+        if (!ReadFile(rd, buf + len, (DWORD)(sizeof(buf) - 1 - len), &got, NULL) || got == 0) break;
+        len += got;
+    }
+    CloseHandle(rd);
+    buf[len] = 0;
+    char langs[256] = "";
+    const char *p = buf;
+    while ((p = strstr(p, "Audio:")) != NULL) {
+        const char *eol = strchr(p, '\n');
+        if (!eol) eol = p + strlen(p);
+        for (const char *q = p; q + 4 < eol; q++) {
+            if (q[0] != '(') continue;
+            if (!isalpha((unsigned char)q[1]) || !isalpha((unsigned char)q[2]) || !isalpha((unsigned char)q[3]) || q[4] != ')') continue;
+            char code[4] = { (char)tolower((unsigned char)q[1]), (char)tolower((unsigned char)q[2]), (char)tolower((unsigned char)q[3]), 0 };
+            if (strstr(langs, code) == NULL) {
+                if (langs[0]) strncat(langs, ",", sizeof(langs) - strlen(langs) - 1);
+                strncat(langs, code, sizeof(langs) - strlen(langs) - 1);
+            }
+            break;
+        }
+        p = eol;
+    }
+    if (!langs[0]) {
+        if (strstr(buf, "Audio:") != NULL) strcpy(langs, "und");
+    }
+    if (!langs[0]) return 0;
+    size_t l = strlen(langs);
+    if (l >= out_cap) l = out_cap - 1;
+    memcpy(out, langs, l);
+    out[l] = 0;
+    return (int32_t)l;
+}
+

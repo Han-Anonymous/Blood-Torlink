@@ -8,6 +8,7 @@ pub shareable extern service AiSys {
     fn find_bridge(kind: [u8], mut out: [u8]) -> i32 = "torlink_ai_find_bridge"
     fn exec(exe: [u8], args: [u8], mut out: [u8], mut err: [u8], timeout_ms: i32) -> i32 = "torlink_ai_exec"
     fn open_login(kind: [u8]) -> i32 = "torlink_ai_open_login"
+    fn generate_cover(path: [u8], title: [u8], subtitle: [u8], hue: i32) -> i32 = "torlink_generate_cover"
 }
 
 pub const AI_KIND_TEST: u64 = 0u64
@@ -16,13 +17,23 @@ pub const AI_KIND_METADATA: u64 = 2u64
 pub const AI_KIND_ORGANIZE: u64 = 3u64
 pub const AI_KIND_ASK: u64 = 4u64
 pub const AI_KIND_MODELS: u64 = 5u64
+pub const AI_KIND_SUBS: u64 = 6u64
+pub const AI_KIND_ASSISTANT: u64 = 7u64
+pub const AI_KIND_EXPAND: u64 = 8u64
+pub const AI_KIND_TRIAGE: u64 = 9u64
+pub const AI_KIND_DIGEST: u64 = 10u64
 
 pub enum AiReq {
     Test { cfg: Config },
-    Daily { cfg: Config, context: str, suggestions_path: str, state_path: str },
-    Metadata { cfg: Config, gaps: Vec<LocalItem>, metadata_path: str },
+    Daily { cfg: Config, context: str, suggestions_path: str, state_path: str, collections_path: str },
+    Metadata { cfg: Config, gaps: Vec<LocalItem>, metadata_path: str, tmdb_key: str, lang: str, meta_dir: str, data_dir: str, cover_dir: str },
     Organize { cfg: Config, candidates: Vec<LocalItem>, plan_path: str },
     Models { provider: str, hermes_provider: str, hermes_cache_path: str },
+    TranslateSubs { cfg: Config, source_path: str, out_path: str },
+    Assistant { cfg: Config, prompt: str, context: str, answer_path: str },
+    ExpandQuery { cfg: Config, query: str },
+    Triage { cfg: Config, context: str, plan_path: str },
+    Digest { cfg: Config, context: str, digest_path: str, state_path: str },
     Shutdown,
 }
 
@@ -31,6 +42,21 @@ pub struct AiSuggestion {
     pub title: str = "",
     pub year: u64 = 0u64,
     pub media_type: str = "movie",
+    pub reason: str = "",
+}
+
+pub struct AiCollection {
+    pub name: str = "",
+    pub items: Vec<AiSuggestion> = [],
+}
+
+pub struct AiTriageRow {
+    pub id: str = "",
+    pub name: str = "",
+    pub tag: str = "",
+    pub priority: str = "",
+    pub action: str = "",
+    pub watch_order: u64 = 0u64,
     pub reason: str = "",
 }
 
@@ -60,6 +86,30 @@ pub fn ai_metadata_path() -> str needs { std.sys.Env } {
 
 pub fn ai_organize_plan_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\ai-organize-plan.tsv".clone()
+}
+
+pub fn ai_collections_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-collections.tsv".clone()
+}
+
+pub fn ai_triage_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-download-triage.tsv".clone()
+}
+
+pub fn ai_digest_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-digest.txt".clone()
+}
+
+pub fn ai_digest_state_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-digest.state".clone()
+}
+
+pub fn ai_last_answer_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-last-answer.txt".clone()
+}
+
+pub fn ai_covers_dir() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-covers".clone()
 }
 
 fn ai_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -319,17 +369,11 @@ fn ai_suggestions_json(list: Vec<AiSuggestion>) -> str {
     out
 }
 
-fn ai_task_daily_core(cfg: Config, ctx: str, suggestions_path: str, state_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, AiSys } {
-    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
-    let prompt = "You are Torlink Desktop's media assistant. Based on this user's local library and download history, suggest 5 movies or TV shows to download or watch next. Do not call tools and do not modify files. Reply ONLY with a JSON array of objects with keys title (string), year (number), mediaType ('movie' or 'tv'), reason (short string). No markdown fences.\n\nLibrary and history:\n${ctx}"
-    let reply = ai_bridge_call(cfg.clone(), prompt, 120000i32)?
-    let arr = ai_extract_json_array(reply.clone())
-    if arr.is_empty() { return .Err("AI returned suggestions in an unexpected format.".clone()) }
-    let raw: Vec<u8> = std.bytes.of_str(arr.clone())
-    let cur = std.json.Cursor.new(raw)
+fn ai_parse_suggestions_cursor(cur: std.json.Cursor, max_n: u64) -> Vec<AiSuggestion> {
     let suggestions: Vec<AiSuggestion> = []
+    let c = cur
     loop {
-        let el = match (try cur.next_elem()) {
+        let el = match (try c.next_elem()) {
             .Ok(.Some(v)) => v,
             _ => break,
         }
@@ -344,9 +388,78 @@ fn ai_task_daily_core(cfg: Config, ctx: str, suggestions_path: str, state_path: 
         let media_type = if mt == "tv" || mt == "series" || mt == "show" { "tv".clone() } else { "movie".clone() }
         let reason = ai_clean_field(ai_arg_str_opt(el, "reason"))
         suggestions.push(AiSuggestion { title, year, media_type, reason })
-        if suggestions.len() >= 8u64 { break }
+        if suggestions.len() >= max_n { break }
     }
-    if suggestions.is_empty() { return .Err("AI returned no usable suggestions.".clone()) }
+    suggestions
+}
+
+fn ai_extract_json_object(text: str) -> str {
+    let b = std.bytes.of_str(text.clone())
+    let start = b.len()
+    let end = b.len()
+    for i in 0..b.len() {
+        if b[i] == 123u8 { start = i; break }
+    }
+    if start >= b.len() { return "".clone() }
+    let i = b.len()
+    while i > 0u64 {
+        let k = i - 1u64
+        if b[k] == 125u8 { end = k + 1u64; break }
+        i -= 1u64
+    }
+    if end <= start || end > b.len() { return "".clone() }
+    match (try std.text.from_utf8(b.slice(start, end))) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+}
+
+fn ai_task_daily_core(cfg: Config, ctx: str, suggestions_path: str, state_path: str, collections_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, AiSys } {
+    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
+    let prompt = "You are Torlink Desktop's media assistant. Based on this user's local library and download history, suggest 5 movies or TV shows to download or watch next, plus 2-3 mood collections (for example Movie Night, Family, Short Films, Anime) with 3 titles each. Do not call tools and do not modify files. Reply ONLY with a JSON object with keys suggestions (array of objects with title string, year number, mediaType 'movie' or 'tv', reason short string) and collections (array of objects with name string and items array using the same item shape). No markdown fences.\n\nLibrary and history:\n${ctx}"
+    let reply = ai_bridge_call(cfg.clone(), prompt, 120000i32)?
+    let suggestions: Vec<AiSuggestion> = []
+    let collections: Vec<AiCollection> = []
+    let obj = ai_extract_json_object(reply.clone())
+    if !obj.is_empty() {
+        let raw: Vec<u8> = std.bytes.of_str(obj.clone())
+        let root = std.json.Cursor.new(raw)
+        let sc_opt = match (try root.get_field("suggestions")) { .Ok(.Some(v)) => Option<std.json.Cursor>.Some(v), _ => Option<std.json.Cursor>.None }
+        if sc_opt is .Some(sc) {
+            let parsed = ai_parse_suggestions_cursor(sc, 8u64)
+            for p in parsed { suggestions.push(p.clone()) }
+        }
+        let cc_opt = match (try root.get_field("collections")) { .Ok(.Some(v)) => Option<std.json.Cursor>.Some(v), _ => Option<std.json.Cursor>.None }
+        if cc_opt is .Some(cc) {
+            let ccur = cc
+            loop {
+                let cel = match (try ccur.next_elem()) {
+                    .Ok(.Some(v)) => v,
+                    _ => break,
+                }
+                let cname = ai_clean_field(ai_arg_str_opt(cel, "name"))
+                if cname.is_empty() { continue }
+                let items: Vec<AiSuggestion> = []
+                let ic_opt = match (try cel.get_field("items")) { .Ok(.Some(v)) => Option<std.json.Cursor>.Some(v), _ => Option<std.json.Cursor>.None }
+                if ic_opt is .Some(ic) {
+                    let parsed = ai_parse_suggestions_cursor(ic, 6u64)
+                    for p in parsed { items.push(p.clone()) }
+                }
+                if !items.is_empty() { collections.push(AiCollection { name: cname, items }) }
+                if collections.len() >= 5u64 { break }
+            }
+        }
+    }
+    if suggestions.is_empty() {
+        let arr = ai_extract_json_array(reply.clone())
+        if !arr.is_empty() {
+            let raw2: Vec<u8> = std.bytes.of_str(arr.clone())
+            let cur2 = std.json.Cursor.new(raw2)
+            let parsed = ai_parse_suggestions_cursor(cur2, 8u64)
+            for p in parsed { suggestions.push(p.clone()) }
+        }
+    }
+    if suggestions.is_empty() { return .Err("AI returned suggestions in an unexpected format.".clone()) }
     let tsv = ""
     for s in suggestions.clone() {
         tsv.push("${ai_clean_field(s.title.clone())}\t${s.year}\t${ai_clean_field(s.media_type.clone())}\t${ai_clean_field(s.reason.clone())}\n")
@@ -354,14 +467,65 @@ fn ai_task_daily_core(cfg: Config, ctx: str, suggestions_path: str, state_path: 
     if !ai_datetime_touch(suggestions_path.clone(), tsv) {
         return .Err("Could not save AI suggestions.".clone())
     }
+    let ctsv = ""
+    for col in collections.clone() {
+        for it in col.items.clone() {
+            ctsv.push("${ai_clean_field(col.name.clone())}\t${ai_clean_field(it.title.clone())}\t${it.year}\t${ai_clean_field(it.media_type.clone())}\t${ai_clean_field(it.reason.clone())}\n")
+        }
+    }
+    let _ = ai_datetime_touch(collections_path.clone(), ctsv)
     let _ = ai_datetime_touch(state_path, "${ai_now_secs()}".clone())
-    let out = "{\"ok\":true,\"count\":${suggestions.len()},\"suggestions\":${ai_suggestions_json(suggestions.clone())}}".clone()
+    let out = "{\"ok\":true,\"count\":${suggestions.len()},\"suggestions\":${ai_suggestions_json(suggestions.clone())},\"collections\":${ai_collections_json(collections.clone())}}".clone()
     .Ok(out)
 }
 
 pub fn ai_task_daily() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AiSys } {
     let cfg = load_config()
-    ai_task_daily_core(cfg, ai_library_context(), ai_suggestions_path(), ai_daily_state_path())
+    ai_task_daily_core(cfg, ai_library_context(), ai_suggestions_path(), ai_daily_state_path(), ai_collections_path())
+}
+
+pub fn ai_load_collections() -> Vec<AiCollection> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<AiCollection> = []
+    let text = match ai_read_opt(ai_collections_path()) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 5u64 { continue }
+        let cname = ai_clean_field(f[0u64].clone())
+        let title = ai_clean_field(f[1u64].clone())
+        if cname.is_empty() || title.is_empty() { continue }
+        let sug = AiSuggestion {
+            title,
+            year: parse_u64_loose(f[2u64].clone()),
+            media_type: if ai_lower(f[3u64].clone()) == "tv" { "tv".clone() } else { "movie".clone() },
+            reason: ai_clean_field(f[4u64].clone()),
+        }
+        let found = false
+        for i in 0..out.len() {
+            if out[i].name == cname {
+                out[i].items.push(sug.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            out.push(AiCollection { name: cname, items: [sug.clone()] })
+        }
+    }
+    out
+}
+
+fn ai_collections_json(list: Vec<AiCollection>) -> str {
+    let out = "["
+    for i in 0..list.len() {
+        if i > 0u64 { out.push(",") }
+        let c = list[i].clone()
+        out.push("{\"name\":${jstr(c.name.clone())},\"items\":${ai_suggestions_json(c.items.clone())}}")
+    }
+    out.push("]")
+    out
 }
 
 pub fn ai_task_ask(prompt: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
@@ -384,13 +548,28 @@ fn ai_arg_str_opt(c: std.json.Cursor, key: str) -> str {
     }
 }
 
+fn ai_file_name_of(path: str) -> str {
+    let (_, file) = local_split_path(path.clone())
+    file
+}
+
+fn ai_messy_media_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name.clone())
+    low.contains(".") || low.contains("_") || low.contains("1080p") || low.contains("720p") || low.contains("2160p")
+        || low.contains("x264") || low.contains("x265") || low.contains("bluray") || low.contains("web-dl") || low.contains("webrip")
+}
+
 fn ai_missing_meta(it: LocalItem) -> bool {
     it.poster.is_empty() && it.rating_text.is_empty() && it.genres.is_empty()
         && it.overview.is_empty() && it.runtime_ticks == 0u64
 }
 
-fn ai_task_metadata_core(cfg: Config, gaps: Vec<LocalItem>, metadata_path: str) -> Result<str, str> needs { std.sys.Fs, AiSys } {
+fn ai_task_metadata_core(cfg: Config, gaps: Vec<LocalItem>, metadata_path: str, tmdb_key: str, lang: str, meta_dir: str, data_dir: str, cover_dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, AiSys, http.Client } {
     if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
+    match (try std.sys.Fs.make_dir_all(cover_dir.clone())) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
     let list = ""
     for it in gaps.clone() {
         let base = clean_text(it.base_name.clone())
@@ -405,6 +584,8 @@ fn ai_task_metadata_core(cfg: Config, gaps: Vec<LocalItem>, metadata_path: str) 
     let cur = std.json.Cursor.new(raw)
     let tsv = ""
     let filled = 0u64
+    let poster_count = 0u64
+    let tmdb_hits = 0u64
     loop {
         let el = match (try cur.next_elem()) {
             .Ok(.Some(v)) => v,
@@ -426,18 +607,60 @@ fn ai_task_metadata_core(cfg: Config, gaps: Vec<LocalItem>, metadata_path: str) 
         let episode = match (try el.opt_u64("episode")) { .Ok(.Some(v)) => v, _ => 0u64 }
         let genres = ai_clean_field(ai_arg_str_opt(el, "genres"))
         let overview = ai_clean_field(ai_arg_str_opt(el, "overview"))
-        tsv.push("${id}\t${title}\t${year}\t${media_type}\t${series}\t${season}\t${episode}\t${genres}\t${overview}\n")
+        let poster = ""
+        let backdrop = ""
+        let out_title = title.clone()
+        let out_year = year
+        let out_genres = genres.clone()
+        let out_overview = overview.clone()
+        if !tmdb_key.is_empty() {
+            let lookup_mt = if media_type == "episode" { "tv".clone() } else { "movie".clone() }
+            let lookup_title = if media_type == "episode" && !series.is_empty() { series.clone() } else { title.clone() }
+            match serve_tmdb_enrich_one(id.clone(), lookup_mt.clone(), lookup_title.clone(), year, tmdb_key.clone(), lang.clone(), meta_dir.clone(), data_dir.clone()) {
+                .Some(m) => {
+                    tmdb_hits += 1u64
+                    if !m.poster.is_empty() { poster = m.poster.clone() }
+                    if !m.backdrop.is_empty() { backdrop = m.backdrop.clone() }
+                    if media_type == "movie" && !m.title.is_empty() { out_title = m.title.clone() }
+                    let my = parse_u64_loose(m.year.clone())
+                    if out_year == 0u64 && my > 0u64 { out_year = my }
+                    if out_genres.is_empty() && !m.genres.is_empty() { out_genres = m.genres.clone() }
+                    if out_overview.is_empty() && !m.overview.is_empty() { out_overview = m.overview.clone() }
+                }
+                .None => (),
+            }
+        }
+        if poster.is_empty() {
+            let cover = "${cover_dir}\\${id}.bmp".clone()
+            let cover_title = if media_type == "episode" && !series.is_empty() { series.clone() } else { out_title.clone() }
+            let cover_sub = if media_type == "episode" {
+                "S${season}E${episode} - ${out_title}".clone()
+            } else if out_year > 0u64 {
+                "${out_year}".clone()
+            } else {
+                "AI tagged".clone()
+            }
+            let cb: Vec<u8> = std.bytes.of_str(cover.clone())
+            let tb: Vec<u8> = std.bytes.of_str(cover_title.clone())
+            let sb: Vec<u8> = std.bytes.of_str(cover_sub.clone())
+            let hue: i32 = (filled % 5u64).to_i64().to_i32()
+            if AiSys.generate_cover(cb.view_of(), tb.view_of(), sb.view_of(), hue) == 1 {
+                poster = cover
+            }
+        }
+        if !poster.is_empty() { poster_count += 1u64 }
+        tsv.push("${id}\t${ai_clean_field(out_title.clone())}\t${out_year}\t${media_type}\t${series}\t${season}\t${episode}\t${ai_clean_field(out_genres.clone())}\t${ai_clean_field(out_overview.clone())}\t${ai_clean_field(poster.clone())}\t${ai_clean_field(backdrop.clone())}\n")
         filled += 1u64
     }
     if filled == 0u64 { return .Err("AI returned no usable metadata rows.".clone()) }
     if !ai_datetime_touch(metadata_path.clone(), tsv) {
         return .Err("Could not save AI metadata suggestions.".clone())
     }
-    let out = "{\"ok\":true,\"missing\":${gaps.len()},\"filled\":${filled},\"metadataFile\":${jstr(metadata_path.clone())}}".clone()
+    let out = "{\"ok\":true,\"missing\":${gaps.len()},\"filled\":${filled},\"posters\":${poster_count},\"tmdbMatches\":${tmdb_hits},\"metadataFile\":${jstr(metadata_path.clone())}}".clone()
     .Ok(out)
 }
 
-pub fn ai_task_metadata() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
+pub fn ai_task_metadata() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, SecretSys, AiSys, http.Client } {
     let cfg = load_config()
     let items = load_local_library()
     let gaps: Vec<LocalItem> = []
@@ -445,17 +668,19 @@ pub fn ai_task_metadata() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, A
         if ai_missing_meta(it.clone()) && gaps.len() < 20u64 { gaps.push(it.clone()) }
     }
     if gaps.is_empty() {
-        let out = "{\"ok\":true,\"missing\":0,\"filled\":0,\"message\":\"No missing metadata found in the Local Library.\"}".clone()
+        let out = "{\"ok\":true,\"missing\":0,\"filled\":0,\"posters\":0,\"message\":\"No missing metadata found in the Local Library.\"}".clone()
         return .Ok(out)
     }
-    ai_task_metadata_core(cfg, gaps, ai_metadata_path())
+    let sdata = load_stream_data()
+    ai_task_metadata_core(cfg, gaps, ai_metadata_path(), sdata.api_key.clone(), sdata.lang.clone(), meta_cache_dir(), data_dir(), ai_covers_dir())
 }
 
 fn ai_task_organize_core(cfg: Config, candidates: Vec<LocalItem>, plan_path: str) -> Result<str, str> needs { std.sys.Fs, AiSys } {
     if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
     let list = ""
     for it in candidates.clone() {
-        list.push("{\"source\":\"${ai_clean_field(it.path.clone())}\",\"fileName\":\"${ai_clean_field(it.base_name.clone())}\",\"kind\":\"${it.kind}\",\"ext\":\"${ai_clean_field(it.container.clone())}\",\"title\":\"${ai_clean_field(it.title.clone())}\",\"year\":${it.year},\"season\":${it.season},\"episode\":${it.episode}}\n")
+        let fname = ai_file_name_of(it.path.clone())
+        list.push("{\"source\":\"${ai_clean_field(it.path.clone())}\",\"fileName\":\"${ai_clean_field(fname)}\",\"kind\":\"${it.kind}\",\"ext\":\"${ai_clean_field(it.container.clone())}\",\"title\":\"${ai_clean_field(it.title.clone())}\",\"year\":${it.year},\"season\":${it.season},\"episode\":${it.episode}}\n")
     }
     let prompt = "You are Torlink Desktop's media organizer planner. For each media file propose a clean library folder path and canonical metadata, without touching files. Do not call tools. Reply ONLY with a JSON array of objects with keys source (exact source string), title (string), year (number), mediaType ('movie' or 'episode'), seriesName (string), season (number), episode (number), episodeTitle (string), suggestedRelativePath (string like 'Movies/Title (Year)/Title (Year).mp4' or 'TV Shows/Show (Year)/Season 01/Show - S01E01 - Episode.mkv'). No markdown fences.\n\nFiles:\n${list}"
     let reply = ai_bridge_call(cfg.clone(), prompt, 120000i32)?
@@ -498,7 +723,8 @@ pub fn ai_task_organize() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, A
     let candidates: Vec<LocalItem> = []
     for it in items {
         if it.kind != "movie" && it.kind != "episode" { continue }
-        let messy = it.base_name.contains(".") || it.year == 0u64 || ai_missing_meta(it.clone())
+        let fname = ai_file_name_of(it.path.clone())
+        let messy = ai_messy_media_name(fname.clone()) || it.year == 0u64 || ai_missing_meta(it.clone())
         if messy && candidates.len() < 15u64 { candidates.push(it.clone()) }
     }
     if candidates.is_empty() {
@@ -506,6 +732,386 @@ pub fn ai_task_organize() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, A
         return .Ok(out)
     }
     ai_task_organize_core(cfg, candidates, ai_organize_plan_path())
+}
+
+fn ai_strip_fences(text: str) -> str {
+    let t = text.trim().clone()
+    if !t.starts_with("```") { return t }
+    let lines = t.lines()
+    let out = ""
+    for i in 0..lines.len() {
+        if i == 0u64 && lines[i].trim().starts_with("```") { continue }
+        if i + 1u64 == lines.len() && lines[i].trim().starts_with("```") { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(lines[i].clone())
+    }
+    out.trim().clone()
+}
+
+fn ai_task_translate_subs_core(cfg: Config, source_path: str, out_path: str) -> Result<str, str> needs { std.sys.Fs, AiSys } {
+    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
+    let src = match ai_read_opt(source_path.clone()) {
+        .Some(t) => t,
+        .None => return .Err("Subtitle file not found.".clone()),
+    }
+    if src.trim().is_empty() { return .Err("Subtitle file is empty.".clone()) }
+    if src.len() > 22000u64 { return .Err("Subtitle file is too large for AI translation (max 22 KB).".clone()) }
+    let prompt = "Translate this subtitle file into English. Keep the exact timestamps and subtitle numbering; preserve line breaks and output ONLY the translated subtitle file, no markdown fences, no commentary.\n\n${src}"
+    let reply = ai_bridge_call(cfg.clone(), prompt, 180000i32)?
+    let out = ai_strip_fences(reply.clone())
+    if !out.contains("-->") { return .Err("AI returned an invalid subtitle file.".clone()) }
+    let _ = ai_datetime_touch(out_path.clone(), out)
+    let res = "{\"ok\":true,\"outPath\":${jstr(out_path.clone())},\"sourcePath\":${jstr(source_path.clone())}}".clone()
+    .Ok(res)
+}
+
+pub fn ai_translate_subs_for(item_id: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
+    let items = load_local_library()
+    let it = match local_item_by_id(items, item_id.clone()) {
+        .Some(v) => v,
+        .None => return .Err("Library item not found: ${item_id}"),
+    }
+    let target = match local_translate_target(it.clone()) {
+        .Some(v) => v,
+        .None => return .Err("No non-English SRT/VTT sidecar subtitle found for this item.".clone()),
+    }
+    ai_task_translate_subs_core(load_config(), target.0, target.1)
+}
+
+pub fn ai_make_translate_req() -> Option<AiReq> needs { std.sys.Env, std.sys.Fs } {
+    let items = load_local_library()
+    for it in items {
+        match local_translate_target(it.clone()) {
+            .Some(t) => return .Some(AiReq.TranslateSubs { cfg: load_config(), source_path: t.0, out_path: t.1 }),
+            .None => (),
+        }
+    }
+    .None
+}
+
+pub fn ai_build_assistant_context() -> str needs { std.sys.Env, std.sys.Fs } {
+    let lines = "Local Library:\n".clone()
+    let items = load_local_library()
+    let n = if items.len() < 80u64 { items.len() } else { 80u64 }
+    for i in 0..n {
+        let it = items[i].clone()
+        let prog = it.progress_ticks / 10_000_000u64
+        let mins = if it.runtime_ticks > 0u64 { it.runtime_ticks / 600_000_000u64 } else { 0u64 }
+        let label = if it.kind == "episode" { "${it.series_name} S${it.season}E${it.episode} ${it.name}".clone() } else { it.title.clone() }
+        lines.push("- [${it.id}] ${it.kind}: ${ai_clean_field(label)} (${it.year}) genres:${ai_clean_field(it.genres.clone())} runtimeMin:${mins} progressSec:${prog} played:${it.played} subs:${it.subs.len()}\n")
+    }
+    if items.is_empty() { lines.push("- (empty library)\n") }
+    let unfinished = 0u64
+    for it in items.clone() { if !it.played && it.progress_ticks > 0u64 { unfinished += 1u64 } }
+    let gaps = local_series_gaps(items.clone())
+    lines.push("Unfinished in-progress items: ${unfinished}; series gaps: ${gaps.len()}\n")
+    let hist = load_history()
+    let hn = if hist.len() < 30u64 { hist.len() } else { 30u64 }
+    if hn > 0u64 {
+        lines.push("Download history:\n")
+        for i in 0..hn { lines.push("- ${ai_clean_field(hist[i].name.clone())}\n") }
+    }
+    let dl = load_downloads()
+    if !dl.is_empty() {
+        lines.push("Active downloads:\n")
+        for i in 0..dl.len() {
+            if i >= 15u64 { break }
+            lines.push("- ${ai_clean_field(dl[i].name.clone())} status:${ai_dl_status_label(dl[i].status)}\n")
+        }
+    }
+    let dups = local_find_duplicates(items.clone())
+    lines.push("Duplicate groups: ${dups.len()}\n")
+    lines
+}
+
+fn ai_task_assistant_core(cfg: Config, prompt: str, context: str) -> Result<str, str> needs { AiSys } {
+    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
+    let p = prompt.trim().clone()
+    if p.is_empty() { return .Err("Prompt is required.".clone()) }
+    let full = "You are Torlink Desktop's local media assistant. Answer the user's question concisely using the library/download context. You cannot modify files or control the app. If the question is about what is unfinished or missing, use the context.\n\nContext:\n${context}\n\nUser question: ${p}"
+    let reply = ai_bridge_call(cfg.clone(), full, 120000i32)?
+    let out = "{\"ok\":true,\"reply\":${jstr(reply.trim().clone())}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_task_assistant(prompt: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
+    let res = ai_task_assistant_core(load_config(), prompt, ai_build_assistant_context())?
+    let path = ai_last_answer_path()
+    let _ = ai_datetime_touch(path, res.clone())
+    .Ok(res)
+}
+
+pub fn ai_make_assistant_req(prompt: str) -> AiReq needs { std.sys.Env, std.sys.Fs } {
+    AiReq.Assistant { cfg: load_config(), prompt: prompt.clone(), context: ai_build_assistant_context(), answer_path: ai_last_answer_path() }
+}
+
+fn ai_task_expand_query_core(cfg: Config, query: str) -> Result<Vec<str>, str> needs { AiSys } {
+    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
+    let q = query.trim().clone()
+    if q.is_empty() { return .Err("Search query is required.".clone()) }
+    let prompt = "You are Torlink Desktop's torrent search assistant. Expand this request into 4 concise torrent search queries (variations with resolution, codec, year, release terms where relevant). Do not call tools. Reply ONLY with a JSON array of strings, no markdown fences.\n\nRequest: ${q}"
+    let reply = ai_bridge_call(cfg.clone(), prompt, 60000i32)?
+    let arr = ai_extract_json_array(reply.clone())
+    let out: Vec<str> = []
+    if !arr.is_empty() {
+        let raw: Vec<u8> = std.bytes.of_str(arr.clone())
+        let cur = std.json.Cursor.new(raw)
+        loop {
+            let el = match (try cur.next_elem()) {
+                .Ok(.Some(v)) => v,
+                _ => break,
+            }
+            match (try el.as_str()) {
+                .Ok(s) => {
+                    let clean = ai_clean_field(s)
+                    if !clean.is_empty() && !out.contains(clean.clone()) { out.push(clean) }
+                }
+                .Err(_) => (),
+            }
+            if out.len() >= 6u64 { break }
+        }
+    }
+    if out.is_empty() {
+        let lines = reply.lines()
+        for line in lines {
+            let clean = ai_clean_field(line.trim().replace("- ", "").clone())
+            if !clean.is_empty() && !clean.starts_with("[") && !clean.starts_with("{") && !out.contains(clean.clone()) {
+                out.push(clean)
+            }
+            if out.len() >= 4u64 { break }
+        }
+    }
+    if out.is_empty() { return .Err("AI returned no search variants.".clone()) }
+    .Ok(out)
+}
+
+pub fn ai_task_expand_query(query: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
+    let variants = ai_task_expand_query_core(load_config(), query.clone())?
+    let out = "{\"ok\":true,\"query\":${jstr(query.clone())},\"variants\":["
+    for i in 0..variants.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(jstr(variants[i].clone()))
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
+pub fn ai_make_expand_req(query: str) -> AiReq needs { std.sys.Env, std.sys.Fs } {
+    AiReq.ExpandQuery { cfg: load_config(), query: query.clone() }
+}
+
+pub fn ai_triage_context() -> str needs { std.sys.Env, std.sys.Fs } {
+    let lines = ""
+    let dl = load_downloads()
+    for i in 0..dl.len() {
+        let d = dl[i].clone()
+        let pct = if d.total_bytes > 0u64 { (d.done_bytes * 100u64) / d.total_bytes } else { 0u64 }
+        lines.push("{\"id\":\"${d.id}\",\"name\":\"${ai_clean_field(d.name.clone())}\",\"status\":\"${ai_dl_status_label(d.status)}\",\"progressPercent\":${pct},\"totalBytes\":${d.total_bytes}}\n")
+    }
+    if lines.is_empty() { lines.push("{\"id\":\"none\",\"name\":\"(no active downloads)\"}\n") }
+    lines
+}
+
+fn ai_task_triage_core(cfg: Config, context: str, plan_path: str) -> Result<str, str> needs { std.sys.Fs, AiSys } {
+    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
+    let prompt = "You are Torlink Desktop's download triage assistant. Classify each download and decide what to keep, what low-priority item to pause, and the best watch order. Do not call tools. Reply ONLY with a JSON array of objects with keys id (exact id), name (string), tag ('movie','tv','anime','game','other'), priority ('high','normal','low'), action ('keep' or 'pause'), watchOrder (number starting at 1), reason (short string). No markdown fences.\n\nDownloads:\n${context}"
+    let reply = ai_bridge_call(cfg.clone(), prompt, 90000i32)?
+    let arr = ai_extract_json_array(reply.clone())
+    if arr.is_empty() { return .Err("AI returned triage in an unexpected format.".clone()) }
+    let raw: Vec<u8> = std.bytes.of_str(arr.clone())
+    let cur = std.json.Cursor.new(raw)
+    let tsv = ""
+    let count = 0u64
+    let pauses = 0u64
+    loop {
+        let el = match (try cur.next_elem()) {
+            .Ok(.Some(v)) => v,
+            _ => break,
+        }
+        let id = ai_clean_field(ai_arg_str_opt(el, "id"))
+        if id.is_empty() || id == "none" { continue }
+        let name = ai_clean_field(ai_arg_str_opt(el, "name"))
+        let tag = ai_lower(ai_clean_field(ai_arg_str_opt(el, "tag")))
+        let priority = ai_lower(ai_clean_field(ai_arg_str_opt(el, "priority")))
+        let action = ai_lower(ai_clean_field(ai_arg_str_opt(el, "action")))
+        if action != "pause" { action = "keep".clone() }
+        if action == "pause" { pauses += 1u64 }
+        let order = match (try el.opt_u64("watchOrder")) { .Ok(.Some(v)) => v, _ => 0u64 }
+        let reason = ai_clean_field(ai_arg_str_opt(el, "reason"))
+        tsv.push("${id}\t${name}\t${tag}\t${priority}\t${action}\t${order}\t${reason}\n")
+        count += 1u64
+    }
+    if count == 0u64 { return .Err("AI returned no usable triage rows.".clone()) }
+    let _ = ai_datetime_touch(plan_path.clone(), tsv)
+    let out = "{\"ok\":true,\"count\":${count},\"pauseSuggested\":${pauses},\"planFile\":${jstr(plan_path.clone())}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_task_triage() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
+    ai_task_triage_core(load_config(), ai_triage_context(), ai_triage_path())
+}
+
+pub fn ai_make_triage_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
+    AiReq.Triage { cfg: load_config(), context: ai_triage_context(), plan_path: ai_triage_path() }
+}
+
+pub fn ai_load_triage() -> Vec<AiTriageRow> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<AiTriageRow> = []
+    let text = match ai_read_opt(ai_triage_path()) { .Some(t) => t, .None => return out }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 7u64 { continue }
+        out.push(AiTriageRow {
+            id: f[0u64].clone(),
+            name: f[1u64].clone(),
+            tag: f[2u64].clone(),
+            priority: f[3u64].clone(),
+            action: f[4u64].clone(),
+            watch_order: parse_u64_loose(f[5u64].clone()),
+            reason: f[6u64].clone(),
+        })
+    }
+    out
+}
+
+pub fn ai_triage_json(rows: Vec<AiTriageRow>) -> str {
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        let r = rows[i].clone()
+        out.push("{\"id\":${jstr(r.id.clone())},\"name\":${jstr(r.name.clone())},\"tag\":${jstr(r.tag.clone())},\"priority\":${jstr(r.priority.clone())},\"action\":${jstr(r.action.clone())},\"watchOrder\":${r.watch_order},\"reason\":${jstr(r.reason.clone())}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn ai_apply_triage_plan() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, CliSys } {
+    let rows = ai_load_triage()
+    if rows.is_empty() { return .Err("No AI download triage plan found. Run ai triage first.".clone()) }
+    let gui = CliSys.ui_running() != 0
+    let paused = 0u64
+    let downloads = load_downloads()
+    for r in rows {
+        if r.action != "pause" { continue }
+        let mut_found = false
+        for i in 0..downloads.len() {
+            if downloads[i].id == r.id { mut_found = true; break }
+        }
+        if !mut_found { continue }
+        if gui {
+            if ai_queue_command("download_pause\t${r.id.clone()}") { paused += 1u64 }
+        } else {
+            for i in 0..downloads.len() {
+                if downloads[i].id == r.id {
+                    downloads[i].status = DL_PAUSED
+                    downloads[i].speed = 0u64
+                    downloads[i].eta = 0u64
+                    paused += 1u64
+                }
+            }
+        }
+    }
+    if !gui { let _ = save_downloads(downloads.clone()) }
+    let out = "{\"ok\":true,\"paused\":${paused},\"queued\":${if gui { "true" } else { "false" }}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_triage_result() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let rows = ai_load_triage()
+    let out = "{\"ok\":true,\"count\":${rows.len()},\"items\":${ai_triage_json(rows)}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_digest_due() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let last = match ai_read_opt(ai_digest_state_path()) {
+        .Some(t) => parse_u64_loose(t.trim().clone()),
+        .None => 0u64,
+    }
+    if last == 0u64 { return true }
+    ai_now_secs() >= last + 86_400u64
+}
+
+pub fn ai_digest_context() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let items = load_local_library()
+    let hist = load_history()
+    let dl = load_downloads()
+    let sugs = ai_load_suggestions()
+    let cols = ai_load_collections()
+    let now = ai_now_secs()
+    let completed_24h = 0u64
+    let completed_names = ""
+    for h in hist.clone() {
+        if h.completed_at > 0u64 && now >= h.completed_at && now - h.completed_at <= 86_400u64 {
+            completed_24h += 1u64
+            if completed_names.len() < 160u64 { completed_names.push("${ai_clean_field(h.name.clone())}; ") }
+        }
+    }
+    let failed = 0u64
+    let failed_names = ""
+    for d in dl.clone() {
+        if d.status == DL_FAILED { failed += 1u64; if failed_names.len() < 120u64 { failed_names.push("${ai_clean_field(d.name.clone())}; ") } }
+    }
+    let missing_subs = 0u64
+    let unfinished = 0u64
+    let total_bytes = 0u64
+    for it in items.clone() {
+        total_bytes += it.size
+        if !it.played && it.progress_ticks > 0u64 { unfinished += 1u64 }
+        if it.subs.len() == 0u64 { missing_subs += 1u64 }
+    }
+    let gaps = local_series_gaps(items.clone())
+    let dups = local_find_duplicates(items.clone())
+    let gb = total_bytes / 1_000_000_000u64
+    let out = "Library items: ${items.len()} (${gb} GB), unfinished: ${unfinished}, series gaps: ${gaps.len()}, duplicate groups: ${dups.len()}, items missing subtitles: ${missing_subs}. Completed downloads in last 24h: ${completed_24h} (${completed_names}). Failed downloads: ${failed} (${failed_names}). AI picks: ${sugs.len()}, mood collections: ${cols.len()}.".clone()
+    out
+}
+
+fn ai_task_digest_core(cfg: Config, context: str, digest_path: str, state_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, AiSys } {
+    let digest = if cfg.ai_provider.trim().is_empty() {
+        context.clone()
+    } else {
+        let prompt = "You are Torlink Desktop's daily media digest writer. Write a concise 2-4 sentence friendly digest from these stats. Mention new AI picks, completed downloads, missing subtitles, storage or failed downloads when relevant. Do not call tools. Reply with plain text only.\n\n${context}"
+        match ai_bridge_call(cfg.clone(), prompt, 60000i32) {
+            .Ok(text) => text.trim().clone(),
+            .Err(_) => context.clone(),
+        }
+    }
+    let _ = ai_datetime_touch(digest_path.clone(), digest.clone())
+    let _ = ai_datetime_touch(state_path, "${ai_now_secs()}".clone())
+    let out = "{\"ok\":true,\"digest\":${jstr(digest.clone())}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_task_digest() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AiSys } {
+    ai_task_digest_core(load_config(), ai_digest_context(), ai_digest_path(), ai_digest_state_path())
+}
+
+pub fn ai_make_digest_req() -> AiReq needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    AiReq.Digest { cfg: load_config(), context: ai_digest_context(), digest_path: ai_digest_path(), state_path: ai_digest_state_path() }
+}
+
+pub fn ai_collections_result() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let cols = ai_load_collections()
+    let out = "{\"ok\":true,\"count\":${cols.len()},\"collections\":${ai_collections_json(cols)}}".clone()
+    .Ok(out)
+}
+
+fn ai_json_reply(text: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(text.clone())
+    let c = std.json.Cursor.new(raw)
+    match (try c.opt_str("reply")) {
+        .Ok(.Some(v)) => v,
+        _ => text.trim().clone(),
+    }
+}
+
+fn ai_json_digest(text: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(text.clone())
+    let c = std.json.Cursor.new(raw)
+    match (try c.opt_str("digest")) {
+        .Ok(.Some(v)) => v,
+        _ => text.trim().clone(),
+    }
 }
 
 pub fn ai_default_openai_model() -> str needs { std.sys.Env, std.sys.Fs } {
@@ -536,7 +1142,8 @@ pub fn ai_default_openai_model() -> str needs { std.sys.Env, std.sys.Fs } {
 pub fn ai_suggestions_result(refresh: bool) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AiSys } {
     if refresh { return ai_task_daily() }
     let list = ai_load_suggestions()
-    let out = "{\"ok\":true,\"count\":${list.len()},\"suggestions\":${ai_suggestions_json(list)}}".clone()
+    let cols = ai_load_collections()
+    let out = "{\"ok\":true,\"count\":${list.len()},\"suggestions\":${ai_suggestions_json(list)},\"collections\":${ai_collections_json(cols)}}".clone()
     .Ok(out)
 }
 
@@ -575,17 +1182,18 @@ pub fn ai_make_models_req(provider: str, hermes_provider: str) -> AiReq needs { 
 }
 
 pub fn ai_make_daily_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
-    AiReq.Daily { cfg: load_config(), context: ai_library_context(), suggestions_path: ai_suggestions_path(), state_path: ai_daily_state_path() }
+    AiReq.Daily { cfg: load_config(), context: ai_library_context(), suggestions_path: ai_suggestions_path(), state_path: ai_daily_state_path(), collections_path: ai_collections_path() }
 }
 
-pub fn ai_make_metadata_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
+pub fn ai_make_metadata_req() -> AiReq needs { std.sys.Env, std.sys.Fs, SecretSys } {
     let cfg = load_config()
     let items = load_local_library()
     let gaps: Vec<LocalItem> = []
     for it in items {
         if ai_missing_meta(it.clone()) && gaps.len() < 20u64 { gaps.push(it.clone()) }
     }
-    AiReq.Metadata { cfg, gaps, metadata_path: ai_metadata_path() }
+    let sdata = load_stream_data()
+    AiReq.Metadata { cfg, gaps, metadata_path: ai_metadata_path(), tmdb_key: sdata.api_key.clone(), lang: sdata.lang.clone(), meta_dir: meta_cache_dir(), data_dir: data_dir(), cover_dir: ai_covers_dir() }
 }
 
 pub fn ai_make_organize_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
@@ -594,7 +1202,8 @@ pub fn ai_make_organize_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
     let candidates: Vec<LocalItem> = []
     for it in items {
         if it.kind != "movie" && it.kind != "episode" { continue }
-        let messy = it.base_name.contains(".") || it.year == 0u64 || ai_missing_meta(it.clone())
+        let fname = ai_file_name_of(it.path.clone())
+        let messy = ai_messy_media_name(fname.clone()) || it.year == 0u64 || ai_missing_meta(it.clone())
         if messy && candidates.len() < 15u64 { candidates.push(it.clone()) }
     }
     AiReq.Organize { cfg, candidates, plan_path: ai_organize_plan_path() }
@@ -725,7 +1334,7 @@ pub fn ai_list_models(provider: str, hermes_provider: str, hermes_cache_path: st
     .Err("Choose a provider first.".clone())
 }
 
-pub fn ai_worker(reqs: std.sync.Channel<AiReq>, move evts: std.sync.Sink<AppEvent>) needs { std.sys.Fs, std.sys.Clock, AiSys } {
+pub fn ai_worker(reqs: std.sync.Channel<AiReq>, move evts: std.sync.Sink<AppEvent>) needs { std.sys.Fs, std.sys.Clock, AiSys, http.Client } {
     defer std.sync.Sink.release(move evts)
     let running = true
     while running {
@@ -741,21 +1350,58 @@ pub fn ai_worker(reqs: std.sync.Channel<AiReq>, move evts: std.sync.Sink<AppEven
                     .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_TEST, ok: false, text: "".clone(), error }) }
                 }
             }
-            AiReq.Daily { cfg, context, suggestions_path, state_path } => {
-                match ai_task_daily_core(cfg, context, suggestions_path, state_path) {
+            AiReq.Daily { cfg, context, suggestions_path, state_path, collections_path } => {
+                match ai_task_daily_core(cfg, context, suggestions_path, state_path, collections_path) {
                     .Ok(text) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_DAILY, ok: true, text, error: "".clone() }) }
                     .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_DAILY, ok: false, text: "".clone(), error }) }
                 }
             }
-            AiReq.Metadata { cfg, gaps, metadata_path } => {
+            AiReq.Metadata { cfg, gaps, metadata_path, tmdb_key, lang, meta_dir, data_dir, cover_dir } => {
                 if gaps.is_empty() {
                     let text = "{\"ok\":true,\"missing\":0,\"filled\":0,\"message\":\"No missing metadata found in the Local Library.\"}".clone()
                     let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_METADATA, ok: true, text, error: "".clone() })
                 } else {
-                    match ai_task_metadata_core(cfg, gaps, metadata_path) {
+                    match ai_task_metadata_core(cfg, gaps, metadata_path, tmdb_key, lang, meta_dir, data_dir, cover_dir) {
                         .Ok(text) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_METADATA, ok: true, text, error: "".clone() }) }
                         .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_METADATA, ok: false, text: "".clone(), error }) }
                     }
+                }
+            }
+            AiReq.TranslateSubs { cfg, source_path, out_path } => {
+                match ai_task_translate_subs_core(cfg, source_path, out_path) {
+                    .Ok(text) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_SUBS, ok: true, text, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_SUBS, ok: false, text: "".clone(), error }) }
+                }
+            }
+            AiReq.Assistant { cfg, prompt, context, answer_path } => {
+                match ai_task_assistant_core(cfg, prompt, context) {
+                    .Ok(text) => {
+                        let _ = ai_datetime_touch(answer_path, text.clone())
+                        let reply = ai_json_reply(text)
+                        let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_ASSISTANT, ok: true, text: reply, error: "".clone() })
+                    }
+                    .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_ASSISTANT, ok: false, text: "".clone(), error }) }
+                }
+            }
+            AiReq.ExpandQuery { cfg, query } => {
+                match ai_task_expand_query_core(cfg, query) {
+                    .Ok(variants) => { let _ = evts.send(AppEvent.AiSearchVariants { ok: true, queries: variants, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.AiSearchVariants { ok: false, queries: [], error }) }
+                }
+            }
+            AiReq.Triage { cfg, context, plan_path } => {
+                match ai_task_triage_core(cfg, context, plan_path) {
+                    .Ok(text) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_TRIAGE, ok: true, text, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_TRIAGE, ok: false, text: "".clone(), error }) }
+                }
+            }
+            AiReq.Digest { cfg, context, digest_path, state_path } => {
+                match ai_task_digest_core(cfg, context, digest_path, state_path) {
+                    .Ok(text) => {
+                        let digest = ai_json_digest(text)
+                        let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_DIGEST, ok: true, text: digest, error: "".clone() })
+                    }
+                    .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_DIGEST, ok: false, text: "".clone(), error }) }
                 }
             }
             AiReq.Models { provider, hermes_provider, hermes_cache_path } => {

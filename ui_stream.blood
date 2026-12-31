@@ -447,39 +447,81 @@ fn draw_stream_row(s: AppState, title: str, sub: str, symbol: str, items: Vec<St
     }
 }
 
+fn ai_pick_card(sug: AiSuggestion, idx: u64, key_prefix: str, tone: ui.Color, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hover()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        hover_border: .Some(tone.scale_alpha(0.55)),
+        radius: 11.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+        animate: true,
+    })
+    v.col("${key_prefix}_${idx}", ui.Box { w: .Fixed { pt: 196.0 }, h: .Hug, gap: 4.0, style: st }) { mut v =>
+        v.row("${key_prefix}_top_${idx}", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+            let yr = if sug.year > 0u64 { " (${sug.year})".clone() } else { "".clone() }
+            v.text("t", truncate("${sug.title}${yr}", 24u64), ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
+            v.space()
+            if sug.media_type == "tv" { icon_pill(mut v, "k", "display", "TV", c_accent2(), 8.5) }
+            else { icon_pill(mut v, "k", "video.fill", "Movie", c_good(), 8.5) }
+        }
+        let reason = if sug.reason.is_empty() { "Recommended by AI".clone() } else { sug.reason.clone() }
+        v.text("r", truncate(reason, 62u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+        v.spacer("sp", .Fill, .Fixed { pt: 2.0 })
+        action_button(mut v, "${key_prefix}_btn_${idx}", "magnifyingglass", "Find torrent", .Hug, 26.0, 3u64, .AiSuggestionTorrents(idx))
+    }
+}
+
 fn draw_ai_picks(s: AppState, mut v: ui.View<Msg>) {
-    if s.ai_suggestions.len() == 0u64 { return }
-    let n = if s.ai_suggestions.len() < 4u64 { s.ai_suggestions.len() } else { 4u64 }
-    stream_section_title(mut v, "ai_picks_title", "sparkles", "AI picks for you".clone(), "Daily suggestions from your AI subscription".clone())
-    v.row("ai_picks_row", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
-        for i in 0..n {
-            let sug = s.ai_suggestions[i].clone()
-            let st = v.style(ui.Style {
-                bg: .Some(c_card()),
-                hover_bg: .Some(c_card_hover()),
-                border_w: 1.0,
-                border: .Some(c_border()),
-                hover_border: .Some(c_accent2().scale_alpha(0.55)),
-                radius: 11.0,
-                pad: ui.Insets.xy(10.0, 8.0),
-                animate: true,
-            })
-            v.col("ai_pick_${i}", ui.Box { w: .Fixed { pt: 196.0 }, h: .Hug, gap: 4.0, style: st }) { mut v =>
-                v.row("ai_pick_top_${i}", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                    let yr = if sug.year > 0u64 { " (${sug.year})".clone() } else { "".clone() }
-                    v.text("t", truncate("${sug.title}${yr}", 24u64), ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
-                    v.space()
-                    if sug.media_type == "tv" { icon_pill(mut v, "k", "display", "TV", c_accent2(), 8.5) }
-                    else { icon_pill(mut v, "k", "video.fill", "Movie", c_good(), 8.5) }
-                }
-                let reason = if sug.reason.is_empty() { "Recommended by AI".clone() } else { sug.reason.clone() }
-                v.text("r", truncate(reason, 62u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
-                v.spacer("sp", .Fill, .Fixed { pt: 2.0 })
-                action_button(mut v, "ai_pick_btn_${i}", "magnifyingglass", "Find torrent", .Hug, 26.0, 3u64, .AiSuggestionTorrents(i))
+    if s.ai_suggestions.len() > 0u64 {
+        let n = if s.ai_suggestions.len() < 4u64 { s.ai_suggestions.len() } else { 4u64 }
+        stream_section_title(mut v, "ai_picks_title", "sparkles", "AI picks for you".clone(), "Daily suggestions from your AI subscription".clone())
+        v.row("ai_picks_row", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            for i in 0..n {
+                ai_pick_card(s.ai_suggestions[i].clone(), i, "ai_pick".clone(), c_accent2(), mut v)
             }
         }
+        v.spacer("ai_picks_gap", .Fill, .Fixed { pt: 4.0 })
     }
-    v.spacer("ai_picks_gap", .Fill, .Fixed { pt: 4.0 })
+    if s.ai_collections.len() > 0u64 {
+        let cn = if s.ai_collections.len() < 2u64 { s.ai_collections.len() } else { 2u64 }
+        for ci in 0..cn {
+            let col = s.ai_collections[ci].clone()
+            if col.items.len() == 0u64 { continue }
+            let item_n = if col.items.len() < 4u64 { col.items.len() } else { 4u64 }
+            stream_section_title(mut v, "ai_col_${ci}_title", "sparkles", col.name.clone(), "AI mood collection".clone())
+            v.row("ai_col_${ci}_row", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                for i in 0..item_n {
+                    let sug = col.items[i].clone()
+                    let st = v.style(ui.Style {
+                        bg: .Some(c_card()),
+                        hover_bg: .Some(c_card_hover()),
+                        border_w: 1.0,
+                        border: .Some(c_border()),
+                        hover_border: .Some(c_accent2().scale_alpha(0.55)),
+                        radius: 11.0,
+                        pad: ui.Insets.xy(10.0, 8.0),
+                        animate: true,
+                    })
+                    v.col("ai_col_${ci}_${i}", ui.Box { w: .Fixed { pt: 196.0 }, h: .Hug, gap: 4.0, style: st }) { mut v =>
+                        v.row("ai_col_${ci}_top_${i}", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                            let yr = if sug.year > 0u64 { " (${sug.year})".clone() } else { "".clone() }
+                            v.text("t", truncate("${sug.title}${yr}", 24u64), ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
+                            v.space()
+                            if sug.media_type == "tv" { icon_pill(mut v, "k", "display", "TV", c_accent2(), 8.5) }
+                            else { icon_pill(mut v, "k", "video.fill", "Movie", c_good(), 8.5) }
+                        }
+                        let reason = if sug.reason.is_empty() { "Mood: ${col.name}".clone() } else { sug.reason.clone() }
+                        v.text("r", truncate(reason, 62u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                        v.spacer("sp", .Fill, .Fixed { pt: 2.0 })
+                        action_button(mut v, "ai_col_${ci}_btn_${i}", "magnifyingglass", "Find torrent", .Hug, 26.0, 3u64, .TorrentSearchFor(if sug.year > 0u64 { "${sug.title} ${sug.year}".clone() } else { sug.title.clone() }))
+                    }
+                }
+            }
+            v.spacer("ai_col_${ci}_gap", .Fill, .Fixed { pt: 4.0 })
+        }
+    }
 }
 
 fn draw_stream_home(s: AppState, mut v: ui.View<Msg>) {
@@ -721,6 +763,41 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
         }
         v.scroll("ll_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
             draw_ai_picks(s, mut v)
+            if s.local_items.len() > 0u64 {
+                let dups = local_find_duplicates(s.local_items.clone())
+                let gaps = local_series_gaps(s.local_items.clone())
+                if dups.len() > 0u64 || gaps.len() > 0u64 {
+                    let health_st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 12.0, pad: ui.Insets.xy(12.0, 10.0) })
+                    v.col("ll_health", ui.Box { h: .Hug, gap: 6.0, style: health_st }) { mut v =>
+                        v.row("ll_health_head", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                            v.system_symbol("ll_health_ic", "info.circle", 15.0, 12.0, 1u8, ui.IconTint.Color { color: c_warn() })
+                            v.text("ll_health_t", "Library health", ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                            if dups.len() > 0u64 { icon_pill(mut v, "ll_dup_pill", "doc.on.doc", "${dups.len()} duplicate groups", c_warn(), 9.5) }
+                            if gaps.len() > 0u64 { icon_pill(mut v, "ll_gap_pill", "display", "${gaps.len()} missing episodes", c_accent2(), 9.5) }
+                        }
+                        let dn = if dups.len() < 3u64 { dups.len() } else { 3u64 }
+                        for i in 0..dn {
+                            let g = dups[i].clone()
+                            v.row("ll_dup_${i}", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                                icon_pill(mut v, "keep", "checkmark.circle.fill", "Keep best: ${truncate(g.best_label.clone(), 30u64)}", c_good(), 9.0)
+                                let other = if g.others.len() > 0u64 { g.others[0u64].base_name.clone() } else { "".clone() }
+                                let txt = "${g.title}: ${g.others.len()} other copy(ies) - best score ${g.best_score}, e.g. ${truncate(other, 28u64)} (cleanup suggested, nothing deleted)".clone()
+                                v.text("t", truncate(txt, 110u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                            }
+                        }
+                        let gn = if gaps.len() < 4u64 { gaps.len() } else { 4u64 }
+                        for i in 0..gn {
+                            let g = gaps[i].clone()
+                            v.row("ll_gap_${i}", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                                icon_pill(mut v, "g", "display", if g.episode == 0u64 { "${g.series_name} Season ${g.season}" } else { "${g.series_name} S${g.season}E${g.episode}" }, c_accent2(), 9.0)
+                                v.space()
+                                action_button(mut v, "ll_gap_search_${i}", "magnifyingglass", "Find torrent", .Hug, 26.0, 3u64, .TorrentSearchFor(g.query.clone()))
+                            }
+                        }
+                        v.text("ll_health_hint", "Duplicates and gaps are suggestions only. Nothing is deleted; use Find torrent to search missing episodes.".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+                    }
+                }
+            }
             if s.local_items.len() == 0u64 {
                 let ec = card_style(mut v)
                 v.col("ll_empty", ui.Box { h: .Hug, gap: 10.0, align: .Center, style: ec }) { mut v =>

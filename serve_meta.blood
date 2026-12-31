@@ -252,6 +252,54 @@ pub fn serve_enrich_metadata(key: str, lang: str, meta_dir: str, data_dir_path: 
     added
 }
 
+pub fn serve_tmdb_enrich_one(id: str, media_type: str, title: str, year: u64, key: str, lang: str, meta_dir: str, data_dir_path: str) -> Option<ServeMetaRow> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if key.is_empty() || title.trim().is_empty() { return .None }
+    let found = match serve_tmdb_search_one(media_type.clone(), title.clone(), year, key.clone(), lang.clone(), meta_dir.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let d = match serve_details_for(found, key.clone(), lang.clone(), meta_dir.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let art_dir = serve_meta_art_dir(data_dir_path.clone())
+    let row = ServeMetaRow {}
+    row.id = id.clone()
+    let t = if !d.title.is_empty() { d.title.clone() } else if !d.name.is_empty() { d.name.clone() } else { title.clone() }
+    let ts = serve_clean_field(t.clone())
+    row.title = if ts.is_empty() { serve_clean_field(title.clone()) } else { truncate(ts, 120u64) }
+    row.overview = serve_field_or_empty(d.overview.clone(), 480u64)
+    row.media_type = media_type.clone()
+    let date = if !d.release_date.is_empty() { d.release_date.clone() } else { d.first_air_date.clone() }
+    row.year = serve_year_of(date, if year > 0u64 { "${year}" } else { "".clone() })
+    let mins = if d.runtime > 0u64 { d.runtime } else if d.episode_run_time.len() > 0u64 { d.episode_run_time[0u64] } else { 0u64 }
+    if mins > 0u64 {
+        let ticks = mins * 60u64 * 10_000_000u64
+        row.runtime_ticks = "${ticks}"
+    }
+    if d.vote_average > 0.0 { row.rating = format_score(d.vote_average) }
+    let genres = ""
+    for i in 0..d.genres.len() {
+        if i >= 6u64 { break }
+        let gn = serve_clean_field(d.genres[i].name.clone()).replace("|", " ")
+        if gn.is_empty() { continue }
+        if !genres.is_empty() { genres.push("|") }
+        genres.push(gn)
+    }
+    row.genres = genres
+    if !d.poster_path.is_empty() {
+        let pp = "${art_dir}\\${id}_p.jpg".clone()
+        let url = "${TMDB_IMG_BASE}/w500${d.poster_path}".clone()
+        if serve_download_art(url, pp.clone(), art_dir.clone()) { row.poster = pp }
+    }
+    if !d.backdrop_path.is_empty() {
+        let bp = "${art_dir}\\${id}_b.jpg".clone()
+        let url = "${TMDB_IMG_BASE}/w780${d.backdrop_path}".clone()
+        if serve_download_art(url, bp.clone(), art_dir.clone()) { row.backdrop = bp }
+    }
+    .Some(row)
+}
+
 test "serve metadata row line round-trip splitting" {
     let r = ServeMetaRow { id: "0123456789abcdef0123456789abcdef".clone(), title: "Movie".clone(), media_type: "movie".clone() }
     let line = serve_row_to_line(r)

@@ -1488,6 +1488,8 @@ static int wcs_prefix_i(const wchar_t *s, const wchar_t *prefix) {
     return 1;
 }
 
+static int name_has_token(const char *s, const char *tok);
+
 static int is_sub_ext(const char *ext) {
     return streqi(ext, "srt") || streqi(ext, "vtt") || streqi(ext, "ass") || streqi(ext, "ssa");
 }
@@ -1571,6 +1573,18 @@ static void collect_sidecars_locked(const char *video_path, const char *item_id)
         char title[80];
         if (streqi(lang, "und")) copy_str(title, sizeof(title), "Subtitles");
         else snprintf(title, sizeof(title), "%s subtitle", lang);
+        int forced = name_has_token(filename, "forced") || name_has_token(filename, "foreign");
+        int sdh = name_has_token(filename, "sdh");
+        int hi = name_has_token(filename, "hi");
+        if (streqi(lang, "und")) {
+            if (forced) copy_str(title, sizeof(title), "Forced subtitles");
+            else if (sdh) copy_str(title, sizeof(title), "SDH subtitles");
+            else if (hi) copy_str(title, sizeof(title), "HI subtitles");
+        } else {
+            if (forced) snprintf(title, sizeof(title), "%s (Forced)", lang);
+            else if (sdh) snprintf(title, sizeof(title), "%s (SDH)", lang);
+            else if (hi) snprintf(title, sizeof(title), "%s (HI)", lang);
+        }
         subs_add_locked(item_id, full, lang, codec, title);
         added++;
     } while (FindNextFileW(h, &fd));
@@ -1837,6 +1851,31 @@ __declspec(dllexport) int32_t torlink_organize_library(const uint8_t *media, siz
     }
     free(pl);
     return linked;
+}
+
+__declspec(dllexport) int32_t torlink_link_file(const uint8_t *src, size_t src_len,
+                                                  const uint8_t *dst, size_t dst_len) {
+    if (!src || src_len == 0 || !dst || dst_len == 0) return 0;
+    char s[1024] = "", d[1024] = "";
+    size_t sn = src_len < sizeof(s) - 1 ? src_len : sizeof(s) - 1;
+    size_t dn = dst_len < sizeof(d) - 1 ? dst_len : sizeof(d) - 1;
+    memcpy(s, src, sn); s[sn] = 0;
+    memcpy(d, dst, dn); d[dn] = 0;
+    wchar_t *ws = NULL, *wd = NULL;
+    int32_t result = 0;
+    if (utf8_to_wide_alloc(s, &ws) && utf8_to_wide_alloc(d, &wd)) {
+        if (GetFileAttributesW(wd) != INVALID_FILE_ATTRIBUTES) {
+            result = 3;
+        } else {
+            create_dirs_for_w(wd);
+            if (CreateHardLinkW(wd, ws, NULL)) result = 1;
+            else if (CopyFileW(ws, wd, TRUE)) result = 2;
+            else result = 0;
+        }
+    }
+    if (ws) free(ws);
+    if (wd) free(wd);
+    return result;
 }
 
 /* ---------------- status file ---------------- */

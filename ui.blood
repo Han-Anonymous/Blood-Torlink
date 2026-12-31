@@ -623,6 +623,36 @@ fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SearchSubmit)
                 action_button(mut v, "search_btn", "magnifyingglass", "Search", .Fixed { pt: 108.0 }, 42.0, 0u64, .SearchSubmit)
                 action_button(mut v, "clear_btn", "arrow.clockwise", "Latest", .Fixed { pt: 86.0 }, 42.0, 1u64, .BrowseLatest)
+                if s.ai_expanding {
+                    ui.kit.spinner(mut v, "ai_expand_spin", 16.0, c_accent2())
+                    v.text("ai_expand_txt", "Expanding...", ts(mut v, 11.5, ui.FACE_MEDIUM, c_accent2()))
+                } else {
+                    action_button(mut v, "ai_expand_btn", "sparkles", "AI expand", .Fixed { pt: 106.0 }, 42.0, 1u64, .AiExpandSearch)
+                }
+            }
+            if !s.ai_search_variants.is_empty() {
+                v.row("ai_variants_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("ai_variants_lbl", "AI variants", ts(mut v, 10.0, ui.FACE_SEMIBOLD, c_faint()))
+                    for i in 0..s.ai_search_variants.len() {
+                        let vq = s.ai_search_variants[i].clone()
+                        let chip_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.over_srgb(c_card(), c_accent2(), 0.12)),
+                            hover_bg: .Some(ui.Color.over_srgb(c_card(), c_accent2(), 0.22)),
+                            border_w: 1.0,
+                            border: .Some(c_accent2().scale_alpha(0.4)),
+                            hover_border: .Some(c_accent2().scale_alpha(0.75)),
+                            radius: 8.0,
+                            pad: ui.Insets.xy(8.0, 4.0),
+                            animate: true,
+                        })
+                        v.row("ai_variant_${i}", ui.Box { h: .Hug, align: .Center, gap: 4.0, style: chip_st }) { mut v =>
+                            v.on_click(Msg.AiApplyExpansion(vq.clone()))
+                            v.system_symbol("ic", "sparkles", 12.0, 10.0, 1u8, ui.IconTint.Color { color: c_accent2() })
+                            v.text("t", truncate(vq, 34u64), ts(mut v, 10.5, ui.FACE_MEDIUM, c_text()))
+                        }
+                    }
+                    action_button(mut v, "ai_variants_clear", "xmark", "Clear", .Hug, 26.0, 3u64, .AiApplyExpansion("".clone()))
+                }
             }
         }
     }
@@ -1699,6 +1729,54 @@ fn palette_row(mut v: ui.View<Msg>, key: str, symbol: str, title: str, sub: str,
     }
 }
 
+fn pal_has_any(hay: str, needles: Vec<str>) -> bool {
+    for n in needles {
+        if local_contains_ci(hay.clone(), n.clone()) { return true }
+    }
+    false
+}
+
+fn pal_genre_of(q: str) -> str {
+    let genres: Vec<str> = ["comedy".clone(), "action".clone(), "drama".clone(), "horror".clone(), "sci-fi".clone(), "sci fi".clone(), "thriller".clone(), "animation".clone(), "anime".clone(), "romance".clone(), "documentary".clone(), "crime".clone(), "family".clone(), "fantasy".clone()]
+    for g in genres {
+        if local_contains_ci(q.clone(), g.clone()) { return g.clone() }
+    }
+    "".clone()
+}
+
+fn pal_runtime_limit_min(q: str) -> u64 {
+    let low = std.text.ascii_lower_str(q.clone())
+    let at = match (try low.find("under ")) { .Ok(i) => i, .Err(_) => return 0u64 }
+    let rest = low[at + 6u64..low.len()].clone()
+    let b = std.bytes.of_str(rest.clone())
+    let num = ""
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 48u8 && c <= 57u8 { num.push(rest[i..i + 1u64].clone()) } else if !num.is_empty() { break }
+    }
+    let n = parse_u64_loose(num)
+    if n == 0u64 { return 0u64 }
+    if rest.contains("hour") || rest.contains("hr") || rest.contains(" h") { return n * 60u64 }
+    if rest.contains("min") || rest.contains(" m") { return n }
+    n * 60u64
+}
+
+fn pal_natural_items(s: AppState, q: str) -> Vec<LocalItem> {
+    let genre = pal_genre_of(q.clone())
+    let limit = pal_runtime_limit_min(q.clone())
+    let out: Vec<LocalItem> = []
+    for it in s.local_items.clone() {
+        if !genre.is_empty() && !local_contains_ci(it.genres.clone(), genre.clone()) && !local_contains_ci(it.title.clone(), genre.clone()) { continue }
+        if limit > 0u64 && it.runtime_ticks > 0u64 {
+            let mins = it.runtime_ticks / 600_000_000u64
+            if mins > limit { continue }
+        }
+        out.push(it.clone())
+        if out.len() >= 4u64 { break }
+    }
+    out
+}
+
 fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
     if !s.palette_open { return }
     let q = s.palette_query.trim().clone()
@@ -1735,7 +1813,7 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                 }
                 let f_st = field_style(mut v)
                 let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: f_st, font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR)) }
-                v.field("palette_q", "Jump to a view, action or local title...", s.palette_query.clone(), spec, |move text| Msg.PaletteQueryChanged(text))
+                v.field("palette_q", "Jump, play next episode, find a comedy under 2 hours, library gaps, or ai <question>...", s.palette_query.clone(), spec, |move text| Msg.PaletteQueryChanged(text))
                 v.scroll("pal_scroll", ui.Box { h: .Fixed { pt: 340.0 }, gap: 6.0 }) { mut v =>
                     let local_hits = local_filter_items(s.local_items.clone(), q.clone())
                     let n_local = if local_hits.len() < 5u64 { local_hits.len() } else { 5u64 }
@@ -1746,6 +1824,51 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                             let lbl = local_item_label(it.clone())
                             let sub = local_item_subtitle(it.clone())
                             palette_row(mut v, "pal_loc_${i}", "play.fill", lbl, sub, c_good(), Msg.LocalPlay(it.clone()))
+                        }
+                    }
+                    let qlow = std.text.ascii_lower_str(q.clone())
+                    let natural_shown = false
+                    if !q.is_empty() {
+                        if pal_has_any(qlow.clone(), ["play next".clone(), "next episode".clone(), "continue watching".clone(), "resume".clone()]) {
+                            match local_next_episode(s.local_items.clone()) {
+                                .Some(it) => {
+                                    natural_shown = true
+                                    stream_section_title(mut v, "pal_nat_title", "play.fill", "Natural command".clone(), "Next episode".clone())
+                                    palette_row(mut v, "pal_next_ep", "play.fill", "Play next episode".clone(), local_item_label(it.clone()), c_good(), Msg.LocalPlay(it.clone()))
+                                }
+                                .None => (),
+                            }
+                        }
+                        if local_contains_ci(qlow.clone(), "gap".clone()) || local_contains_ci(qlow.clone(), "missing".clone()) {
+                            natural_shown = true
+                            let gaps = local_series_gaps(s.local_items.clone())
+                            stream_section_title(mut v, "pal_gap_title", "info.circle", "Natural command".clone(), "Missing episodes".clone())
+                            palette_row(mut v, "pal_gaps", "info.circle", "Show library gaps".clone(), "${gaps.len()} missing episodes/seasons detected".clone(), c_warn(), Msg.PickStreamView(STREAM_VIEW_LOCAL))
+                        }
+                        if qlow.starts_with("ai ") || qlow.starts_with("ask ") || qlow.starts_with("?") {
+                            natural_shown = true
+                            let prompt = if qlow.starts_with("ai ") { q[3u64..q.len()].clone() } else if qlow.starts_with("ask ") { q[4u64..q.len()].clone() } else { q[1u64..q.len()].clone() }
+                            if s.config.ai_provider.trim().is_empty() {
+                                palette_row(mut v, "pal_ai_nokey", "sparkles", "AI assistant needs a subscription".clone(), "Open Settings > AI Assistant to connect OpenCode or Hermes".clone(), c_warn(), Msg.PickNav(CAT_SETTINGS))
+                            } else {
+                                palette_row(mut v, "pal_ai_ask", "sparkles", "Ask AI: ${truncate(prompt.clone(), 46u64)}".clone(), "Uses your library, progress, gaps and history".clone(), c_accent2(), Msg.AiAskPalette(prompt.clone()))
+                            }
+                        }
+                        if pal_has_any(qlow.clone(), ["find ".clone(), "search ".clone(), "show ".clone(), "under ".clone(), "over ".clone(), "movie".clone(), "comedy".clone(), "anime".clone()]) {
+                            let nat = pal_natural_items(s, q.clone())
+                            if nat.len() > 0u64 {
+                                natural_shown = true
+                                stream_section_title(mut v, "pal_nat_find_title", "magnifyingglass", "Natural search".clone(), "${nat.len()} local matches".clone())
+                                for i in 0..nat.len() {
+                                    let it = nat[i].clone()
+                                    palette_row(mut v, "pal_nat_${i}", "play.fill", local_item_label(it.clone()), local_item_subtitle(it.clone()), c_good(), Msg.LocalPlay(it.clone()))
+                                }
+                            }
+                            let torrent_q = q.replace("find ".clone(), "").replace("show me ".clone(), "").replace("search ".clone(), "").trim().clone()
+                            if !torrent_q.is_empty() {
+                                natural_shown = true
+                                palette_row(mut v, "pal_nat_torrent", "arrow.down.circle", "Search torrents for \"${truncate(torrent_q.clone(), 34u64)}\"".clone(), "Switch to Torrents workspace and search".clone(), ui.Color.srgb(56u8, 189u8, 248u8, 1.0), Msg.TorrentSearchFor(torrent_q.clone()))
+                            }
                         }
                     }
                     stream_section_title(mut v, "pal_act_title", "sparkles", "Navigate & actions".clone(), "Quick jumps".clone())
@@ -1776,9 +1899,9 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                     if q.is_empty() || local_contains_ci("Settings preferences".clone(), q.clone()) {
                         palette_row(mut v, "pal_settings", "gearshape", "Settings".clone(), "Server, streaming, organizer, FFmpeg and OpenSubtitles".clone(), c_muted(), Msg.PickNav(CAT_SETTINGS))
                     }
-                    if local_hits.len() == 0u64 && !q.is_empty()
+                    if local_hits.len() == 0u64 && !natural_shown && !q.is_empty()
                         && !local_contains_ci("Discover Local Library Rescan Downloads Seeding Torrents Stream My Library Settings".clone(), q.clone()) {
-                        v.text("pal_none", "No matching actions or local titles.".clone(), ts(mut v, 12.0, ui.FACE_REGULAR, c_faint()))
+                        v.text("pal_none", "No matching actions or local titles. Try \"play next episode\", \"find a comedy under 2 hours\", \"library gaps\" or \"ai <question>\".".clone(), ts(mut v, 12.0, ui.FACE_REGULAR, c_faint()))
                     }
                     v.spacer("pal_bottom", .Fill, .Fixed { pt: 4.0 })
                 }
@@ -2004,14 +2127,48 @@ fn draw_ai_settings_card(s: AppState, mut v: ui.View<Msg>) {
         }
         v.text("ai_sub_help", "Sign in opens the OpenCode/Hermes login console (browser/device sign-in). Tokens stay inside those apps; Torlink only stores provider and model names in config.json. OpenCode Go preset uses opencode-go/deepseek-v4.1-flash; OpenAI/ChatGPT uses Hermes provider openai-codex.", small_st)
         v.rect("ai_div2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_border()) }) })
-        v.text("ai_tools_lbl", "AI-powered background tasks", lbl_st)
+        v.text("ai_tools_lbl", "AI-powered tools", lbl_st)
         v.row("ai_tools_a", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
             action_button(mut v, "ai_daily_btn", if s.config.ai_daily_suggestions { "checkmark.circle.fill" } else { "calendar" }, if s.config.ai_daily_suggestions { "Daily picks enabled" } else { "Daily picks disabled" }, .Hug, 32.0, if s.config.ai_daily_suggestions { 4u64 } else { 1u64 }, .ToggleAiDaily)
             action_button(mut v, "ai_run_daily", "sparkles", "Generate daily picks", .Hug, 32.0, 1u64, .AiRunDaily)
-            action_button(mut v, "ai_run_meta", "info.circle", "AI metadata fill", .Hug, 32.0, 1u64, .AiRunMetadata)
+            action_button(mut v, "ai_run_meta", "info.circle", "AI metadata + covers", .Hug, 32.0, 1u64, .AiRunMetadata)
             action_button(mut v, "ai_run_org", "folder", "AI organize plan", .Hug, 32.0, 1u64, .AiRunOrganize)
         }
-        v.text("ai_task_help", "Daily picks: background suggestions (also refreshed by the daily prefetch task) shown on Discover and Local Library. AI metadata fill: infers missing titles/years/genres/overviews from filenames for Local Library items without TMDB data. AI organize plan: writes clean path/name suggestions to ai-organize-plan.tsv without moving files. Also available via torlink-cli ai ... and MCP.", small_st)
+        v.row("ai_tools_b", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            action_button(mut v, "ai_translate_btn", "captions.bubble", "AI translate subtitles", .Hug, 32.0, 1u64, .AiTranslateSubs)
+            action_button(mut v, "ai_triage_btn", "bolt.fill", "AI triage downloads", .Hug, 32.0, 1u64, .AiTriage)
+            action_button(mut v, "ai_triage_apply_btn", "pause.circle", if s.ai_triage_count > 0u64 { "Pause low-priority (${s.ai_triage_count})" } else { "Pause low-priority" }, .Hug, 32.0, 1u64, .AiApplyTriage)
+            action_button(mut v, "ai_digest_btn", "info.circle", "AI daily digest", .Hug, 32.0, 1u64, .AiDigest)
+        }
+        v.row("ai_plan_btns", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            action_button(mut v, "ai_apply_plan_btn", "folder", "Apply AI organize plan...", .Hug, 32.0, 1u64, .AiOrganizeApplyPrompt)
+            action_button(mut v, "ai_rollback_btn", "arrow.clockwise", "Rollback applied links", .Hug, 32.0, 2u64, .AiOrganizeRollback)
+            if s.ai_triage_count > 0u64 {
+                icon_pill(mut v, "ai_triage_pill", "info.circle", "${s.ai_triage_count} triage items", c_warn(), 10.0)
+            }
+        }
+        if s.ai_confirm_apply {
+            let confirm_st = v.style(ui.Style {
+                bg: .Some(ui.Color.over_srgb(c_card(), c_warn(), 0.12)),
+                border_w: 1.0,
+                border: .Some(c_warn().scale_alpha(0.6)),
+                radius: 10.0,
+                pad: ui.Insets.xy(10.0, 8.0),
+                animate: true,
+            })
+            v.row("ai_confirm_row", ui.Box { h: .Hug, align: .Center, gap: 8.0, style: confirm_st }) { mut v =>
+                v.system_symbol("ai_confirm_ic", "exclamationmark.triangle.fill", 16.0, 12.5, 1u8, ui.IconTint.Color { color: c_warn() })
+                v.text("ai_confirm_txt", "Apply AI organize plan? Files are hardlinked (or copied) into the library; originals are never deleted. A rollback log is kept.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+                v.space()
+                action_button(mut v, "ai_confirm_yes", "checkmark", "Confirm apply", .Hug, 30.0, 0u64, .AiOrganizeApplyConfirm)
+                action_button(mut v, "ai_confirm_no", "xmark", "Cancel", .Hug, 30.0, 3u64, .AiOrganizeCancel)
+            }
+        }
+        if !s.ai_digest_last.is_empty() {
+            let dg = "Last digest: ${s.ai_digest_last}".clone()
+            v.text("ai_digest_last", truncate(dg, 150u64), small_st)
+        }
+        v.text("ai_task_help", "Daily picks + mood collections run once per 24h (also via prefetch) and appear on Discover and Local Library. Metadata + covers: AI infers missing titles/years/genres/overviews, fetches real TMDB artwork when a TMDB key exists, or generates an AI fallback cover. Organize plan: non-destructive preview; Apply hardlinks files with confirmation and Rollback removes applied links. Translate subtitles writes an English .en.ai.srt sidecar. Triage classifies downloads and can pause low-priority items. Daily digest notifies new picks, completions, missing subtitles and storage warnings. Also available via torlink-cli ai ... and MCP.", small_st)
     }
 }
 

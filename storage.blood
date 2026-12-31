@@ -305,6 +305,7 @@ pub extern service AppSys {
     fn notify(title: [u8], body: [u8]) -> i32 = "torlink_notify"
     fn ffmpeg_available() -> i32 = "torlink_ffmpeg_available"
     fn ffmpeg_remux(input: [u8], output: [u8]) -> i32 = "torlink_ffmpeg_remux"
+    fn ffmpeg_audio_langs(input: [u8], mut out: [u8]) -> i32 = "torlink_probe_audio_langs"
 }
 
 pub fn notify_user(title: str, body: str) -> bool needs { AppSys } {

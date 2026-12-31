@@ -57,7 +57,7 @@ pub fn ai_audit(action: str, detail: str) needs { std.sys.Env, std.sys.Fs, std.s
     }
 }
 
-fn ai_queue_command(line: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+pub fn ai_queue_command(line: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let clean = line.replace("\r", " ").replace("\n", " ").trim().clone()
     if clean.is_empty() { return false }
     match (try std.sys.Fs.make_dir_all(data_dir())) {
@@ -178,6 +178,41 @@ fn ai_library_item_json(it: LocalItem) -> str {
     let prog = it.progress_ticks / 10_000_000u64
     let runtime = it.runtime_ticks / 10_000_000u64
     "{\"id\":${jstr(it.id.clone())},\"kind\":${jstr(it.kind.clone())},\"title\":${jstr(truncate(it.title.clone(), 100u64))},\"seriesName\":${jstr(truncate(it.series_name.clone(), 100u64))},\"season\":${it.season},\"episode\":${it.episode},\"year\":${it.year},\"rating\":${jstr(it.rating_text.clone())},\"genres\":${jstr(it.genres.clone())},\"runtimeSeconds\":${runtime},\"progressSeconds\":${prog},\"played\":${if it.played { "true" } else { "false" }},\"favorite\":${if it.favorite { "true" } else { "false" }},\"container\":${jstr(it.container.clone())},\"sizeBytes\":${it.size},\"subtitles\":${it.subs.len()},\"path\":${jstr(it.path.clone())}}".clone()
+}
+
+fn ai_local_dup_json(g: LocalDupGroup) -> str {
+    let out = "{\"key\":${jstr(g.key.clone())},\"title\":${jstr(g.title.clone())},\"bestId\":${jstr(g.best_id.clone())},\"bestLabel\":${jstr(g.best_label.clone())},\"bestPath\":${jstr(g.best_path.clone())},\"bestScore\":${g.best_score},\"others\":["
+    for i in 0..g.others.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(ai_library_item_json(g.others[i].clone()))
+    }
+    out.push("]}")
+    out
+}
+
+fn ai_library_duplicates_result() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let items = load_local_library()
+    let groups = local_find_duplicates(items)
+    let out = "{\"ok\":true,\"count\":${groups.len()},\"groups\":["
+    for i in 0..groups.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(ai_local_dup_json(groups[i].clone()))
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
+fn ai_library_gaps_result() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let items = load_local_library()
+    let gaps = local_series_gaps(items)
+    let out = "{\"ok\":true,\"count\":${gaps.len()},\"gaps\":["
+    for i in 0..gaps.len() {
+        if i > 0u64 { out.push(",") }
+        let g = gaps[i].clone()
+        out.push("{\"seriesName\":${jstr(g.series_name.clone())},\"season\":${g.season},\"episode\":${g.episode},\"query\":${jstr(g.query.clone())}}")
+    }
+    out.push("]}")
+    .Ok(out)
 }
 
 pub fn ai_core_status() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AppSys, SecretSys, CliSys } {
@@ -632,6 +667,7 @@ fn ai_cli_help() -> str {
     h.push("  torlink library list [--query Q] [--type movie|episode] [--limit N]\n")
     h.push("  torlink library scan [--organize]\n")
     h.push("  torlink library play <id>\n")
+    h.push("  torlink library duplicates | gaps\n")
     h.push("  torlink qr play <movie|tv> <tmdb-id> [--title T] [--source S] [--out PNG]\n")
     h.push("  torlink settings get\n")
     h.push("  torlink settings set <sequentialDownload|stream.source|stream.lang|ai.provider|ai.model|ai.hermesProvider|ai.dailySuggestions> <value>\n")
@@ -640,6 +676,13 @@ fn ai_cli_help() -> str {
     h.push("  torlink ai suggestions [--refresh]\n")
     h.push("  torlink ai fix-metadata\n")
     h.push("  torlink ai organize-plan\n")
+    h.push("  torlink ai apply-organize --yes | rollback-organize\n")
+    h.push("  torlink ai translate-subs <id>\n")
+    h.push("  torlink ai assistant <question>\n")
+    h.push("  torlink ai search-expand <query>\n")
+    h.push("  torlink ai collections\n")
+    h.push("  torlink ai triage | apply-triage --yes\n")
+    h.push("  torlink ai digest\n")
     h.push("  torlink mcp            Run the MCP stdio server (JSON-RPC 2.0)\n")
     h.push("  torlink help           Show this help\n\n")
     h.push("All commands output compact JSON. Secrets are never returned. Write actions queue to the desktop app (launched if needed).\n")
@@ -700,8 +743,12 @@ pub fn ai_cli_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         } else if sub == "play" {
             let id = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
             ai_core_library_play(id)
+        } else if sub == "duplicates" {
+            ai_library_duplicates_result()
+        } else if sub == "gaps" {
+            ai_library_gaps_result()
         } else {
-            .Err("Unknown library subcommand. Use list, scan, organize or play.".clone())
+            .Err("Unknown library subcommand. Use list, scan, organize, play, duplicates or gaps.".clone())
         }
     } else if cmd == "qr" {
         let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "".clone() }
@@ -734,8 +781,44 @@ pub fn ai_cli_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             ai_task_metadata()
         } else if sub == "organize-plan" {
             ai_task_organize()
+        } else if sub == "apply-organize" {
+            if !ai_has_flag(args.clone(), "--yes".clone()) {
+                .Err("Confirmation required: rerun with --yes to hardlink AI organize plan files into the library.".clone())
+            } else {
+                let lib = serve_library_dir()
+                let (applied, skipped, failed, total) = local_apply_organize_plan(lib.clone(), now_secs_now())
+                if CliSys.ui_running() != 0 && applied > 0u64 { let _ = ai_queue_command("library_reload".clone()) }
+                let out = "{\"ok\":true,\"applied\":${applied},\"skipped\":${skipped},\"failed\":${failed},\"planned\":${total},\"libraryDir\":${jstr(lib.clone())}}".clone()
+                .Ok(out)
+            }
+        } else if sub == "rollback-organize" {
+            let removed = local_rollback_organize()
+            if CliSys.ui_running() != 0 && removed > 0u64 { let _ = ai_queue_command("library_reload".clone()) }
+            let out = "{\"ok\":true,\"removed\":${removed}}".clone()
+            .Ok(out)
+        } else if sub == "translate-subs" {
+            let id = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
+            ai_translate_subs_for(id)
+        } else if sub == "assistant" {
+            let prompt = ai_join_from(pos.clone(), 2u64)
+            ai_task_assistant(prompt)
+        } else if sub == "search-expand" {
+            let query = ai_join_from(pos.clone(), 2u64)
+            ai_task_expand_query(query)
+        } else if sub == "collections" {
+            ai_collections_result()
+        } else if sub == "triage" {
+            ai_task_triage()
+        } else if sub == "apply-triage" {
+            if !ai_has_flag(args.clone(), "--yes".clone()) {
+                .Err("Confirmation required: rerun with --yes to pause low-priority downloads from the AI triage plan.".clone())
+            } else {
+                ai_apply_triage_plan()
+            }
+        } else if sub == "digest" {
+            ai_task_digest()
         } else {
-            .Err("Unknown ai subcommand. Use status, test, ask, suggestions, fix-metadata or organize-plan.".clone())
+            .Err("Unknown ai subcommand. Use status, test, models, ask, assistant, suggestions, collections, fix-metadata, organize-plan, apply-organize, rollback-organize, translate-subs, search-expand, triage, apply-triage or digest.".clone())
         }
     } else if cmd == "settings" {
         let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "get".clone() }

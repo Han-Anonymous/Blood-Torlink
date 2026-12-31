@@ -404,6 +404,19 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 set_notice(mut s, "Auto-subtitles: ${truncate(why, 70u64)}", 2u64)
             }
         }
+        AppEvent.AiSearchVariants { ok, queries, error } => {
+            s.ai_expanding = false
+            if ok {
+                s.ai_search_variants = queries.clone()
+                s.ai_status = "AI search variants ready: ${queries.len()} suggestions.".clone()
+                s.ai_status_ok = true
+                set_notice(mut s, "AI search variants ready - pick one under the search bar.", 1u64)
+            } else {
+                s.ai_search_variants = []
+                s.ai_status = truncate(error.clone(), 160u64)
+                set_notice(mut s, "AI search expand failed: ${truncate(error, 70u64)}", 3u64)
+            }
+        }
         AppEvent.AiModelsDone { ok, models, error } => {
             s.ai_models_loading = false
             if ok {
@@ -419,7 +432,7 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 s.ai_models_open = true
             }
         }
-        AppEvent.AiTaskDone { kind, ok, text: _, error } => {
+        AppEvent.AiTaskDone { kind, ok, text, error } => {
             s.ai_busy = false
             s.ai_testing = false
             s.ai_status_ok = ok
@@ -435,18 +448,57 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 s.ai_daily_tick = s.ticks
                 if ok {
                     s.ai_suggestions = ai_load_suggestions()
-                    s.ai_status = "Daily AI picks updated: ${s.ai_suggestions.len()} suggestions.".clone()
+                    s.ai_collections = ai_load_collections()
+                    s.ai_status = "Daily AI picks updated: ${s.ai_suggestions.len()} suggestions, ${s.ai_collections.len()} mood collections.".clone()
                     set_notice(mut s, "AI daily picks updated (${s.ai_suggestions.len()} suggestions).", 1u64)
                 } else {
                     s.ai_status = truncate(error.clone(), 160u64)
                     set_notice(mut s, "AI daily picks failed: ${truncate(error, 70u64)}", 3u64)
+                }
+            } else if kind == AI_KIND_SUBS {
+                if ok {
+                    s.local_scan_dirty = true
+                    s.ai_status = "AI subtitle translated to English - library refreshing.".clone()
+                    set_notice(mut s, "AI subtitle translated to English - library refreshed.", 1u64)
+                } else {
+                    s.ai_status = truncate(error.clone(), 160u64)
+                    set_notice(mut s, "AI subtitle translation failed: ${truncate(error, 70u64)}", 3u64)
+                }
+            } else if kind == AI_KIND_ASSISTANT {
+                if ok {
+                    s.ai_status = truncate("AI: ${text.clone()}", 170u64)
+                    set_notice(mut s, "AI: ${truncate(text.clone(), 90u64)}", 1u64)
+                } else {
+                    s.ai_status = truncate(error.clone(), 160u64)
+                    set_notice(mut s, "AI assistant failed: ${truncate(error, 70u64)}", 3u64)
+                }
+            } else if kind == AI_KIND_TRIAGE {
+                if ok {
+                    let rows = ai_load_triage()
+                    s.ai_triage_count = rows.len()
+                    s.ai_status = "AI download triage ready: ${rows.len()} items analyzed.".clone()
+                    set_notice(mut s, "AI download triage plan saved (${rows.len()} items).", 1u64)
+                } else {
+                    s.ai_status = truncate(error.clone(), 160u64)
+                    set_notice(mut s, "AI download triage failed: ${truncate(error, 70u64)}", 3u64)
+                }
+            } else if kind == AI_KIND_DIGEST {
+                s.ai_digest_tick = s.ticks
+                if ok {
+                    s.ai_digest_last = text.clone()
+                    s.ai_status = truncate("Digest: ${text.clone()}", 170u64)
+                    let _ = notify_user("Torlink AI daily digest", truncate(text.clone(), 180u64))
+                    set_notice(mut s, "AI daily digest sent to Windows notifications.", 1u64)
+                } else {
+                    s.ai_status = truncate(error.clone(), 160u64)
+                    set_notice(mut s, "AI digest failed: ${truncate(error, 70u64)}", 3u64)
                 }
             } else if kind == AI_KIND_METADATA {
                 if ok {
                     s.local_items = load_local_library()
                     s.local_loaded = true
                     s.local_scan_dirty = true
-                    s.ai_status = "AI metadata pass complete - missing fields filled.".clone()
+                    s.ai_status = "AI metadata pass complete - missing fields and covers filled.".clone()
                     set_notice(mut s, "AI metadata pass complete - Local Library reloaded.", 1u64)
                 } else {
                     s.ai_status = truncate(error.clone(), 160u64)
@@ -703,7 +755,34 @@ fn need_list_posters(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, list:
     }
 }
 
+fn need_local_poster(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, path: str) {
+    if path.is_empty() { return }
+    let key = "p:${path}".clone()
+    if find_stream_img_index(s, key.clone()) is .Some(_) { return }
+    if s.stream_imgs.len() >= 260u64 { return }
+    let pb: Vec<u8> = std.bytes.of_str(path.clone())
+    let _ = pb
+    let sent = thumb_sink.try_send(ThumbReq.LocalFile { key: key.clone(), path: path.clone(), w: 168u32, h: 252u32 })
+    if sent is .Ok(_) {
+        s.stream_imgs.push(StreamImageEntry { key: key.clone(), state: 1u64 })
+    }
+}
+
+fn need_local_list_posters(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, items: Vec<LocalItem>, max: u64) {
+    let n = if items.len() < max { items.len() } else { max }
+    for i in 0..n {
+        need_local_poster(mut s, thumb_sink, items[i].poster.clone())
+    }
+}
+
 fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
+    if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_LOCAL {
+        need_local_list_posters(mut s, thumb_sink, s.local_items.clone(), 60u64)
+    }
+    if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_SEARCH && !s.stream_submitted.is_empty() {
+        let hits = local_filter_items(s.local_items.clone(), s.stream_submitted.clone())
+        need_local_list_posters(mut s, thumb_sink, hits, 24u64)
+    }
     if s.workspace != 1u64 || s.screen != CAT_STREAM || s.stream_data.api_key.is_empty() { return }
     if s.stream_view == STREAM_VIEW_HOME {
         let hero_n = if s.stream_trending_movies.len() < 8u64 { s.stream_trending_movies.len() } else { 8u64 }
@@ -903,13 +982,15 @@ fn local_save_player_progress(mut s: AppState) needs { std.sys.Env, std.sys.Fs }
     }
 }
 
-fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs { std.sys.Fs, WebPlayer } {
+fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs { std.sys.Fs, WebPlayer, AppSys } {
     if WebPlayer.available() == 0 {
         set_notice(mut s, "WebView2 Runtime not detected - install WebView2 to use the built-in theater player.", 3u64)
         return
     }
     let start_ms = it.progress_ticks / 10000u64
-    let html = local_player_html(it.clone(), folder.clone(), file.clone(), start_ms)
+    let audio_langs = local_probe_audio_langs(it.path.clone())
+    let pref_lang = if audio_langs.is_empty() { "".clone() } else { audio_langs.split(",")[0u64].clone() }
+    let html = local_player_html(it.clone(), folder.clone(), file.clone(), start_ms, pref_lang)
     let hb = std.bytes.of_str(html)
     let fb = std.bytes.of_str(folder.clone())
     if WebPlayer.open_html(hb.view_of(), fb.view_of()) == 1 {
@@ -1426,7 +1507,7 @@ fn handle_msg(
     stream_sink: std.sync.Sink<StreamReq>,
     ai_sink: std.sync.Sink<AiReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, AppSys, ServeSys, SecretSys, AiSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, AppSys, ServeSys, SecretSys, AiSys, CliSys } {
     match move msg {
         Msg.Tick => {
             s.ticks += 1u64
@@ -1439,6 +1520,15 @@ fn handle_msg(
                     s.ai_busy = true
                     s.ai_daily_tick = s.ticks
                     s.ai_status = "Generating daily AI picks in the background...".clone()
+                    s.ai_status_ok = true
+                }
+            }
+            if !s.ai_busy && !s.config.ai_provider.trim().is_empty()
+                && (s.ai_digest_tick == 0u64 || s.ticks - s.ai_digest_tick >= 3000u64) && ai_digest_due() {
+                if ai_sink.try_send(ai_make_digest_req()) is .Ok(_) {
+                    s.ai_busy = true
+                    s.ai_digest_tick = s.ticks
+                    s.ai_status = "Writing the daily AI digest...".clone()
                     s.ai_status_ok = true
                 }
             }
@@ -2664,6 +2754,155 @@ fn handle_msg(
                 }
             }
         }
+        Msg.AiOrganizeApplyPrompt => {
+            s.ai_confirm_apply = true
+        }
+        Msg.AiOrganizeCancel => {
+            s.ai_confirm_apply = false
+        }
+        Msg.AiOrganizeApplyConfirm => {
+            s.ai_confirm_apply = false
+            let lib = serve_library_dir()
+            let (applied, skipped, failed, total) = local_apply_organize_plan(lib, s.now_secs)
+            if applied > 0u64 { local_rescan(mut s, false, false) }
+            let status_msg = "AI organize applied: ${applied} linked, ${skipped} skipped, ${failed} failed of ${total} planned.".clone()
+            s.ai_status = status_msg.clone()
+            s.ai_status_ok = failed == 0u64
+            set_notice(mut s, status_msg, if failed == 0u64 { 1u64 } else { 2u64 })
+        }
+        Msg.AiOrganizeRollback => {
+            let removed = local_rollback_organize()
+            if removed > 0u64 { local_rescan(mut s, false, false) }
+            let status_msg = "AI organize rollback removed ${removed} linked file(s).".clone()
+            s.ai_status = status_msg.clone()
+            s.ai_status_ok = true
+            set_notice(mut s, status_msg, 1u64)
+        }
+        Msg.AiTranslateSubs => {
+            if s.config.ai_provider.trim().is_empty() {
+                set_notice(mut s, "Choose an AI subscription provider first.", 3u64)
+            } else if s.ai_busy {
+                set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
+            } else {
+                match ai_make_translate_req() {
+                    .Some(req) => {
+                        if ai_sink.try_send(req) is .Ok(_) {
+                            s.ai_busy = true
+                            s.ai_status = "AI is translating a sidecar subtitle to English...".clone()
+                            s.ai_status_ok = true
+                            set_notice(mut s, "AI is translating the next non-English subtitle...", 2u64)
+                        } else {
+                            set_notice(mut s, "AI worker unavailable.", 3u64)
+                        }
+                    }
+                    .None => set_notice(mut s, "No non-English SRT/VTT sidecar subtitles found in the Local Library.", 0u64),
+                }
+            }
+        }
+        Msg.AiTriage => {
+            if s.config.ai_provider.trim().is_empty() {
+                set_notice(mut s, "Choose an AI subscription provider first.", 3u64)
+            } else if s.ai_busy {
+                set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
+            } else if ai_sink.try_send(ai_make_triage_req()) is .Ok(_) {
+                s.ai_busy = true
+                s.ai_status = "AI is triaging downloads...".clone()
+                s.ai_status_ok = true
+                set_notice(mut s, "AI is analyzing downloads for triage...", 2u64)
+            } else {
+                set_notice(mut s, "AI worker unavailable.", 3u64)
+            }
+        }
+        Msg.AiApplyTriage => {
+            match ai_apply_triage_plan() {
+                .Ok(text) => {
+                    s.ai_triage_count = ai_load_triage().len()
+                    s.ai_status = "AI triage applied: low-priority downloads paused.".clone()
+                    s.ai_status_ok = true
+                    set_notice(mut s, "AI triage applied - low-priority downloads paused.", 1u64)
+                    let _ = text
+                }
+                .Err(e) => {
+                    s.ai_status = truncate(e.clone(), 160u64)
+                    s.ai_status_ok = false
+                    set_notice(mut s, "AI triage apply failed: ${truncate(e, 70u64)}", 3u64)
+                }
+            }
+        }
+        Msg.AiDigest => {
+            if s.ai_busy {
+                set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
+            } else if ai_sink.try_send(ai_make_digest_req()) is .Ok(_) {
+                s.ai_busy = true
+                s.ai_status = "Writing the daily AI digest...".clone()
+                s.ai_status_ok = true
+                set_notice(mut s, "Writing the daily AI digest...", 2u64)
+            } else {
+                set_notice(mut s, "AI worker unavailable.", 3u64)
+            }
+        }
+        Msg.AiExpandSearch => {
+            let q = s.query.trim().clone()
+            if q.is_empty() {
+                set_notice(mut s, "Type a search query first, then press AI expand.", 0u64)
+            } else if s.config.ai_provider.trim().is_empty() {
+                set_notice(mut s, "Choose an AI subscription provider first.", 3u64)
+            } else if s.ai_expanding {
+                set_notice(mut s, "AI is already expanding this query...", 2u64)
+            } else if ai_sink.try_send(ai_make_expand_req(q.clone())) is .Ok(_) {
+                s.ai_expanding = true
+                s.ai_status = "Expanding search query with AI...".clone()
+                s.ai_status_ok = true
+                set_notice(mut s, "Expanding search query with AI...", 2u64)
+            } else {
+                set_notice(mut s, "AI worker unavailable.", 3u64)
+            }
+        }
+        Msg.AiApplyExpansion(q) => {
+            let query = q.trim().clone()
+            if query.is_empty() { return }
+            stop_stream_player(mut s)
+            s.stream_ctx_open = false
+            s.ai_search_variants = []
+            s.workspace = 0u64
+            s.screen = CAT_ALL
+            s.cat = CAT_ALL
+            s.query = query.clone()
+            reset_stream_images(mut s)
+            start_search(mut s, net_sink, query.clone())
+            set_notice(mut s, "AI search: ${truncate(query, 48u64)}", 2u64)
+        }
+        Msg.AiAskPalette(prompt) => {
+            let p = prompt.trim().clone()
+            if p.is_empty() { return }
+            s.palette_open = false
+            if s.config.ai_provider.trim().is_empty() {
+                set_notice(mut s, "Choose an AI subscription provider in Settings first.", 3u64)
+            } else if s.ai_busy {
+                set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
+            } else if ai_sink.try_send(ai_make_assistant_req(p.clone())) is .Ok(_) {
+                s.ai_busy = true
+                s.ai_status = "Asking AI: ${truncate(p, 80u64)}".clone()
+                s.ai_status_ok = true
+                set_notice(mut s, "Asking AI about your library...", 2u64)
+            } else {
+                set_notice(mut s, "AI worker unavailable.", 3u64)
+            }
+        }
+        Msg.TorrentSearchFor(q) => {
+            let query = q.trim().clone()
+            if query.is_empty() { return }
+            stop_stream_player(mut s)
+            s.stream_ctx_open = false
+            s.palette_open = false
+            s.workspace = 0u64
+            s.screen = CAT_ALL
+            s.cat = CAT_ALL
+            s.query = query.clone()
+            reset_stream_images(mut s)
+            start_search(mut s, net_sink, query.clone())
+            set_notice(mut s, "Searching torrents for \"${truncate(query, 40u64)}\"...", 2u64)
+        }
         Msg.AiSaveSettings => {
             s.config.ai_model = s.ai_model_input.trim().clone()
             s.config.ai_hermes_provider = s.ai_hermes_input.trim().clone()
@@ -2935,6 +3174,8 @@ pub fn main() -> u8 {
         state.ai_model_input = state.config.ai_model.clone()
         state.ai_hermes_input = state.config.ai_hermes_provider.clone()
         state.ai_suggestions = ai_load_suggestions()
+        state.ai_collections = ai_load_collections()
+        state.ai_triage_count = ai_load_triage().len()
         state.ai_models_for = state.config.ai_provider.clone()
         state.serve_user_input = state.serve_cfg.username.clone()
         state.serve_pass_input = state.serve_cfg.password.clone()

@@ -64,6 +64,37 @@ struct LocalAiMetaRow {
     episode: u64 = 0u64,
     genres: str = "",
     overview: str = "",
+    poster: str = "",
+    backdrop: str = "",
+}
+
+pub struct LocalDupGroup {
+    pub key: str = "",
+    pub title: str = "",
+    pub best_id: str = "",
+    pub best_label: str = "",
+    pub best_path: str = "",
+    pub best_score: u64 = 0u64,
+    pub others: Vec<LocalItem> = [],
+}
+
+pub struct LocalGap {
+    pub series_name: str = "",
+    pub season: u64 = 0u64,
+    pub episode: u64 = 0u64,
+    pub query: str = "",
+}
+
+pub struct LocalOrganizeRow {
+    pub source: str = "",
+    pub media_type: str = "",
+    pub title: str = "",
+    pub year: u64 = 0u64,
+    pub series_name: str = "",
+    pub season: u64 = 0u64,
+    pub episode: u64 = 0u64,
+    pub episode_title: str = "",
+    pub rel_path: str = "",
 }
 
 fn local_load_ai_meta() -> Vec<LocalAiMetaRow> needs { std.sys.Env, std.sys.Fs } {
@@ -87,6 +118,8 @@ fn local_load_ai_meta() -> Vec<LocalAiMetaRow> needs { std.sys.Env, std.sys.Fs }
             episode: parse_u64_loose(f[6u64].clone()),
             genres: f[7u64].clone(),
             overview: f[8u64].clone(),
+            poster: if f.len() > 9u64 { f[9u64].clone() } else { "".clone() },
+            backdrop: if f.len() > 10u64 { f[10u64].clone() } else { "".clone() },
         })
     }
     rows
@@ -218,6 +251,8 @@ pub fn load_local_library() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } 
                 if ar.year > 0u64 { it.year = ar.year }
                 if !ar.genres.is_empty() { it.genres = ar.genres.clone() }
                 if !ar.overview.is_empty() { it.overview = ar.overview.clone() }
+                if !ar.poster.is_empty() { it.poster = ar.poster.clone() }
+                if !ar.backdrop.is_empty() { it.backdrop = ar.backdrop.clone() }
                 break
             }
         }
@@ -356,16 +391,48 @@ fn local_sub_data_url(path: str, codec: str) -> str needs { std.sys.Fs } {
     "data:text/vtt;charset=utf-8,${url_encode(vtt)}".clone()
 }
 
-pub fn local_player_html(it: LocalItem, folder: str, video_file: str, start_ms: u64) -> str needs { std.sys.Fs } {
+fn local_lang_match(a: str, b: str) -> bool {
+    let x = std.text.ascii_lower_str(a.trim().clone())
+    let y = std.text.ascii_lower_str(b.trim().clone())
+    if x.is_empty() || y.is_empty() { return false }
+    if x == y { return true }
+    if x.len() >= 2u64 && y.len() >= 2u64 {
+        if x.starts_with(y.clone()) || y.starts_with(x.clone()) { return true }
+    }
+    false
+}
+
+pub fn local_probe_audio_langs(path: str) -> str needs { AppSys } {
+    if path.is_empty() { return "".clone() }
+    let pb: Vec<u8> = std.bytes.of_str(path.clone())
+    let buf: Vec<u8> = Vec.filled(128u64, 0u8)
+    let dst = buf.slice_mut(0u64, 128u64)
+    let n = AppSys.ffmpeg_audio_langs(pb.view_of(), mut dst)
+    if n <= 0 { return "".clone() }
+    match (try std.text.from_utf8(buf.slice(0u64, n.to_u64()))) {
+        .Ok(v) => v.trim().clone(),
+        .Err(_) => "".clone(),
+    }
+}
+
+pub fn local_player_html(it: LocalItem, folder: str, video_file: str, start_ms: u64, preferred_lang: str) -> str needs { std.sys.Fs } {
     let url = "https://torlink.media/${url_encode(video_file)}"
     let tracks = ""
+    let default_set = false
     for sub in it.subs {
         if sub.codec != "srt" && sub.codec != "vtt" { continue }
         let data = local_sub_data_url(sub.path.clone(), sub.codec.clone())
         if data.is_empty() { continue }
         let lang = if sub.lang.len() >= 2u64 { sub.lang.clone() } else { "en".clone() }
         let label = if sub.title.is_empty() { sub.lang.clone() } else { sub.title.clone() }
-        tracks.push("<track kind=\"subtitles\" label=\"${local_html_escape(label)}\" srclang=\"${local_html_escape(lang)}\" src=\"${data}\">")
+        let want = if preferred_lang.is_empty() { lang == "en" } else { local_lang_match(sub.lang.clone(), preferred_lang.clone()) }
+        let def_attr = if want && !default_set {
+            default_set = true
+            " default"
+        } else {
+            ""
+        }
+        tracks.push("<track kind=\"subtitles\" label=\"${local_html_escape(label)}\" srclang=\"${local_html_escape(lang)}\" src=\"${data}\"${def_attr}>")
     }
     let html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
     html.push("<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#08070d;overflow:hidden}video{width:100vw;height:100vh;object-fit:contain;background:#000;outline:none}video::cue{font-size:85%;background:rgba(8,7,13,.72)}</style>")
@@ -459,6 +526,293 @@ pub fn local_ext_playable(container: str) -> bool {
         || local_contains_ci("webm".clone(), container.clone()) && container.len() == 4u64
 }
 
+pub fn local_organize_plan_path() -> str needs { std.sys.Env } {
+    ai_organize_plan_path()
+}
+
+pub fn local_organize_applied_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-organize-applied.log".clone()
+}
+
+fn local_quality_score(it: LocalItem) -> u64 {
+    let text = std.text.ascii_lower_str("${it.base_name} ${it.path}".clone())
+    let res = if text.contains("2160p") || text.contains("4k") { 400u64 }
+        else if text.contains("1080p") { 300u64 }
+        else if text.contains("720p") { 200u64 }
+        else if text.contains("480p") { 100u64 }
+        else { 50u64 }
+    let hdr = if text.contains("hdr") || text.contains("dolby vision") || text.contains("dovi") { 30u64 } else { 0u64 }
+    let codec = if text.contains("hevc") || text.contains("x265") || text.contains("h265") { 20u64 } else { 0u64 }
+    let remux = if text.contains("remux") || text.contains("bluray") { 10u64 } else { 0u64 }
+    let sz = if it.size > 0u64 { (it.size / 1_000_000_000u64) * 2u64 } else { 0u64 }
+    res + hdr + codec + remux + (if sz > 60u64 { 60u64 } else { sz })
+}
+
+fn local_dup_key(it: LocalItem) -> str {
+    if it.kind == "episode" {
+        let sn = if it.series_name.is_empty() { it.base_name.clone() } else { it.series_name.clone() }
+        return std.text.ascii_lower_str("${sn}|s${it.season}e${it.episode}".clone())
+    }
+    let t = if it.title.is_empty() { it.base_name.clone() } else { it.title.clone() }
+    std.text.ascii_lower_str("${t}|${it.year}".clone())
+}
+
+struct LocalDupBuild {
+    key: str = "",
+    title: str = "",
+    items: Vec<LocalItem> = [],
+}
+
+pub fn local_find_duplicates(items: Vec<LocalItem>) -> Vec<LocalDupGroup> {
+    let builds: Vec<LocalDupBuild> = []
+    for it in items {
+        let key = local_dup_key(it.clone())
+        if key.is_empty() { continue }
+        let found = false
+        for i in 0..builds.len() {
+            if builds[i].key == key {
+                builds[i].items.push(it.clone())
+                found = true
+                break
+            }
+        }
+        if !found {
+            let title = if it.kind == "episode" {
+                "${it.series_name} S${it.season}E${it.episode}".clone()
+            } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+            builds.push(LocalDupBuild { key, title, items: [it.clone()] })
+        }
+    }
+    let out: Vec<LocalDupGroup> = []
+    for b in builds {
+        if b.items.len() < 2u64 { continue }
+        let best = 0u64
+        let best_score = 0u64
+        let scores: Vec<u64> = []
+        for i in 0..b.items.len() {
+            let sc = local_quality_score(b.items[i].clone())
+            scores.push(sc)
+            if sc > best_score {
+                best_score = sc
+                best = i
+            }
+        }
+        let g = LocalDupGroup {}
+        g.key = b.key.clone()
+        g.title = b.title.clone()
+        g.best_id = b.items[best].id.clone()
+        g.best_label = b.items[best].base_name.clone()
+        g.best_path = b.items[best].path.clone()
+        g.best_score = best_score
+        for i in 0..b.items.len() {
+            if i != best { g.others.push(b.items[i].clone()) }
+        }
+        out.push(g)
+    }
+    out
+}
+
+pub fn local_series_gaps(items: Vec<LocalItem>) -> Vec<LocalGap> {
+    let names: Vec<str> = []
+    for it in items.clone() {
+        if it.kind != "episode" { continue }
+        let nm = if it.series_name.is_empty() { "Unknown Series".clone() } else { it.series_name.clone() }
+        if !names.contains(nm.clone()) { names.push(nm) }
+    }
+    let out: Vec<LocalGap> = []
+    for nm in names {
+        let eps: Vec<(u64, u64)> = []
+        let mut_i = 0u64
+        let max_season = 0u64
+        for it in items.clone() {
+            if it.kind != "episode" { continue }
+            let n2 = if it.series_name.is_empty() { "Unknown Series".clone() } else { it.series_name.clone() }
+            if n2 != nm { continue }
+            if it.season > max_season { max_season = it.season }
+            if !eps.contains((it.season, it.episode)) { eps.push((it.season, it.episode)) }
+            mut_i += 1u64
+        }
+        if max_season == 0u64 || out.len() >= 120u64 { continue }
+        for se in 1u64..=max_season {
+            let max_ep = 0u64
+            let mut_has_season = false
+            for pair in eps.clone() {
+                if pair.0 == se {
+                    mut_has_season = true
+                    if pair.1 > max_ep { max_ep = pair.1 }
+                }
+            }
+            if !mut_has_season {
+                if out.len() < 120u64 {
+                    out.push(LocalGap { series_name: nm.clone(), season: se, episode: 0u64, query: "${nm} Season ${se}".clone() })
+                }
+                continue
+            }
+            for ep in 1u64..=max_ep {
+                if !eps.contains((se, ep)) && out.len() < 120u64 {
+                    let sn = if se < 10u64 { "0${se}" } else { "${se}" }
+                    let en = if ep < 10u64 { "0${ep}" } else { "${ep}" }
+                    out.push(LocalGap { series_name: nm.clone(), season: se, episode: ep, query: "${nm} S${sn}E${en}".clone() })
+                }
+            }
+        }
+        let _ = mut_i
+    }
+    out
+}
+
+pub fn local_next_episode(items: Vec<LocalItem>) -> Option<LocalItem> {
+    let progress: Vec<LocalItem> = []
+    let unwatched: Vec<LocalItem> = []
+    for it in items {
+        if it.kind != "episode" || it.played { continue }
+        if it.progress_ticks > 0u64 { progress.push(it.clone()) }
+        else { unwatched.push(it.clone()) }
+    }
+    if !progress.is_empty() {
+        let best = 0u64
+        let best_pos = 0u64
+        for i in 0..progress.len() {
+            if progress[i].progress_ticks > best_pos {
+                best_pos = progress[i].progress_ticks
+                best = i
+            }
+        }
+        return .Some(progress[best].clone())
+    }
+    if !unwatched.is_empty() {
+        let best = 0u64
+        for i in 1..unwatched.len() {
+            let a = unwatched[i].clone()
+            let b = unwatched[best].clone()
+            let ka = "${a.series_name}|${a.season}|${a.episode}".clone()
+            let kb = "${b.series_name}|${b.season}|${b.episode}".clone()
+            if ka < kb { best = i }
+        }
+        return .Some(unwatched[best].clone())
+    }
+    .None
+}
+
+pub fn local_translate_target(it: LocalItem) -> Option<(str, str)> {
+    let out_path = local_sidecar_target(it.clone(), "en.ai".clone())
+    for sub in it.subs.clone() {
+        if sub.codec != "srt" && sub.codec != "vtt" { continue }
+        if sub.lang == "en" || sub.lang == "eng" { continue }
+        return .Some((sub.path.clone(), out_path.clone()))
+    }
+    .None
+}
+
+pub fn local_has_sub_lang(it: LocalItem, lang: str) -> bool {
+    for sub in it.subs {
+        if local_lang_match(sub.lang.clone(), lang.clone()) { return true }
+    }
+    false
+}
+
+pub fn local_organize_plan_rows() -> Vec<LocalOrganizeRow> needs { std.sys.Env, std.sys.Fs } {
+    let rows: Vec<LocalOrganizeRow> = []
+    let text = match local_read_text(local_organize_plan_path()) {
+        .Some(t) => t,
+        .None => return rows,
+    }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 9u64 { continue }
+        rows.push(LocalOrganizeRow {
+            source: f[0u64].clone(),
+            media_type: f[1u64].clone(),
+            title: f[2u64].clone(),
+            year: parse_u64_loose(f[3u64].clone()),
+            series_name: f[4u64].clone(),
+            season: parse_u64_loose(f[5u64].clone()),
+            episode: parse_u64_loose(f[6u64].clone()),
+            episode_title: f[7u64].clone(),
+            rel_path: f[8u64].clone(),
+        })
+    }
+    rows
+}
+
+pub fn local_safe_rel_path(rel: str) -> bool {
+    let r = rel.trim().clone()
+    if r.is_empty() { return false }
+    if r.starts_with("\\\\") || r.starts_with("/") { return false }
+    if r.contains(":") { return false }
+    for part in r.replace("\\", "/").split("/") {
+        if part == ".." || part == "." { return false }
+        if part.trim().is_empty() { return false }
+    }
+    true
+}
+
+pub fn local_apply_organize_plan(library_dir: str, now: u64) -> (u64, u64, u64, u64) needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    let rows = local_organize_plan_rows()
+    let applied = 0u64
+    let skipped = 0u64
+    let failed = 0u64
+    let log = ""
+    let log_path = local_organize_applied_path()
+    let existing = match local_read_text(log_path.clone()) { .Some(t) => t, .None => "".clone() }
+    log.push(existing)
+    for row in rows {
+        if !local_safe_rel_path(row.rel_path.clone()) { failed += 1u64; continue }
+        if !(std.sys.Fs.exists(row.source.clone()) ?? false) { skipped += 1u64; continue }
+        let dest = "${library_dir}\\${row.rel_path.replace("/", "\\")}".clone()
+        let src_b: Vec<u8> = std.bytes.of_str(row.source.clone())
+        let dst_b: Vec<u8> = std.bytes.of_str(dest.clone())
+        let res = ServeSys.link_file(src_b.view_of(), dst_b.view_of())
+        if res == 1 || res == 2 {
+            applied += 1u64
+            log.push("${dest}\t${row.source}\t${res}\t${now}\n")
+        } else if res == 3 {
+            skipped += 1u64
+        } else {
+            failed += 1u64
+        }
+    }
+    match (try std.sys.write_text(log_path, log)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    (applied, skipped, failed, rows.len())
+}
+
+pub fn local_rollback_organize() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let path = local_organize_applied_path()
+    let text = match local_read_text(path.clone()) { .Some(t) => t, .None => return 0u64 }
+    let removed = 0u64
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 2u64 { continue }
+        let dest = f[0u64].clone()
+        if dest.is_empty() { continue }
+        if std.sys.Fs.exists(dest.clone()) ?? false {
+            match (try std.sys.Fs.remove(dest.clone())) {
+                .Ok(_) => removed += 1u64,
+                .Err(_) => (),
+            }
+        }
+    }
+    match (try std.sys.write_text(path, "".clone())) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    removed
+}
+
+pub fn local_organize_applied_count() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    match local_read_text(local_organize_applied_path()) {
+        .Some(t) => {
+            let n = 0u64
+            for line in t.lines() { if !line.trim().is_empty() { n += 1u64 } }
+            n
+        }
+        .None => 0u64,
+    }
+}
+
 test "local SRT to VTT conversion and path split" {
     let vtt = local_srt_to_vtt("1\r\n00:00:01,000 --> 00:00:03,500\r\nHello\r\n".clone())
     assert vtt.starts_with("WEBVTT\n\n")
@@ -466,4 +820,18 @@ test "local SRT to VTT conversion and path split" {
     let (folder, file) = local_split_path("C:\\Movies\\Test (2020).mp4".clone())
     assert folder == "C:\\Movies" && file == "Test (2020).mp4"
     assert local_ext_playable("mp4".clone()) && !local_ext_playable("mkv".clone())
+}
+
+test "local duplicate detection and series gaps" {
+    let a = LocalItem { id: "a".clone(), kind: "movie".clone(), title: "Dune".clone(), year: 2021u64, base_name: "Dune.2021.1080p".clone(), path: "x\\Dune.2021.1080p.mkv".clone(), size: 4_000_000_000u64 }
+    let b = LocalItem { id: "b".clone(), kind: "movie".clone(), title: "Dune".clone(), year: 2021u64, base_name: "Dune.2021.2160p.HDR".clone(), path: "x\\Dune.2021.2160p.HDR.mkv".clone(), size: 12_000_000_000u64 }
+    let dups = local_find_duplicates([a, b])
+    assert dups.len() == 1u64
+    assert dups[0u64].best_id == "b"
+    let e1 = LocalItem { id: "e1".clone(), kind: "episode".clone(), series_name: "Show".clone(), season: 1u64, episode: 1u64 }
+    let e2 = LocalItem { id: "e2".clone(), kind: "episode".clone(), series_name: "Show".clone(), season: 1u64, episode: 3u64 }
+    let gaps = local_series_gaps([e1, e2])
+    assert gaps.len() == 1u64 && gaps[0u64].episode == 2u64
+    assert local_safe_rel_path("Movies/Test (2020)/Test.mp4".clone())
+    assert !local_safe_rel_path("../evil.mp4".clone())
 }

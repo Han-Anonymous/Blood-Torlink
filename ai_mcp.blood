@@ -48,13 +48,24 @@ fn ai_mcp_tools_json() -> str {
     out.push("{\"name\":\"ai_ask\",\"description\":\"Ask the configured AI subscription provider a question (no API key, uses local OpenCode/Hermes login).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"}},\"required\":[\"prompt\"]},\"annotations\":{\"readOnlyHint\":true}},")
     out.push("{\"name\":\"ai_daily_suggestions\",\"description\":\"Read or generate (refresh=true) AI daily movie/TV suggestions from library and download history.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"refresh\":{\"type\":\"boolean\"}}},\"annotations\":{\"readOnlyHint\":false}},")
     out.push("{\"name\":\"ai_fix_metadata\",\"description\":\"Ask AI to infer titles/years/genres/overviews for Local Library items with missing metadata and save suggestions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}},")
-    out.push("{\"name\":\"ai_organize_plan\",\"description\":\"Ask AI to propose clean library paths and metadata for ambiguously named media files (saved as a plan, no files moved).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}}")
+    out.push("{\"name\":\"ai_organize_plan\",\"description\":\"Ask AI to propose clean library paths and metadata for ambiguously named media files (saved as a plan, no files moved).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"library_duplicates\",\"description\":\"Detect duplicate movies/episodes and rank quality (4K/HDR/HEVC) without deleting files.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"library_gaps\",\"description\":\"Detect missing seasons/episodes in series from the Local Library.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"ai_library_assistant\",\"description\":\"Natural-language question about the local library, progress, gaps and downloads.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"}},\"required\":[\"prompt\"]},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"ai_translate_subtitles\",\"description\":\"Translate a non-English sidecar subtitle for a Local Library item to English using AI.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"ai_apply_organize_plan\",\"description\":\"Apply the AI organize plan by hardlinking/copying files into the library. Requires confirm=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"confirm\":{\"type\":\"boolean\"}},\"required\":[\"confirm\"]},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"ai_rollback_organize_plan\",\"description\":\"Remove files linked by the AI organize apply log.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"ai_expand_search\",\"description\":\"Expand a natural-language torrent request into 4 search query variants.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"ai_collections\",\"description\":\"Read AI-generated mood collections from the latest daily picks.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"ai_triage_downloads\",\"description\":\"Classify active downloads, tag them, suggest low-priority pauses and watch order.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"ai_apply_triage\",\"description\":\"Pause low-priority downloads from the AI triage plan. Requires confirm=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"confirm\":{\"type\":\"boolean\"}},\"required\":[\"confirm\"]},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"ai_daily_digest\",\"description\":\"Generate the AI daily digest (new picks, completed downloads, missing subtitles, storage warnings).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}}")
     out.push("]}")
     out
 }
 
 fn ai_mcp_resources_json() -> str {
-    "{\"resources\":[{\"uri\":\"torlink://status\",\"name\":\"Torlink status\",\"description\":\"App, library, downloads and server status\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://library\",\"name\":\"Local Library\",\"description\":\"Scanned local movies and episodes\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://downloads\",\"name\":\"Downloads\",\"description\":\"Active downloads and history\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://settings\",\"name\":\"Settings\",\"description\":\"Redacted Torlink configuration\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-suggestions\",\"name\":\"AI suggestions\",\"description\":\"Latest AI daily movie/TV picks\",\"mimeType\":\"application/json\"}]}".clone()
+    "{\"resources\":[{\"uri\":\"torlink://status\",\"name\":\"Torlink status\",\"description\":\"App, library, downloads and server status\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://library\",\"name\":\"Local Library\",\"description\":\"Scanned local movies and episodes\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://downloads\",\"name\":\"Downloads\",\"description\":\"Active downloads and history\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://settings\",\"name\":\"Settings\",\"description\":\"Redacted Torlink configuration\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-suggestions\",\"name\":\"AI suggestions\",\"description\":\"Latest AI daily movie/TV picks\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-collections\",\"name\":\"AI mood collections\",\"description\":\"AI-generated mood collections\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-triage\",\"name\":\"AI download triage\",\"description\":\"Latest AI download triage plan\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-digest\",\"name\":\"AI daily digest\",\"description\":\"Latest AI daily digest text\",\"mimeType\":\"text/plain\"}]}".clone()
 }
 
 fn ai_tool_invoke(name: str, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, AiSys, http.Client, std.tasks.Tasks } {
@@ -120,6 +131,68 @@ fn ai_tool_invoke(name: str, args: std.json.Cursor) -> Result<str, str> needs { 
     if name == "ai_organize_plan" {
         return ai_task_organize()
     }
+    if name == "library_duplicates" {
+        let items = load_local_library()
+        let groups = local_find_duplicates(items)
+        let out = "{\"ok\":true,\"count\":${groups.len()},\"groups\":["
+        for i in 0..groups.len() {
+            if i > 0u64 { out.push(",") }
+            let g = groups[i].clone()
+            out.push("{\"key\":${jstr(g.key.clone())},\"title\":${jstr(g.title.clone())},\"bestId\":${jstr(g.best_id.clone())},\"bestLabel\":${jstr(g.best_label.clone())},\"bestPath\":${jstr(g.best_path.clone())},\"bestScore\":${g.best_score},\"othersCount\":${g.others.len()}}")
+        }
+        out.push("]}")
+        return .Ok(out)
+    }
+    if name == "library_gaps" {
+        let items = load_local_library()
+        let gaps = local_series_gaps(items)
+        let out = "{\"ok\":true,\"count\":${gaps.len()},\"gaps\":["
+        for i in 0..gaps.len() {
+            if i > 0u64 { out.push(",") }
+            let g = gaps[i].clone()
+            out.push("{\"seriesName\":${jstr(g.series_name.clone())},\"season\":${g.season},\"episode\":${g.episode},\"query\":${jstr(g.query.clone())}}")
+        }
+        out.push("]}")
+        return .Ok(out)
+    }
+    if name == "ai_library_assistant" {
+        let prompt = ai_arg_str(args, "prompt", "".clone())
+        return ai_task_assistant(prompt)
+    }
+    if name == "ai_translate_subtitles" {
+        let id = ai_arg_str(args, "id", "".clone())
+        return ai_translate_subs_for(id)
+    }
+    if name == "ai_apply_organize_plan" {
+        let confirm = ai_arg_bool(args, "confirm", false)
+        if !confirm { return .Err("Confirmation required: pass confirm=true.".clone()) }
+        let lib = serve_library_dir()
+        let (applied, skipped, failed, total) = local_apply_organize_plan(lib.clone(), now_secs_now())
+        let out = "{\"ok\":true,\"applied\":${applied},\"skipped\":${skipped},\"failed\":${failed},\"planned\":${total},\"libraryDir\":${jstr(lib.clone())}}".clone()
+        return .Ok(out)
+    }
+    if name == "ai_rollback_organize_plan" {
+        let removed = local_rollback_organize()
+        return .Ok("{\"ok\":true,\"removed\":${removed}}".clone())
+    }
+    if name == "ai_expand_search" {
+        let query = ai_arg_str(args, "query", "".clone())
+        return ai_task_expand_query(query)
+    }
+    if name == "ai_collections" {
+        return ai_collections_result()
+    }
+    if name == "ai_triage_downloads" {
+        return ai_task_triage()
+    }
+    if name == "ai_apply_triage" {
+        let confirm = ai_arg_bool(args, "confirm", false)
+        if !confirm { return .Err("Confirmation required: pass confirm=true.".clone()) }
+        return ai_apply_triage_plan()
+    }
+    if name == "ai_daily_digest" {
+        return ai_task_digest()
+    }
     .Err("Unknown tool: ${name}")
 }
 
@@ -129,6 +202,12 @@ fn ai_mcp_read_resource(uri: str) -> Result<str, str> needs { std.sys.Env, std.s
     if uri == "torlink://downloads" { return ai_core_downloads_list() }
     if uri == "torlink://settings" { return ai_core_settings_get() }
     if uri == "torlink://ai-suggestions" { return ai_suggestions_result(false) }
+    if uri == "torlink://ai-collections" { return ai_collections_result() }
+    if uri == "torlink://ai-triage" { return ai_triage_result() }
+    if uri == "torlink://ai-digest" {
+        let text = match serve_read_text(ai_digest_path()) { .Some(t) => t, .None => "".clone() }
+        return .Ok(text)
+    }
     .Err("Unknown resource: ${uri}")
 }
 

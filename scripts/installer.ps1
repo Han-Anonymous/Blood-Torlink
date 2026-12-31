@@ -43,7 +43,7 @@ try {
     if (-not $isccExe) {
         throw "ISCC.exe not found. Install Inno Setup 6 (https://jrsoftware.org/isdl.php) or pass -Iscc <path> / set INNO_SETUP_ISCC."
     }
-    foreach ($f in @("dist\torlink.exe", "dist\tools\aria2c.exe", "dist\tools\aria2c-COPYING.txt", "dist\tools\aria2c-AUTHORS.txt", "README.md", "THIRD-PARTY.md")) {
+    foreach ($f in @("dist\torlink.exe", "dist\torlink-cli.exe", "dist\tools\aria2c.exe", "dist\tools\aria2c-COPYING.txt", "dist\tools\aria2c-AUTHORS.txt", "README.md", "THIRD-PARTY.md")) {
         if (-not (Test-Path -LiteralPath $f)) { throw "missing installer input: $f (run scripts\build.ps1 first)" }
     }
     $iss = Join-Path $root "installer\Torlink.iss"

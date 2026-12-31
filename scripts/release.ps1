@@ -49,7 +49,7 @@ try {
         & (Join-Path $PSScriptRoot "build.ps1") -Blood $Blood
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
-    foreach ($f in @("dist\torlink.exe", "dist\tools\aria2c.exe", "dist\tools\aria2c-COPYING.txt", "dist\tools\aria2c-AUTHORS.txt")) {
+    foreach ($f in @("dist\torlink.exe", "dist\torlink-cli.exe", "dist\tools\aria2c.exe", "dist\tools\aria2c-COPYING.txt", "dist\tools\aria2c-AUTHORS.txt")) {
         if (-not (Test-Path -LiteralPath $f)) { throw "missing portable build file: $f (run scripts\build.ps1 first)" }
     }
     $setupPath = Join-Path $root "dist\$setupAssetName"
@@ -62,6 +62,7 @@ try {
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
     Compress-Archive -LiteralPath @(
         (Join-Path $root "dist\torlink.exe"),
+        (Join-Path $root "dist\torlink-cli.exe"),
         (Join-Path $root "dist\tools")
     ) -DestinationPath $zip -CompressionLevel Optimal
     Write-Host "Packaged $zip ($([math]::Round((Get-Item $zip).Length / 1MB, 2)) MB)"

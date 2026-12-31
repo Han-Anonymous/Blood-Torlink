@@ -97,3 +97,18 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] QR encodes the same embed URL used by the desktop WebView2 player, so scanning opens the embedded player directly in the phone browser without Streamyfin.
 - [x] QR PNG generated in memory via native `torlink_qr_png` (temp PNG deleted immediately); dedicated upload pipeline reuses GPU image cache.
 - Verification: `blood check`, `blood test` (27/27), `blood lint` (0 findings), `scripts/build.ps1`.
+
+---
+
+# v0.10.0 - AI-ready CLI + MCP interface
+
+- [x] Shared core operations in `ai.blood` (status, torrent search via existing net workers, downloads list/wait/queue actions, local library list/scan/play, mobile QR generation, redacted settings get/set).
+- [x] JSON CLI dispatcher: `status`, `search`, `downloads list|add|pause|resume|remove|wait`, `library list|scan|organize|play`, `qr play`, `settings get|set`, `help`.
+- [x] MCP stdio server in `ai_mcp.blood`: initialize/ping, tools/list + tools/call (11 tools with readOnlyHint annotations), resources/list + resources/read (4 resources), prompts/list, JSON-RPC errors.
+- [x] Console-subsystem launcher `torlink-cli.exe` (subpackage `cli-launcher`) forwards args/stdin/stdout and propagates exit codes so PowerShell/agent hosts wait properly; MCP pipes work cleanly.
+- [x] Durable GUI command queue `%LOCALAPPDATA%\torlink\data\ai-control.txt` consumed in Tick (play_local, download_add/pause/resume/remove, library_reload, set_sequential, set_source, set_lang); GUI auto-launched when a queued write needs it.
+- [x] Security/AI-native controls: secrets redacted (DPAPI keys stay protected), download dir scoped to config, validation/control-character rejection, audit log `ai-audit.log`, read-only MCP hints, no new listening sockets.
+- [x] Docs: `docs/AI.md` with CLI reference, OpenCode/Hermes MCP config examples, architecture and safety notes; README AI section.
+- Verified isolated-profile CLI and MCP: status, library list/filter, library scan/organize, qr PNG, settings get/set queue, downloads add validation, live torrent search, MCP initialize/tools/list/tools/call/resources/read, console launcher exit codes and piped stdio.
+- Verification baseline: `blood check`, `blood test` (28/28), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.10.0**.

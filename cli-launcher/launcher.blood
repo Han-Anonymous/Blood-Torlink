@@ -1,0 +1,15 @@
+/// Console-subsystem launcher for Torlink's AI CLI and MCP server. Forwards stdio
+/// to torlink.exe and propagates its exit code so shells wait like a normal CLI.
+namespace launcher
+
+pub extern service LauncherSys {
+    fn launch() -> i32 = "torlink_cli_launch"
+}
+
+pub fn main() -> u8 {
+    provide { LauncherSys } {
+        let code = LauncherSys.launch()
+        if code < 0 { return 1u8 }
+        code.to_u8()
+    }
+}

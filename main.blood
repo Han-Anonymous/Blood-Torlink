@@ -1264,6 +1264,85 @@ fn serve_save_inputs(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys,
     s.serve_msg_ok = true
 }
 
+fn ai_control_poll(mut s: AppState, eng_sink: std.sync.Sink<EngineReq>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, WebPlayer, SecretSys } {
+    let path = ai_control_path()
+    let text = match serve_read_text(path.clone()) {
+        .Some(t) => t,
+        .None => return,
+    }
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    if text.trim().is_empty() { return }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 1u64 { continue }
+        let cmd = f[0u64].clone()
+        if cmd == "play_local" && f.len() >= 2u64 {
+            let id = f[1u64].clone()
+            if s.local_items.is_empty() {
+                s.local_items = load_local_library()
+                s.local_loaded = true
+            }
+            match local_item_by_id(s.local_items.clone(), id.clone()) {
+                .Some(it) => { local_play_item(mut s, it) },
+                .None => set_notice(mut s, "AI: local library item not found.", 3u64),
+            }
+        } else if cmd == "download_add" && f.len() >= 2u64 {
+            let magnet = f[1u64].clone()
+            match parse_input(magnet.clone()) {
+                .Some(p) => {
+                    let dir = s.config.download_dir.clone()
+                    if queue_download(mut s, p.info_hash.clone(), p.name.clone(), p.magnet.clone(), "ai".clone(), dir, s.config.sequential_download, eng_sink) {
+                        set_notice(mut s, "AI queued download: ${truncate(p.name.clone(), 44u64)}", 1u64)
+                    } else {
+                        set_notice(mut s, "AI download could not be queued.", 3u64)
+                    }
+                }
+                .None => set_notice(mut s, "AI: invalid magnet link.", 3u64),
+            }
+        } else if (cmd == "download_pause" || cmd == "download_resume" || cmd == "download_remove") && f.len() >= 2u64 {
+            let id = f[1u64].clone()
+            match find_download_index(s, id.clone()) {
+                .Some(i) => {
+                    if cmd == "download_pause" {
+                        s.downloads[i].status = DL_PAUSED
+                        s.downloads[i].speed = 0u64
+                        s.downloads[i].eta = 0u64
+                        let _ = eng_sink.try_send(EngineReq.Pause { id: id.clone() })
+                        set_notice(mut s, "AI paused download.", 0u64)
+                    } else if cmd == "download_resume" {
+                        if s.downloads[i].status != DL_FAILED {
+                            s.downloads[i].status = DL_QUEUED
+                            let _ = eng_sink.try_send(EngineReq.Resume { id: id.clone() })
+                            set_notice(mut s, "AI resumed download.", 1u64)
+                        }
+                    } else {
+                        let nm = s.downloads[i].name.clone()
+                        let _ = eng_sink.try_send(EngineReq.Cancel { id: id.clone() })
+                        let _ = remove_download_by_id(mut s, id.clone())
+                        set_notice(mut s, "AI removed download: ${truncate(clean_text(nm), 40u64)}", 0u64)
+                    }
+                    persist_state(s)
+                }
+                .None => set_notice(mut s, "AI: download not found.", 3u64),
+            }
+        } else if cmd == "library_reload" {
+            s.local_scan_dirty = true
+        } else if cmd == "set_sequential" && f.len() >= 2u64 {
+            s.config.sequential_download = f[1u64] == "1"
+            let _ = save_config(s.config.clone())
+        } else if cmd == "set_source" && f.len() >= 2u64 {
+            s.stream_data.source = f[1u64].clone()
+            let _ = save_stream_data(s.stream_data.clone())
+        } else if cmd == "set_lang" && f.len() >= 2u64 {
+            s.stream_data.lang = f[1u64].clone()
+            let _ = save_stream_data(s.stream_data.clone())
+        }
+    }
+}
+
 fn handle_msg(
     mut s: AppState,
     move msg: Msg,
@@ -1280,6 +1359,7 @@ fn handle_msg(
             s.ticks += 1u64
             s.now_secs = now_secs_now()
             drain_events(mut s, evt_ch)
+            ai_control_poll(mut s, eng_sink)
             stream_qr_sync(mut s)
             local_tick(mut s, stream_sink)
             schedule_thumbs(mut s, thumb_sink)
@@ -2467,6 +2547,7 @@ pub fn main() -> u8 {
         ui.desktop.DesktopSys,
         ui.desktop.Host.Live,
         ClipboardSys,
+        CliSys,
         UpdateSys,
         WebPlayer,
         AppSys,
@@ -2497,6 +2578,13 @@ pub fn main() -> u8 {
         if args.len() >= 1u64 && args[0u64] == "--prefetch" {
             let force = args.len() >= 2u64 && (args[1u64] == "--force" || args[1u64] == "-f")
             return prefetch_mode(force)
+        }
+        if args.len() >= 1u64 {
+            let a0 = args[0u64].clone()
+            if a0 == "mcp" || a0 == "--mcp" { return ai_mcp_serve() }
+            if a0 == "help" || a0 == "--help" || a0 == "-h" || a0 == "status" || a0 == "search" || a0 == "downloads" || a0 == "library" || a0 == "qr" || a0 == "settings" {
+                return ai_cli_run(args)
+            }
         }
         if AppSys.claim_single_instance() == 0 { return 0 }
         let exe_path = if args.len() > 0u64 { args[0u64].clone() } else { "".clone() }

@@ -101,6 +101,15 @@ The executable is linked as a Windows GUI-subsystem app (`/SUBSYSTEM:WINDOWS`) a
 - Queue and history live at `%LOCALAPPDATA%\torlink\data\downloads.json` and `history.json`; Stream state at `stream.json`; caches under `cache\`; staged updates under `data\updates\`.
 - “Copy magnet” uses a tiny native Win32 helper (`native/torlink_win.c`).
 
+## AI CLI & MCP (local agents)
+
+Torlink is AI-ready out of the box with a shared local control layer exposed two ways:
+
+- **JSON CLI**: `torlink-cli.exe status`, `search <query>`, `downloads list|add|pause|resume|remove|wait`, `library list|scan|organize|play`, `qr play <movie|tv> <tmdb-id>`, `settings get|set`.
+- **MCP stdio server**: `torlink-cli.exe mcp` exposes tools (`status`, `search_torrents`, `list_downloads`, `add_download`, `control_download`, `library_list`, `library_scan`, `library_play`, `movie_qr`, `get_settings`, `set_setting`) and resources (`torlink://status`, `torlink://library`, `torlink://downloads`, `torlink://settings`) for OpenCode, Hermes Desktop and other MCP hosts.
+
+`torlink-cli.exe` is a tiny console launcher that forwards stdio and exit codes to `torlink.exe`, so PowerShell/agent shells wait properly and see exit codes. Outputs are compact JSON, secrets are always redacted (keys stay DPAPI-protected), write actions queue to the running desktop app (launched automatically if needed), and calls are logged to `%LOCALAPPDATA%\torlink\data\ai-audit.log`. See [docs/AI.md](docs/AI.md) for examples, MCP configuration and safety details.
+
 ## Notes & known limits
 
 - **Bittorrented** currently answers `HTTP 401` from its API without credentials; the app reports it as offline while the other seven sources work. The source is kept so it starts working again if the upstream API reopens.

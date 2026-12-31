@@ -372,3 +372,128 @@ __declspec(dllexport) int32_t torlink_ffmpeg_remux(const uint8_t *input, size_t 
     CloseHandle(th);
     return 1;
 }
+
+/* ---------------- AI CLI / MCP stdio helpers ---------------- */
+
+static HANDLE g_cli_in = INVALID_HANDLE_VALUE;
+static HANDLE g_cli_out = INVALID_HANDLE_VALUE;
+static unsigned char g_cli_line_buf[262144];
+static size_t g_cli_line_len = 0;
+static size_t g_cli_line_pos = 0;
+static int g_cli_in_eof = 0;
+
+static HANDLE cli_std_handle(DWORD which, DWORD access, const wchar_t *console_name) {
+    HANDLE h = GetStdHandle(which);
+    if (h != NULL && h != INVALID_HANDLE_VALUE) {
+        DWORD t = GetFileType(h);
+        if (t != FILE_TYPE_UNKNOWN) return h;
+    }
+    AttachConsole(ATTACH_PARENT_PROCESS);
+    h = GetStdHandle(which);
+    if (h != NULL && h != INVALID_HANDLE_VALUE) {
+        DWORD t = GetFileType(h);
+        if (t != FILE_TYPE_UNKNOWN) return h;
+    }
+    return CreateFileW(console_name, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, 0, NULL);
+}
+
+__declspec(dllexport) int32_t torlink_cli_write(const uint8_t *buf, size_t len) {
+    if (g_cli_out == INVALID_HANDLE_VALUE) {
+        g_cli_out = cli_std_handle(STD_OUTPUT_HANDLE, GENERIC_WRITE, L"CONOUT$");
+    }
+    if (g_cli_out == INVALID_HANDLE_VALUE || g_cli_out == NULL) return 0;
+    if (!buf || len == 0) return 1;
+    size_t off = 0;
+    while (off < len) {
+        DWORD chunk = (DWORD)((len - off) > 65536 ? 65536 : (len - off));
+        DWORD wrote = 0;
+        if (!WriteFile(g_cli_out, buf + off, chunk, &wrote, NULL) || wrote == 0) return 0;
+        off += wrote;
+    }
+    return 1;
+}
+
+__declspec(dllexport) int32_t torlink_cli_read_line(uint8_t *out, size_t cap) {
+    if (g_cli_in == INVALID_HANDLE_VALUE) {
+        g_cli_in = cli_std_handle(STD_INPUT_HANDLE, GENERIC_READ, L"CONIN$");
+    }
+    if (g_cli_in == INVALID_HANDLE_VALUE || g_cli_in == NULL) return -1;
+    if (!out || cap == 0) return -2;
+    for (;;) {
+        size_t scan = g_cli_line_pos;
+        while (scan < g_cli_line_len) {
+            if (g_cli_line_buf[scan] == '\n') {
+                size_t n = scan - g_cli_line_pos;
+                if (n > 0 && g_cli_line_buf[g_cli_line_pos + n - 1] == '\r') n--;
+                if (n >= cap) {
+                    g_cli_line_pos = scan + 1;
+                    return -2;
+                }
+                if (n > 0) memcpy(out, g_cli_line_buf + g_cli_line_pos, n);
+                g_cli_line_pos = scan + 1;
+                return (int32_t)n;
+            }
+            scan++;
+        }
+        if (g_cli_line_pos > 0) {
+            size_t rem = g_cli_line_len - g_cli_line_pos;
+            if (rem > 0) memmove(g_cli_line_buf, g_cli_line_buf + g_cli_line_pos, rem);
+            g_cli_line_len = rem;
+            g_cli_line_pos = 0;
+        }
+        if (g_cli_in_eof) {
+            if (g_cli_line_len > 0) {
+                size_t n = g_cli_line_len;
+                if (n > 0 && g_cli_line_buf[n - 1] == '\r') n--;
+                if (n >= cap) { g_cli_line_len = 0; return -2; }
+                if (n > 0) memcpy(out, g_cli_line_buf, n);
+                g_cli_line_len = 0;
+                return (int32_t)n;
+            }
+            return -1;
+        }
+        if (g_cli_line_len >= sizeof(g_cli_line_buf) - 1) {
+            g_cli_line_len = 0;
+            return -2;
+        }
+        DWORD got = 0;
+        if (!ReadFile(g_cli_in, g_cli_line_buf + g_cli_line_len,
+                      (DWORD)(sizeof(g_cli_line_buf) - 1 - g_cli_line_len), &got, NULL) || got == 0) {
+            g_cli_in_eof = 1;
+        } else {
+            g_cli_line_len += got;
+        }
+    }
+}
+
+__declspec(dllexport) int32_t torlink_ui_running(void) {
+    HANDLE h = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\TorlinkMainUIInstance");
+    if (h == NULL) return 0;
+    CloseHandle(h);
+    return 1;
+}
+
+__declspec(dllexport) int32_t torlink_launch_gui(void) {
+    wchar_t exe[4096];
+    DWORD n = GetModuleFileNameW(NULL, exe, 4096);
+    if (n == 0 || n >= 4096) return 0;
+    wchar_t cmd[4200];
+    int m = swprintf(cmd, 4200, L"\"%ls\"", exe);
+    if (m <= 0 || m >= 4200) return 0;
+    wchar_t cwd[4096];
+    wcscpy(cwd, exe);
+    wchar_t *slash = wcsrchr(cwd, L'\\');
+    if (slash != NULL) *slash = L'\0'; else cwd[0] = L'\0';
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, CREATE_NEW_PROCESS_GROUP, NULL,
+                        cwd[0] != L'\0' ? cwd : NULL, &si, &pi)) return 0;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+

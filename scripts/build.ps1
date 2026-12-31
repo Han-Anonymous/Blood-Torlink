@@ -31,12 +31,24 @@ try {
     & $bloodExe build torlink.main -o torlink.exe
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    Push-Location (Join-Path $root "cli-launcher")
+    try {
+        & $bloodExe check
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & $bloodExe build launcher.main -o ..\torlink-cli.exe
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    finally {
+        Pop-Location
+    }
+
     foreach ($f in @("tools\aria2c.exe", "tools\aria2c-COPYING.txt", "tools\aria2c-AUTHORS.txt")) {
         if (-not (Test-Path -LiteralPath $f)) { throw "missing bundled file: $f" }
     }
     $dist = Join-Path $root $OutputDir
     New-Item -ItemType Directory -Force -Path (Join-Path $dist "tools") | Out-Null
     Copy-Item -LiteralPath "torlink.exe" -Destination (Join-Path $dist "torlink.exe") -Force
+    Copy-Item -LiteralPath "torlink-cli.exe" -Destination (Join-Path $dist "torlink-cli.exe") -Force
     foreach ($f in @("aria2c.exe", "aria2c-COPYING.txt", "aria2c-AUTHORS.txt")) {
         Copy-Item -LiteralPath (Join-Path "tools" $f) -Destination (Join-Path (Join-Path $dist "tools") $f) -Force
     }

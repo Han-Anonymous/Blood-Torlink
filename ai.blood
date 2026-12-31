@@ -1,0 +1,683 @@
+/// AI-native local interface for Torlink Desktop: JSON CLI commands backed by
+/// shared core operations. All outputs avoid secrets; write actions go through
+/// a durable command queue consumed by the GUI, or update config directly when
+/// the UI is not running.
+namespace torlink
+
+pub extern service CliSys {
+    fn write(data: [u8]) -> i32 = "torlink_cli_write"
+    fn read_line(mut out: [u8]) -> i32 = "torlink_cli_read_line"
+    fn ui_running() -> i32 = "torlink_ui_running"
+    fn launch_gui() -> i32 = "torlink_launch_gui"
+}
+
+struct AiSourceStat {
+    id: str = "",
+    label: str = "",
+    ok: bool = false,
+    count: u64 = 0u64,
+    error: str = "",
+}
+
+fn ai_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn ai_write_out(text: str) -> bool needs { CliSys } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    CliSys.write(bytes.view_of()) == 1
+}
+
+pub fn ai_control_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-control.txt".clone()
+}
+
+pub fn ai_audit_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-audit.log".clone()
+}
+
+pub fn ai_audit(action: str, detail: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let clean = detail.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    let line = "${now_secs_now()}\t${action}\t${truncate(clean, 300u64)}\n".clone()
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    let path = ai_audit_path()
+    let prev = match ai_read_text(path.clone()) {
+        .Some(t) => if t.len() > 200_000u64 { "".clone() } else { t },
+        .None => "".clone(),
+    }
+    match (try std.sys.write_text(path, "${prev}${line}".clone())) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+fn ai_queue_command(line: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let clean = line.replace("\r", " ").replace("\n", " ").trim().clone()
+    if clean.is_empty() { return false }
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let path = ai_control_path()
+    let prev = match ai_read_text(path.clone()) { .Some(t) => t, .None => "".clone() }
+    match (try std.sys.write_text(path, "${prev}${clean}\n".clone())) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn ai_ensure_gui() -> bool needs { CliSys } {
+    if CliSys.ui_running() != 0 { return false }
+    CliSys.launch_gui() == 1
+}
+
+fn ai_flag_value(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == name {
+            if i + 1u64 < args.len() { return .Some(args[i + 1u64].clone()) }
+        }
+    }
+    .None
+}
+
+fn ai_flag_first(args: Vec<str>, a: str, b: str) -> Option<str> {
+    match ai_flag_value(args.clone(), a.clone()) {
+        .Some(v) => .Some(v),
+        .None => ai_flag_value(args, b),
+    }
+}
+
+fn ai_has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args {
+        if a == name { return true }
+    }
+    false
+}
+
+fn ai_flag_takes_value(a: str) -> bool {
+    a == "--query" || a == "-q" || a == "--type" || a == "--limit" || a == "--category" || a == "-c"
+        || a == "--title" || a == "--source" || a == "--out" || a == "--key" || a == "--value" || a == "--timeout"
+}
+
+fn ai_positionals(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--json" || a == "--yes" || a == "--organize" || a == "--pretty" {
+            i += 1u64
+            continue
+        }
+        if ai_flag_takes_value(a.clone()) {
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--") || (a.starts_with("-") && a.len() == 2u64) {
+            i += 1u64
+            continue
+        }
+        out.push(a)
+        i += 1u64
+    }
+    out
+}
+
+fn ai_lower(s: str) -> str {
+    std.text.ascii_lower_str(s.trim().clone())
+}
+
+fn ai_parse_limit(raw: Option<str>, fallback: u64) -> u64 {
+    match raw {
+        .Some(v) => {
+            let n = parse_u64_loose(v)
+            if n == 0u64 { fallback } else { n }
+        }
+        .None => fallback,
+    }
+}
+
+fn ai_torrent_json(r: TorrentResult) -> str {
+    "{\"infoHash\":${jstr(r.info_hash.clone())},\"name\":${jstr(truncate(r.name.clone(), 110u64))},\"sizeBytes\":${r.size_bytes},\"seeders\":${r.seeders},\"leechers\":${r.leechers},\"source\":${jstr(r.source.clone())}}".clone()
+}
+
+fn ai_dl_status_label(st: u64) -> str {
+    match st {
+        DL_QUEUED => "queued".clone(),
+        DL_DOWNLOADING => "downloading".clone(),
+        DL_PAUSED => "paused".clone(),
+        DL_FAILED => "failed".clone(),
+        _ => "unknown".clone(),
+    }
+}
+
+fn ai_seed_status_label(st: u64) -> str {
+    match st {
+        SEED_ACTIVE => "seeding".clone(),
+        SEED_PAUSED => "paused".clone(),
+        SEED_MISSING => "missing".clone(),
+        _ => "ready".clone(),
+    }
+}
+
+fn ai_download_json(d: DownloadItem) -> str {
+    let pct = if d.total_bytes > 0u64 { (d.done_bytes * 100u64) / d.total_bytes } else { 0u64 }
+    "{\"id\":${jstr(d.id.clone())},\"name\":${jstr(truncate(d.name.clone(), 100u64))},\"source\":${jstr(d.source.clone())},\"dir\":${jstr(d.dir.clone())},\"status\":${jstr(ai_dl_status_label(d.status))},\"progressPercent\":${pct},\"totalBytes\":${d.total_bytes},\"doneBytes\":${d.done_bytes},\"speed\":${d.speed},\"peers\":${d.peers},\"eta\":${d.eta},\"error\":${jstr(d.error.clone())}}".clone()
+}
+
+fn ai_history_json(h: HistoryItem) -> str {
+    "{\"id\":${jstr(h.id.clone())},\"name\":${jstr(truncate(h.name.clone(), 100u64))},\"source\":${jstr(h.source.clone())},\"dir\":${jstr(h.dir.clone())},\"sizeBytes\":${h.size_bytes},\"completedAt\":${h.completed_at},\"seedEnabled\":${if h.seed_enabled { "true" } else { "false" }},\"seedStatus\":${jstr(ai_seed_status_label(h.seed_status))},\"uploaded\":${h.uploaded},\"uploadSpeed\":${h.upload_speed},\"peers\":${h.peers}}".clone()
+}
+
+fn ai_library_item_json(it: LocalItem) -> str {
+    let prog = it.progress_ticks / 10_000_000u64
+    let runtime = it.runtime_ticks / 10_000_000u64
+    "{\"id\":${jstr(it.id.clone())},\"kind\":${jstr(it.kind.clone())},\"title\":${jstr(truncate(it.title.clone(), 100u64))},\"seriesName\":${jstr(truncate(it.series_name.clone(), 100u64))},\"season\":${it.season},\"episode\":${it.episode},\"year\":${it.year},\"rating\":${jstr(it.rating_text.clone())},\"genres\":${jstr(it.genres.clone())},\"runtimeSeconds\":${runtime},\"progressSeconds\":${prog},\"played\":${if it.played { "true" } else { "false" }},\"favorite\":${if it.favorite { "true" } else { "false" }},\"container\":${jstr(it.container.clone())},\"sizeBytes\":${it.size},\"subtitles\":${it.subs.len()},\"path\":${jstr(it.path.clone())}}".clone()
+}
+
+pub fn ai_core_status() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AppSys, SecretSys, CliSys } {
+    let cfg = load_config()
+    let downloads = load_downloads()
+    let history = load_history()
+    let items = load_local_library()
+    let scfg = load_serve_cfg()
+    let sstatus = load_serve_status()
+    let sdata = load_stream_data()
+    let active = 0u64
+    let failed = 0u64
+    for d in downloads.clone() {
+        if d.status == DL_FAILED { failed += 1u64 }
+        else if d.status != DL_PAUSED { active += 1u64 }
+    }
+    let seeding = 0u64
+    for h in history.clone() {
+        if h.seed_enabled && h.seed_status == SEED_ACTIVE { seeding += 1u64 }
+    }
+    let movies = 0u64
+    let episodes = 0u64
+    for it in items.clone() {
+        if it.kind == "movie" { movies += 1u64 } else if it.kind == "episode" { episodes += 1u64 }
+    }
+    let ffmpeg = AppSys.ffmpeg_available() != 0
+    let gui = CliSys.ui_running() != 0
+    let out = "{\"ok\":true,\"app\":\"torlink\",\"version\":${jstr(APP_VERSION.clone())},\"guiRunning\":${if gui { "true" } else { "false" }},\"config\":{\"downloadDir\":${jstr(cfg.download_dir.clone())},\"sequentialDownload\":${if cfg.sequential_download { "true" } else { "false" }},\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }}},\"stream\":{\"tmdbKeyConfigured\":${if sdata.api_key.is_empty() { "false" } else { "true" }},\"openSubtitlesKeyConfigured\":${if sdata.os_api_key.is_empty() { "false" } else { "true" }},\"language\":${jstr(sdata.lang.clone())},\"source\":${jstr(sdata.source.clone())}},\"server\":{\"enabled\":${if scfg.enabled { "true" } else { "false" }},\"running\":${if sstatus.running { "true" } else { "false" }},\"port\":${scfg.port},\"localUrl\":${jstr(serve_local_url(scfg.port))},\"allowLan\":${if scfg.allow_lan { "true" } else { "false" }},\"mediaDir\":${jstr(scfg.media_dir.clone())},\"libraryDir\":${jstr(scfg.library_dir.clone())},\"libraryItems\":${sstatus.library_items},\"activeClients\":${sstatus.active_clients}},\"downloads\":{\"total\":${downloads.len()},\"active\":${active},\"failed\":${failed},\"seeding\":${seeding},\"history\":${history.len()}},\"library\":{\"items\":${items.len()},\"movies\":${movies},\"episodes\":${episodes}},\"ffmpeg\":${if ffmpeg { "true" } else { "false" }}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_core_search(query: str, category: str, limit: u64) -> Result<str, str> needs { http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs } {
+    let q = query.trim().clone()
+    if q.is_empty() { return .Err("Search query is required.".clone()) }
+    let cfg = load_config()
+    let custom = custom_indexers(cfg.clone())
+    let total = BUILTIN_SOURCE_COUNT + custom.len()
+    let all: Vec<TorrentResult> = []
+    let stats: Vec<AiSourceStat> = []
+    let evt_ch = std.sync.Channel.unbounded<AppEvent>()
+    let evt_sink = evt_ch.sink()
+    let net_ch = std.sync.Channel.new<NetReq>(8u64)
+    let net_sink = net_ch.sink()
+    let done = 0u64
+    scope {
+        let task = fork {
+            let ws = evt_sink.share()
+            net_worker(net_ch, ws)
+        }
+        let _ = net_sink.try_send(NetReq.Search { generation: 1u64, query: q.clone(), indexers: custom.clone() })
+        let idle = 0u64
+        while done < total && idle < 35u64 {
+            match evt_ch.recv_timeout(1_000_000_000u64) {
+                .Ok(ev) => match ev {
+                    AppEvent.SourceDone { generation: _, idx: _, source_id, label, tag: _, groups: _, reports_health: _, results, error } => {
+                        done += 1u64
+                        let cnt = results.len()
+                        let ok = error.is_empty()
+                        if ok && cnt > 0u64 { let _ = dedupe_add(mut all, results) }
+                        stats.push(AiSourceStat { id: source_id, label, ok, count: cnt, error })
+                    }
+                    _ => (),
+                },
+                .Err(_) => { idle += 1u64 }
+            }
+        }
+        let _ = net_sink.try_send(NetReq.Shutdown)
+        std.sync.Sink.close(net_sink)
+        std.sync.Sink.release(move net_sink)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move task)
+        std.sync.Sink.release(move evt_sink)
+        std.sync.Channel.release(move evt_ch)
+        std.sync.Channel.release(move net_ch)
+    }
+    let cat = match ai_lower(category.clone()) {
+        "games" => CAT_GAMES,
+        "movies" => CAT_MOVIES,
+        "tv" => CAT_TV,
+        "anime" => CAT_ANIME,
+        _ => CAT_ALL,
+    }
+    let sorted = filter_and_sort(all, cat, false, "".clone(), 0u64)
+    let lim = if limit == 0u64 { 20u64 } else if limit > 50u64 { 50u64 } else { limit }
+    let n = if sorted.len() < lim { sorted.len() } else { lim }
+    let out = "{\"ok\":true,\"query\":${jstr(q.clone())},\"total\":${sorted.len()},\"count\":${n},\"results\":["
+    for i in 0..n {
+        if i > 0u64 { out.push(",") }
+        out.push(ai_torrent_json(sorted[i].clone()))
+    }
+    out.push("],\"sources\":[")
+    for i in 0..stats.len() {
+        if i > 0u64 { out.push(",") }
+        let st = stats[i].clone()
+        out.push("{\"id\":${jstr(st.id.clone())},\"label\":${jstr(st.label.clone())},\"ok\":${if st.ok { "true" } else { "false" }},\"count\":${st.count},\"error\":${jstr(st.error.clone())}}")
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
+pub fn ai_core_downloads_list() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let downloads = load_downloads()
+    let history = load_history()
+    let out = "{\"ok\":true,\"downloads\":["
+    for i in 0..downloads.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(ai_download_json(downloads[i].clone()))
+    }
+    out.push("],\"history\":[")
+    for i in 0..history.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(ai_history_json(history[i].clone()))
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
+pub fn ai_core_download_add(input: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, CliSys } {
+    let raw = input.trim().clone()
+    if raw.is_empty() { return .Err("A magnet URI or info hash is required.".clone()) }
+    if raw.contains("\t") || raw.contains("\n") || raw.contains("\r") { return .Err("Magnet contains invalid control characters.".clone()) }
+    let parsed = match parse_input(raw.clone()) {
+        .Some(v) => v,
+        .None => return .Err("Invalid magnet URI or info hash.".clone()),
+    }
+    if parsed.magnet.contains("\t") || parsed.magnet.contains("\n") || parsed.magnet.contains("\r") {
+        return .Err("Magnet contains invalid control characters.".clone())
+    }
+    if !ai_queue_command("download_add\t${parsed.magnet.clone()}") {
+        return .Err("Could not write the AI command queue.".clone())
+    }
+    let launched = ai_ensure_gui()
+    let out = "{\"ok\":true,\"queued\":true,\"id\":${jstr(parsed.info_hash.clone())},\"name\":${jstr(truncate(parsed.name.clone(), 100u64))},\"guiLaunched\":${if launched { "true" } else { "false" }}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_core_download_action(action: str, id: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, CliSys } {
+    let act = ai_lower(action.clone())
+    if act != "pause" && act != "resume" && act != "remove" {
+        return .Err("Action must be pause, resume or remove.".clone())
+    }
+    let clean_id = id.trim().clone()
+    if clean_id.is_empty() { return .Err("Download id is required.".clone()) }
+    if clean_id.contains("\t") || clean_id.contains("\n") || clean_id.contains("\r") {
+        return .Err("Invalid download id.".clone())
+    }
+    let downloads = load_downloads()
+    let found = false
+    for d in downloads {
+        if d.id == clean_id { found = true }
+    }
+    if !found { return .Err("Download not found: ${clean_id}") }
+    if !ai_queue_command("download_${act.clone()}\t${clean_id.clone()}") {
+        return .Err("Could not write the AI command queue.".clone())
+    }
+    let launched = ai_ensure_gui()
+    let out = "{\"ok\":true,\"queued\":true,\"id\":${jstr(clean_id.clone())},\"action\":${jstr(act.clone())},\"guiLaunched\":${if launched { "true" } else { "false" }}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_core_download_wait(id: str, timeout_secs: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let clean_id = id.trim().clone()
+    if clean_id.is_empty() { return .Err("Download id is required.".clone()) }
+    if clean_id.contains("\t") || clean_id.contains("\n") || clean_id.contains("\r") {
+        return .Err("Invalid download id.".clone())
+    }
+    let timeout = if timeout_secs == 0u64 { 60u64 } else if timeout_secs > 600u64 { 600u64 } else { timeout_secs }
+    let max_steps = timeout * 2u64
+    let step = 0u64
+    let seen = false
+    let last_status = "".clone()
+    let out = ""
+    while step <= max_steps {
+        let downloads = load_downloads()
+        let active = false
+        for d in downloads {
+            if d.id != clean_id { continue }
+            seen = true
+            active = true
+            let label = ai_dl_status_label(d.status)
+            if label != last_status || step == 0u64 {
+                last_status = label.clone()
+                let pct = if d.total_bytes > 0u64 { (d.done_bytes * 100u64) / d.total_bytes } else { 0u64 }
+                out.push("{\"event\":\"progress\",\"id\":${jstr(clean_id.clone())},\"name\":${jstr(truncate(d.name.clone(), 100u64))},\"status\":${jstr(label.clone())},\"progressPercent\":${pct},\"doneBytes\":${d.done_bytes},\"totalBytes\":${d.total_bytes},\"speed\":${d.speed},\"peers\":${d.peers}}\n")
+            }
+        }
+        if !active {
+            let history = load_history()
+            for h in history {
+                if h.id != clean_id { continue }
+                seen = true
+                out.push("{\"event\":\"completed\",\"ok\":true,\"id\":${jstr(clean_id.clone())},\"name\":${jstr(truncate(h.name.clone(), 100u64))},\"seedStatus\":${jstr(ai_seed_status_label(h.seed_status))},\"completedAt\":${h.completed_at}}\n")
+                return .Ok(out)
+            }
+            if !seen && step == 0u64 { return .Err("Download not found: ${clean_id}") }
+            if seen {
+                out.push("{\"event\":\"removed\",\"ok\":true,\"id\":${jstr(clean_id.clone())}}\n")
+                return .Ok(out)
+            }
+        }
+        if step >= max_steps { break }
+        step += 1u64
+        std.time.sleep(std.time.millis(500i64))
+    }
+    out.push("{\"event\":\"timeout\",\"ok\":false,\"id\":${jstr(clean_id.clone())},\"error\":\"Timed out waiting for download\"}\n")
+    .Ok(out)
+}
+
+pub fn ai_core_library_list(query: str, kind: str, limit: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let items = load_local_library()
+    let matched = local_filter_items(items.clone(), query.clone())
+    let k = ai_lower(kind.clone())
+    let filtered: Vec<LocalItem> = []
+    for it in matched {
+        if !k.is_empty() && k != "all" && k != "any" && it.kind != k { continue }
+        filtered.push(it.clone())
+    }
+    let lim = if limit == 0u64 { 50u64 } else if limit > 200u64 { 200u64 } else { limit }
+    let n = if filtered.len() < lim { filtered.len() } else { lim }
+    let out = "{\"ok\":true,\"total\":${filtered.len()},\"count\":${n},\"items\":["
+    for i in 0..n {
+        if i > 0u64 { out.push(",") }
+        out.push(ai_library_item_json(filtered[i].clone()))
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
+pub fn ai_core_library_scan(organize: bool) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, ServeSys, CliSys } {
+    let cfg = load_config()
+    let media = cfg.download_dir.clone()
+    let lib = serve_library_dir()
+    let linked = if organize { local_organize_downloads(media.clone(), lib.clone()) } else { 0u64 }
+    let scanned = local_run_scan(media.clone(), lib.clone())
+    let items = load_local_library()
+    if CliSys.ui_running() != 0 {
+        let _ = ai_queue_command("library_reload".clone())
+    }
+    let out = "{\"ok\":true,\"organize\":${if organize { "true" } else { "false" }},\"organized\":${linked},\"scanned\":${scanned},\"items\":${items.len()},\"downloadDir\":${jstr(media.clone())},\"libraryDir\":${jstr(lib.clone())}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_core_library_play(id: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, CliSys } {
+    let clean_id = id.trim().clone()
+    if clean_id.is_empty() { return .Err("Library item id is required.".clone()) }
+    if clean_id.contains("\t") || clean_id.contains("\n") || clean_id.contains("\r") {
+        return .Err("Invalid library item id.".clone())
+    }
+    let items = load_local_library()
+    let found = match local_item_by_id(items, clean_id.clone()) {
+        .Some(v) => v,
+        .None => return .Err("Library item not found: ${clean_id}"),
+    }
+    if !ai_queue_command("play_local\t${clean_id.clone()}") {
+        return .Err("Could not write the AI command queue.".clone())
+    }
+    let launched = ai_ensure_gui()
+    let out = "{\"ok\":true,\"queued\":true,\"id\":${jstr(clean_id.clone())},\"title\":${jstr(local_item_label(found.clone()))},\"guiLaunched\":${if launched { "true" } else { "false" }}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_core_movie_qr(media_type: str, tmdb_id: u64, title: str, source: str, out_path: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, SecretSys, ServeSys } {
+    let mt = ai_lower(media_type.clone())
+    if mt != "movie" && mt != "tv" { return .Err("mediaType must be movie or tv.".clone()) }
+    if tmdb_id == 0u64 { return .Err("tmdbId must be a positive TMDB id.".clone()) }
+    let sdata = load_stream_data()
+    let src = if source.trim().is_empty() { sdata.source.clone() } else { ai_lower(source.clone()) }
+    let defs = stream_sources()
+    let valid = false
+    for d in defs {
+        if d.id == src { valid = true }
+    }
+    if !valid { return .Err("Unknown stream source: ${src}") }
+    let se = if mt == "tv" { 1u64 } else { 0u64 }
+    let ep = if mt == "tv" { 1u64 } else { 0u64 }
+    let url = build_stream_url(src.clone(), mt.clone(), tmdb_id, se, ep, "".clone(), "".clone(), title.clone())
+    if url.is_empty() {
+        return .Err("This source needs TMDB details (IMDb/Kinopoisk ID or title) or does not support this media type. Try vidsrc/vidrift/vidfast.".clone())
+    }
+    let target = if out_path.trim().is_empty() {
+        let dir = "${data_dir()}\\share-qr"
+        match (try std.sys.Fs.make_dir_all(dir.clone())) {
+            .Ok(_) => (),
+            .Err(_) => return .Err("Could not create the share QR folder.".clone()),
+        }
+        "${dir}\\${mt.clone()}-${tmdb_id}.png".clone()
+    } else {
+        out_path.trim().clone()
+    }
+    let (folder, _file) = local_split_path(target.clone())
+    if folder != "." && !folder.is_empty() {
+        match (try std.sys.Fs.make_dir_all(folder)) {
+            .Ok(_) => (),
+            .Err(_) => return .Err("Could not create the QR output folder.".clone()),
+        }
+    }
+    let tb: Vec<u8> = std.bytes.of_str(url.clone())
+    let pb: Vec<u8> = std.bytes.of_str(target.clone())
+    if ServeSys.qr_png(tb.view_of(), pb.view_of()) != 1 {
+        return .Err("Could not generate the QR PNG.".clone())
+    }
+    let out = "{\"ok\":true,\"url\":${jstr(url.clone())},\"qrPng\":${jstr(target.clone())},\"source\":${jstr(src.clone())},\"mediaType\":${jstr(mt.clone())},\"tmdbId\":${tmdb_id}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_core_settings_get() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let cfg = load_config()
+    let sdata = load_stream_data()
+    let scfg = load_serve_cfg()
+    let out = "{\"ok\":true,\"config\":{\"downloadDir\":${jstr(cfg.download_dir.clone())},\"sequentialDownload\":${if cfg.sequential_download { "true" } else { "false" }},\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }},\"trackers\":${cfg.trackers.len()}},\"stream\":{\"tmdbKeyConfigured\":${if sdata.api_key.is_empty() { "false" } else { "true" }},\"openSubtitlesKeyConfigured\":${if sdata.os_api_key.is_empty() { "false" } else { "true" }},\"language\":${jstr(sdata.lang.clone())},\"source\":${jstr(sdata.source.clone())}},\"server\":{\"enabled\":${if scfg.enabled { "true" } else { "false" }},\"port\":${scfg.port},\"username\":${jstr(scfg.username.clone())},\"passwordConfigured\":true,\"allowLan\":${if scfg.allow_lan { "true" } else { "false" }},\"serverName\":${jstr(scfg.server_name.clone())},\"mediaDir\":${jstr(scfg.media_dir.clone())},\"libraryDir\":${jstr(scfg.library_dir.clone())}}}".clone()
+    .Ok(out)
+}
+
+fn ai_parse_bool(v: str) -> Option<bool> {
+    let s = ai_lower(v.clone())
+    if s == "1" || s == "true" || s == "on" || s == "yes" { return .Some(true) }
+    if s == "0" || s == "false" || s == "off" || s == "no" { return .Some(false) }
+    .None
+}
+
+pub fn ai_core_settings_set(key: str, value: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, SecretSys, CliSys } {
+    let k = key.trim().clone()
+    let v = value.trim().clone()
+    if v.is_empty() { return .Err("Setting value is required.".clone()) }
+    if v.contains("\t") || v.contains("\n") || v.contains("\r") { return .Err("Setting value contains invalid control characters.".clone()) }
+    if k == "sequentialDownload" {
+        let b = match ai_parse_bool(v.clone()) {
+            .Some(x) => x,
+            .None => return .Err("Value must be true or false.".clone()),
+        }
+        let gui = CliSys.ui_running() != 0
+        if gui {
+            if !ai_queue_command("set_sequential\t${if b { "1" } else { "0" }}") { return .Err("Could not write the AI command queue.".clone()) }
+        } else {
+            let cfg = load_config()
+            cfg.sequential_download = b
+            if !save_config(cfg.clone()) { return .Err("Could not save config.json.".clone()) }
+        }
+        let out = "{\"ok\":true,\"key\":\"sequentialDownload\",\"value\":${if b { "true" } else { "false" }},\"queued\":${if gui { "true" } else { "false" }}}".clone()
+        return .Ok(out)
+    }
+    if k == "stream.source" {
+        let src = ai_lower(v.clone())
+        let defs = stream_sources()
+        let valid = false
+        for d in defs { if d.id == src { valid = true } }
+        if !valid { return .Err("Unknown stream source: ${src}") }
+        let gui = CliSys.ui_running() != 0
+        if gui {
+            if !ai_queue_command("set_source\t${src.clone()}") { return .Err("Could not write the AI command queue.".clone()) }
+        } else {
+            let sdata = load_stream_data()
+            sdata.source = src.clone()
+            if !save_stream_data(sdata.clone()) { return .Err("Could not save stream.json.".clone()) }
+        }
+        let out = "{\"ok\":true,\"key\":\"stream.source\",\"value\":${jstr(src.clone())},\"queued\":${if gui { "true" } else { "false" }}}".clone()
+        return .Ok(out)
+    }
+    if k == "stream.lang" {
+        if v.len() > 16u64 { return .Err("Language code is too long.".clone()) }
+        let lang = v.clone()
+        let gui = CliSys.ui_running() != 0
+        if gui {
+            if !ai_queue_command("set_lang\t${lang.clone()}") { return .Err("Could not write the AI command queue.".clone()) }
+        } else {
+            let sdata = load_stream_data()
+            sdata.lang = lang.clone()
+            if !save_stream_data(sdata.clone()) { return .Err("Could not save stream.json.".clone()) }
+        }
+        let out = "{\"ok\":true,\"key\":\"stream.lang\",\"value\":${jstr(lang.clone())},\"queued\":${if gui { "true" } else { "false" }}}".clone()
+        return .Ok(out)
+    }
+    .Err("Unsupported setting key. Allowed: sequentialDownload, stream.source, stream.lang.".clone())
+}
+
+fn ai_cli_help() -> str {
+    let h = "Torlink AI CLI\n\n".clone()
+    h.push("Usage:\n")
+    h.push("  torlink status\n")
+    h.push("  torlink search <query> [--category games|movies|tv|anime] [--limit N]\n")
+    h.push("  torlink downloads list\n")
+    h.push("  torlink downloads add <magnet|info-hash>\n")
+    h.push("  torlink downloads pause|resume|remove <id>\n")
+    h.push("  torlink downloads wait <id> [--timeout SECONDS]   (NDJSON progress)\n")
+    h.push("  torlink library list [--query Q] [--type movie|episode] [--limit N]\n")
+    h.push("  torlink library scan [--organize]\n")
+    h.push("  torlink library play <id>\n")
+    h.push("  torlink qr play <movie|tv> <tmdb-id> [--title T] [--source S] [--out PNG]\n")
+    h.push("  torlink settings get\n")
+    h.push("  torlink settings set <sequentialDownload|stream.source|stream.lang> <value>\n")
+    h.push("  torlink mcp            Run the MCP stdio server (JSON-RPC 2.0)\n")
+    h.push("  torlink help           Show this help\n\n")
+    h.push("All commands output compact JSON. Secrets are never returned. Write actions queue to the desktop app (launched if needed).\n")
+    h
+}
+
+pub fn ai_cli_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, http.Client, std.tasks.Tasks } {
+    let pos = ai_positionals(args.clone())
+    if pos.is_empty() {
+        let _ = ai_write_out(ai_cli_help())
+        return 0u8
+    }
+    let cmd = ai_lower(pos[0].clone())
+    if cmd == "help" {
+        let _ = ai_write_out(ai_cli_help())
+        return 0u8
+    }
+    let audit_detail = ""
+    for i in 0..pos.len() {
+        if i > 0u64 { audit_detail.push(" ") }
+        audit_detail.push(pos[i].clone())
+    }
+    ai_audit("cli".clone(), audit_detail)
+    let res: Result<str, str> = if cmd == "status" {
+        ai_core_status()
+    } else if cmd == "search" {
+        let q = if pos.len() > 1u64 { pos[1u64].clone() } else { "".clone() }
+        let cat = match ai_flag_first(args.clone(), "--category".clone(), "-c".clone()) { .Some(v) => v, .None => "all".clone() }
+        let lim = ai_parse_limit(ai_flag_value(args.clone(), "--limit".clone()), 20u64)
+        ai_core_search(q, cat, lim)
+    } else if cmd == "downloads" {
+        let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "list".clone() }
+        if sub == "list" {
+            ai_core_downloads_list()
+        } else if sub == "add" {
+            let input = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
+            ai_core_download_add(input)
+        } else if sub == "pause" || sub == "resume" || sub == "remove" {
+            let id = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
+            ai_core_download_action(sub.clone(), id)
+        } else if sub == "wait" {
+            let id = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
+            let timeout = ai_parse_limit(ai_flag_value(args.clone(), "--timeout".clone()), 60u64)
+            ai_core_download_wait(id, timeout)
+        } else {
+            .Err("Unknown downloads subcommand. Use list, add, pause, resume, remove or wait.".clone())
+        }
+    } else if cmd == "library" {
+        let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "list".clone() }
+        if sub == "list" {
+            let q = match ai_flag_first(args.clone(), "--query".clone(), "-q".clone()) { .Some(v) => v, .None => "".clone() }
+            let kind = match ai_flag_value(args.clone(), "--type".clone()) { .Some(v) => v, .None => "".clone() }
+            let lim = ai_parse_limit(ai_flag_value(args.clone(), "--limit".clone()), 50u64)
+            ai_core_library_list(q, kind, lim)
+        } else if sub == "scan" || sub == "organize" {
+            let org = sub == "organize" || ai_has_flag(args.clone(), "--organize".clone())
+            ai_core_library_scan(org)
+        } else if sub == "play" {
+            let id = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
+            ai_core_library_play(id)
+        } else {
+            .Err("Unknown library subcommand. Use list, scan, organize or play.".clone())
+        }
+    } else if cmd == "qr" {
+        let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "".clone() }
+        if sub != "play" {
+            .Err("Usage: torlink qr play <movie|tv> <tmdb-id> [--title T] [--source S] [--out PNG]".clone())
+        } else {
+            let mt = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
+            let id_raw = if pos.len() > 3u64 { pos[3u64].clone() } else { "".clone() }
+            let tmid = parse_u64_loose(id_raw.clone())
+            let title = match ai_flag_value(args.clone(), "--title".clone()) { .Some(v) => v, .None => "".clone() }
+            let src = match ai_flag_value(args.clone(), "--source".clone()) { .Some(v) => v, .None => "".clone() }
+            let out = match ai_flag_value(args.clone(), "--out".clone()) { .Some(v) => v, .None => "".clone() }
+            ai_core_movie_qr(mt, tmid, title, src, out)
+        }
+    } else if cmd == "settings" {
+        let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "get".clone() }
+        if sub == "get" {
+            ai_core_settings_get()
+        } else if sub == "set" {
+            let key = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
+            let val = if pos.len() > 3u64 { pos[3u64].clone() } else { "".clone() }
+            ai_core_settings_set(key, val)
+        } else {
+            .Err("Unknown settings subcommand. Use get or set.".clone())
+        }
+    } else {
+        .Err("Unknown command: ${cmd}. Run `torlink help` for usage.".clone())
+    }
+    match res {
+        .Ok(json) => {
+            let _ = ai_write_out("${json}\n".clone())
+            0u8
+        }
+        .Err(e) => {
+            let _ = ai_write_out("{\"ok\":false,\"error\":${jstr(e)}}\n".clone())
+            1u8
+        }
+    }
+}
+
+test "AI CLI positional parsing and bool parsing" {
+    let args: Vec<str> = ["search".clone(), "dune".clone(), "--limit".clone(), "5".clone(), "--json".clone(), "--category".clone(), "movies".clone()]
+    let pos = ai_positionals(args.clone())
+    assert pos.len() == 2u64
+    assert pos[0u64] == "search" && pos[1u64] == "dune"
+    assert ai_flag_value(args.clone(), "--limit".clone()) == .Some("5".clone())
+    assert ai_flag_first(args.clone(), "--category".clone(), "-c".clone()) == .Some("movies".clone())
+    assert ai_has_flag(args, "--json".clone())
+    assert ai_parse_bool("true".clone()) == .Some(true)
+    assert ai_parse_bool("0".clone()) == .Some(false)
+    assert ai_parse_bool("maybe".clone()) == .None
+}

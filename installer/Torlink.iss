@@ -41,10 +41,12 @@ Name: "autostart"; Description: "Run Torlink Background at sign-in (prefetch cac
 
 [Files]
 Source: "..\dist\torlink.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\torlink-cli.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\tools\aria2c.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\dist\tools\aria2c-COPYING.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\dist\tools\aria2c-AUTHORS.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\AI.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

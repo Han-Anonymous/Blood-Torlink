@@ -1,0 +1,207 @@
+/// MCP stdio server (JSON-RPC 2.0) for Torlink Desktop. Thin adapter over the
+/// same core operations used by the JSON CLI: tools, resources and status.
+namespace torlink
+
+fn ai_arg_str(args: std.json.Cursor, key: str, fallback: str) -> str {
+    match (try args.opt_str(key)) {
+        .Ok(.Some(v)) => v,
+        _ => fallback,
+    }
+}
+
+fn ai_arg_u64(args: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    match (try args.opt_u64(key)) {
+        .Ok(.Some(v)) => v,
+        _ => fallback,
+    }
+}
+
+fn ai_arg_bool(args: std.json.Cursor, key: str, fallback: bool) -> bool {
+    match (try args.opt_bool(key)) {
+        .Ok(.Some(v)) => v,
+        _ => fallback,
+    }
+}
+
+fn ai_mcp_result(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}".clone()
+}
+
+fn ai_mcp_error(id_json: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${jstr(message)}}}".clone()
+}
+
+fn ai_mcp_tools_json() -> str {
+    let out = "{\"tools\":["
+    out.push("{\"name\":\"status\",\"description\":\"Get Torlink app, library, downloads and server status (secrets redacted).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"search_torrents\",\"description\":\"Search Torlink torrent sources. Returns compact results with infoHash, name, size, seeders and source.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"category\":{\"type\":\"string\",\"enum\":[\"all\",\"games\",\"movies\",\"tv\",\"anime\"]},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50}},\"required\":[\"query\"]},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"list_downloads\",\"description\":\"List active downloads and completed/seeding history.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"add_download\",\"description\":\"Queue a magnet URI or 40-character info hash for download via the Torlink desktop app.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"magnet\":{\"type\":\"string\"}},\"required\":[\"magnet\"]},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"control_download\",\"description\":\"Pause, resume or remove a Torlink download by id.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"pause\",\"resume\",\"remove\"]}},\"required\":[\"id\",\"action\"]},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"library_list\",\"description\":\"List or filter the scanned Local Library.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"movie\",\"episode\"]},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200}}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"library_scan\",\"description\":\"Scan the download folder and optionally hardlink-organize files into the Local Library.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"organize\":{\"type\":\"boolean\"}}},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"library_play\",\"description\":\"Open a Local Library item in Torlink's embedded theater player (launches or uses the desktop app).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"movie_qr\",\"description\":\"Build the embedded stream player URL and QR PNG for a TMDB movie or TV title so a phone can scan and watch.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mediaType\":{\"type\":\"string\",\"enum\":[\"movie\",\"tv\"]},\"tmdbId\":{\"type\":\"integer\"},\"title\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"}},\"required\":[\"mediaType\",\"tmdbId\"]},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"get_settings\",\"description\":\"Read Torlink configuration with secrets redacted.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"set_setting\",\"description\":\"Change a safe setting: sequentialDownload, stream.source or stream.lang.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"key\",\"value\"]},\"annotations\":{\"readOnlyHint\":false}}")
+    out.push("]}")
+    out
+}
+
+fn ai_mcp_resources_json() -> str {
+    "{\"resources\":[{\"uri\":\"torlink://status\",\"name\":\"Torlink status\",\"description\":\"App, library, downloads and server status\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://library\",\"name\":\"Local Library\",\"description\":\"Scanned local movies and episodes\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://downloads\",\"name\":\"Downloads\",\"description\":\"Active downloads and history\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://settings\",\"name\":\"Settings\",\"description\":\"Redacted Torlink configuration\",\"mimeType\":\"application/json\"}]}".clone()
+}
+
+fn ai_tool_invoke(name: str, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AppSys, ServeSys, SecretSys, CliSys, http.Client, std.tasks.Tasks } {
+    if name == "status" { return ai_core_status() }
+    if name == "search_torrents" {
+        let q = ai_arg_str(args, "query", "".clone())
+        let cat = ai_arg_str(args, "category", "all".clone())
+        let lim = ai_arg_u64(args, "limit", 20u64)
+        return ai_core_search(q, cat, lim)
+    }
+    if name == "list_downloads" { return ai_core_downloads_list() }
+    if name == "add_download" {
+        let m = ai_arg_str(args, "magnet", "".clone())
+        return ai_core_download_add(m)
+    }
+    if name == "control_download" {
+        let id = ai_arg_str(args, "id", "".clone())
+        let act = ai_arg_str(args, "action", "".clone())
+        return ai_core_download_action(act, id)
+    }
+    if name == "library_list" {
+        let q = ai_arg_str(args, "query", "".clone())
+        let kind = ai_arg_str(args, "kind", "".clone())
+        let lim = ai_arg_u64(args, "limit", 50u64)
+        return ai_core_library_list(q, kind, lim)
+    }
+    if name == "library_scan" {
+        let org = ai_arg_bool(args, "organize", false)
+        return ai_core_library_scan(org)
+    }
+    if name == "library_play" {
+        let id = ai_arg_str(args, "id", "".clone())
+        return ai_core_library_play(id)
+    }
+    if name == "movie_qr" {
+        let mt = ai_arg_str(args, "mediaType", "movie".clone())
+        let tmid = ai_arg_u64(args, "tmdbId", 0u64)
+        let title = ai_arg_str(args, "title", "".clone())
+        let src = ai_arg_str(args, "source", "".clone())
+        let out = ai_arg_str(args, "out", "".clone())
+        return ai_core_movie_qr(mt, tmid, title, src, out)
+    }
+    if name == "get_settings" { return ai_core_settings_get() }
+    if name == "set_setting" {
+        let k = ai_arg_str(args, "key", "".clone())
+        let v = ai_arg_str(args, "value", "".clone())
+        return ai_core_settings_set(k, v)
+    }
+    .Err("Unknown tool: ${name}")
+}
+
+fn ai_mcp_read_resource(uri: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AppSys, SecretSys, CliSys } {
+    if uri == "torlink://status" { return ai_core_status() }
+    if uri == "torlink://library" { return ai_core_library_list("".clone(), "".clone(), 100u64) }
+    if uri == "torlink://downloads" { return ai_core_downloads_list() }
+    if uri == "torlink://settings" { return ai_core_settings_get() }
+    .Err("Unknown resource: ${uri}")
+}
+
+fn ai_mcp_call_tool(name: str, args: std.json.Cursor) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, http.Client, std.tasks.Tasks } {
+    ai_audit("mcp".clone(), name.clone())
+    match ai_tool_invoke(name.clone(), args) {
+        .Ok(text) => (text, false),
+        .Err(e) => ("{\"ok\":false,\"error\":${jstr(e)}}".clone(), true),
+    }
+}
+
+fn ai_mcp_handle(line: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, http.Client, std.tasks.Tasks } {
+    if line.trim().is_empty() { return "".clone() }
+    let raw: Vec<u8> = std.bytes.of_str(line.clone())
+    let root = std.json.Cursor.new(raw)
+    let method = match (try root.opt_str("method")) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => "".clone(),
+        .Err(_) => return ai_mcp_error("null".clone(), -32700, "Parse error".clone()),
+    }
+    let has_id = false
+    let id_json = "null".clone()
+    match (try root.get_field("id")) {
+        .Ok(.Some(c)) => {
+            has_id = true
+            match (try c.as_str()) {
+                .Ok(v) => { id_json = jstr(v) },
+                .Err(_) => match (try c.as_i64()) {
+                    .Ok(n) => { id_json = "${n}" },
+                    .Err(_) => { id_json = "null".clone() },
+                },
+            }
+        }
+        _ => (),
+    }
+    if method.is_empty() {
+        if has_id { return ai_mcp_error(id_json, -32600, "Invalid Request".clone()) }
+        return "".clone()
+    }
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return "".clone()
+    }
+    if !has_id { return "".clone() }
+    let empty_obj = std.json.Cursor.new(std.bytes.of_str("{}".clone()))
+    let params = match (try root.get_field("params")) {
+        .Ok(.Some(v)) => v,
+        _ => empty_obj,
+    }
+    if method == "initialize" {
+        let ver = ai_arg_str(params, "protocolVersion", "2024-11-05".clone())
+        let result = "{\"protocolVersion\":${jstr(ver)},\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"subscribe\":false,\"listChanged\":false}},\"serverInfo\":{\"name\":\"torlink\",\"version\":${jstr(APP_VERSION.clone())}},\"instructions\":\"Local Torlink Desktop control. Search torrents, manage downloads, query/organize/play the Local Library, build mobile QR links for movies/TV, and read redacted settings. Write actions are queued to the desktop app.\"}".clone()
+        return ai_mcp_result(id_json, result)
+    }
+    if method == "ping" { return ai_mcp_result(id_json, "{}".clone()) }
+    if method == "tools/list" { return ai_mcp_result(id_json, ai_mcp_tools_json()) }
+    if method == "tools/call" {
+        let name = ai_arg_str(params, "name", "".clone())
+        let args = match (try params.get_field("arguments")) {
+            .Ok(.Some(v)) => v,
+            _ => empty_obj,
+        }
+        let (text, is_err) = ai_mcp_call_tool(name.clone(), args)
+        let result = "{\"content\":[{\"type\":\"text\",\"text\":${jstr(text.clone())}}],\"isError\":${if is_err { "true" } else { "false" }}}".clone()
+        return ai_mcp_result(id_json, result)
+    }
+    if method == "resources/list" { return ai_mcp_result(id_json, ai_mcp_resources_json()) }
+    if method == "resources/read" {
+        let uri = ai_arg_str(params, "uri", "".clone())
+        match ai_mcp_read_resource(uri.clone()) {
+            .Ok(text) => {
+                let result = "{\"contents\":[{\"uri\":${jstr(uri.clone())},\"mimeType\":\"application/json\",\"text\":${jstr(text.clone())}}]}".clone()
+                return ai_mcp_result(id_json, result)
+            }
+            .Err(e) => return ai_mcp_error(id_json, -32602, e),
+        }
+    }
+    if method == "prompts/list" { return ai_mcp_result(id_json, "{\"prompts\":[]}".clone()) }
+    ai_mcp_error(id_json, -32601, "Method not found: ${method}")
+}
+
+pub fn ai_mcp_serve() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, http.Client, std.tasks.Tasks } {
+    let buf: Vec<u8> = Vec.filled(131072u64, 0u8)
+    let running = true
+    while running {
+        let dst = buf.slice_mut(0u64, 131072u64)
+        let n = CliSys.read_line(mut dst)
+        if n < 0 { break }
+        if n == 0 { continue }
+        let text = match (try std.text.from_utf8(buf.slice(0u64, n.to_u64()))) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let resp = ai_mcp_handle(text)
+        if !resp.is_empty() {
+            let _ = ai_write_out("${resp}\n".clone())
+        }
+    }
+    0u8
+}

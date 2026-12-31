@@ -1,0 +1,723 @@
+/* Torlink Desktop embedded player: WebView2 child window hosted inside the
+ * native pkg/ui window. Configured with Microsoft.Web.WebView2 SDK 1.0.4443.33
+ * (WebView2.h + WebView2LoaderStatic.lib). No WebView2Loader.dll is required;
+ * the Evergreen WebView2 Runtime is used from Windows 10/11.
+ *
+ * Blood polls simple integer FFI getters (no callbacks): progress/flags are
+ * updated by the injected JS bridge through window.chrome.webview.postMessage.
+ */
+#define _WIN32_WINNT 0x0A00
+#define CINTERFACE
+#define COBJMACROS
+#include <windows.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <wchar.h>
+#include "WebView2.h"
+
+#define WV_FLAG_READY 1u
+#define WV_FLAG_LOADING 2u
+#define WV_FLAG_FAILED 4u
+#define WV_FLAG_FOUND 8u
+#define WV_FLAG_PLAYING 16u
+#define WV_FLAG_PAUSED 32u
+#define WV_FLAG_ENDED 64u
+#define WV_FLAG_FULLSCREEN 128u
+#define WV_FLAG_EXIT_FS 256u
+
+#define WV_FS_MODE_MAX 0
+#define WV_POLL_WM (WM_APP + 0x51u)
+
+static HWND g_main = NULL;
+static HWND g_view = NULL;
+static ICoreWebView2Environment *g_env = NULL;
+static ICoreWebView2Controller *g_ctl = NULL;
+static ICoreWebView2 *g_wv = NULL;
+static int g_class_registered = 0;
+static int g_com_ready = 0;
+static int g_want_open = 0;
+static int g_env_pending = 0;
+static int g_ctl_pending = 0;
+static int g_session = 0;
+static wchar_t g_user_data[1024];
+static wchar_t g_url[4096];
+static int g_margin_l = 194;
+static int g_margin_t = 111;
+static int g_margin_r = 0;
+static int g_margin_b = 90;
+static int g_custom_fs = 0;
+static RECT g_last_view_rect = { 0, 0, 0, 0 };
+static int g_have_last_rect = 0;
+
+static volatile LONG g_v_ready = 0;
+static volatile LONG g_v_loading = 0;
+static volatile LONG g_v_failed = 0;
+static volatile LONG g_v_found = 0;
+static volatile LONG g_v_playing = 0;
+static volatile LONG g_v_paused = 0;
+static volatile LONG g_v_ended = 0;
+static volatile LONG g_v_exit_fs = 0;
+static volatile LONG g_v_blocked = 0;
+static volatile LONG64 g_v_time_ms = 0;
+static volatile LONG64 g_v_dur_ms = 0;
+
+/* Injected into every document (top-level and iframes). Frames without a video
+ * stay silent so they never overwrite the active video's progress. */
+static const wchar_t PLAYER_JS[] =
+L"(function(){"
+L"if(window.__torlinkHooked)return;window.__torlinkHooked=true;"
+L"function post(m){try{window.chrome.webview.postMessage(m);}catch(e){}}"
+L"function best(){var vs=document.querySelectorAll('video');var b=null;"
+L"for(var i=0;i<vs.length;i++){var v=vs[i];var d=isFinite(v.duration)?v.duration:0;"
+L"if(d>0||!v.paused||v.currentTime>0){if(!b){b=v;}else{var bd=isFinite(b.duration)?b.duration:0;if(d>bd||(d===bd&&v.currentTime>b.currentTime)){b=v;}}}}"
+L"if(!b&&vs.length)b=vs[0];return b;}"
+L"function send(){var v=best();if(!v)return;var d=isFinite(v.duration)?Math.round(v.duration*1000):0;"
+L"var t=isFinite(v.currentTime)?Math.round(v.currentTime*1000):0;"
+L"post('p|'+t+'|'+d+'|'+(v.paused?1:0)+'|'+(v.ended?1:0)+'|1');}"
+L"window.__torlinkBestVideo=best;window.__torlinkSend=send;"
+L"window.__torlinkShowExit=function(show){var id='__torlink_exit_fs';var el=document.getElementById(id);"
+L"if(show){if(!el&&document.documentElement){el=document.createElement('button');el.id=id;el.textContent='Exit Fullscreen';"
+L"el.style.cssText='position:fixed;top:12px;right:12px;z-index:2147483647;padding:8px 14px;border-radius:8px;border:1px solid rgba(167,139,250,.75);background:rgba(20,16,32,.9);color:#ece8f6;font:600 13px Segoe UI,sans-serif;cursor:pointer;';"
+L"el.onclick=function(){post('exit_fullscreen');};document.documentElement.appendChild(el);}if(el)el.style.display='block';}"
+L"else if(el){el.style.display='none';}};"
+L"setInterval(send,500);"
+L"document.addEventListener('play',function(e){if(e.target&&e.target.tagName==='VIDEO')send();},true);"
+L"document.addEventListener('pause',send,true);document.addEventListener('ended',send,true);"
+L"document.addEventListener('timeupdate',send,true);"
+L"})();";
+
+/* Common blocked ad/tracker hosts (suffix match). */
+static const wchar_t *BLOCKED_HOSTS[] = {
+    L"doubleclick.net", L"googlesyndication.com", L"googletagmanager.com", L"google-analytics.com",
+    L"googletagservices.com", L"adservice.google.com", L"cloudflareinsights.com", L"histats.com",
+    L"mc.yandex.ru", L"mc.yandex.com", L"adx1.com", L"intelligenceadx.com", L"adsco.re",
+    L"bvtpk.com", L"rtmark.net", L"popads.net", L"propellerads.com", L"onclickads.net",
+    L"revcontent.com", L"mgid.com", L"taboola.com", L"outbrain.com", L"zedo.com", L"adnxs.com",
+    L"criteo.com", L"pubmatic.com", L"rubiconproject.com", L"openx.net", L"yadro.ru",
+    L"webvisor.org", L"runative-syndicate.com", L"juicyads.com", L"exoclick.com", L"adsterra.com",
+    L"hilltopads.net", L"clickadu.com", L"popcash.net", L"notix.io", L"profitableratecpm.com",
+    L"highperformanceformat.com", L"cloudnestra.com", L"neonhorizonworkshops.com", L"pl26708123.profitableratecpm.com",
+    L"preferencenail.com", L"protrafficinspector.com", L"weirdopt.com", L"kettledroopingcontinuation.com",
+    L"wayfarerorthodox.com", L"woxaglasuy.net", L"adeptspiritual.com", L"amavhxdlofklxjg.xyz",
+    L"usrpubtrk.com", L"adexchangeclear.com", L"rzjzjnavztycv.online", L"hameltnoummos.com",
+    L"ancillammmm.com", L"hubeamily.com", L"llvpn.com", L"d2pf0ys5xus6n.cloudfront.net",
+    L"gillyspencie.com", L"soakysecrets.com", L"mdstats.info", L"ads-twitter.com", L"connatix.com",
+    L"imasdk.googleapis.com", L"jwpltx.com", L"improving.duckduckgo.com", L"openfpcdn.io",
+    L"phruk.org", L"welcomingexpulsion.com", L"pgo99.com", L"todditehexarch.com", L"uniolaicecaps.com",
+    L"alloha.tv", L"pc.alloviewroll.com", L"getaim.org", L"rstprgapipt.com", L"veselchaga.link",
+    L"gamesrevenue.com", L"shankedunwindy.cyou", L"asemquips.cfd", L"epicgameshubham.com",
+    L"thatdisform.cyou", L"vdrk.site", L"aarems.org", L"aerionvel.com", L"directyp.org",
+    L"fakerstoterframing.qpon", L"karthliunstagy.com", L"nresystems.com", L"sainwertapr.com",
+    L"pxltag.com", L"coiffesreal.qpon", L"solarcyclonesky.com", L"bawrelcuttail.com",
+    L"tabaxirethnize.cyou", L"thyriswh.cyou", L"uuidksinc.net", L"blockadsnot.com",
+    L"canseealltheugline.org", L"eifitcannotke.org", L"embercascademaple.com", L"bancadeltempoidea.org",
+    L"tryedesign.com", L"aelwynvel.com", L"cometslourdy.cfd", L"pusleybrand.cyou",
+};
+
+static int utf8_to_wide(const char *s, size_t len, wchar_t *out, int cap) {
+    if (out == NULL || cap <= 0) return 0;
+    if (s == NULL || len == 0) { out[0] = L'\0'; return 0; }
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, (int)len, out, cap - 1);
+    if (n < 0) n = 0;
+    out[n] = L'\0';
+    return n;
+}
+
+static int host_matches(const wchar_t *host, size_t host_len, const wchar_t *blocked) {
+    size_t bl = wcslen(blocked);
+    if (host_len < bl) return 0;
+    const wchar_t *tail = host + (host_len - bl);
+    for (size_t i = 0; i < bl; i++) {
+        wchar_t a = tail[i], b = blocked[i];
+        if (a >= L'A' && a <= L'Z') a = a - L'A' + L'a';
+        if (b >= L'A' && b <= L'Z') b = b - L'A' + L'a';
+        if (a != b) return 0;
+    }
+    return host_len == bl || host[host_len - bl - 1] == L'.';
+}
+
+static int is_blocked_url(const wchar_t *uri) {
+    if (uri == NULL) return 0;
+    const wchar_t *p = wcsstr(uri, L"://");
+    if (p == NULL) return 0;
+    p += 3;
+    const wchar_t *end = p;
+    while (*end != L'\0' && *end != L'/' && *end != L':' && *end != L'?' && *end != L'#') end++;
+    size_t hlen = (size_t)(end - p);
+    if (hlen == 0) return 0;
+    size_t count = sizeof(BLOCKED_HOSTS) / sizeof(BLOCKED_HOSTS[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (host_matches(p, hlen, BLOCKED_HOSTS[i])) return 1;
+    }
+    return 0;
+}
+
+static void reset_video_state(void) {
+    InterlockedExchange(&g_v_found, 0);
+    InterlockedExchange(&g_v_playing, 0);
+    InterlockedExchange(&g_v_paused, 0);
+    InterlockedExchange(&g_v_ended, 0);
+    InterlockedExchange64(&g_v_time_ms, 0);
+    InterlockedExchange64(&g_v_dur_ms, 0);
+    InterlockedExchange(&g_v_exit_fs, 0);
+}
+
+static BOOL CALLBACK enum_main_cb(HWND hwnd, LPARAM lparam) {
+    (void)lparam;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, 64) > 0 && wcscmp(cls, L"TorlinkWV2Host") == 0) return TRUE;
+    if (GetWindowTextLengthW(hwnd) > 0) {
+        g_main = hwnd;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static HWND find_main_hwnd(void) {
+    if (g_main != NULL && IsWindow(g_main)) return g_main;
+    g_main = NULL;
+    EnumWindows(enum_main_cb, 0);
+    return g_main;
+}
+
+static void ensure_com(void) {
+    if (g_com_ready) return;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (hr == S_OK || hr == S_FALSE || hr == RPC_E_CHANGED_MODE) g_com_ready = 1;
+}
+
+static LRESULT CALLBACK wv_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_SIZE: {
+        int w = LOWORD(lp), h = HIWORD(lp);
+        if (g_ctl != NULL && w > 0 && h > 0) {
+            RECT r = { 0, 0, w, h };
+            ICoreWebView2Controller_put_Bounds(g_ctl, r);
+        }
+        return 0;
+    }
+    case WM_WINDOWPOSCHANGED: {
+        if (g_ctl != NULL) ICoreWebView2Controller_NotifyParentWindowPositionChanged(g_ctl);
+        break;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HBRUSH br = CreateSolidBrush(RGB(12, 10, 20));
+        FillRect(dc, &rc, br);
+        DeleteObject(br);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static int ensure_view_window(void) {
+    if (g_view != NULL && IsWindow(g_view)) return 1;
+    if (!g_class_registered) {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = wv_view_proc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.lpszClassName = L"TorlinkWV2Host";
+        if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
+        g_class_registered = 1;
+    }
+    g_view = CreateWindowExW(0, L"TorlinkWV2Host", L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                             0, 0, 16, 16, g_main, NULL, GetModuleHandleW(NULL), NULL);
+    if (g_view == NULL) return 0;
+    ShowWindow(g_view, SW_HIDE);
+    return 1;
+}
+
+static void apply_bounds(void) {
+    if (g_view == NULL || !IsWindow(g_view) || g_main == NULL || !IsWindow(g_main)) return;
+    RECT cr;
+    GetClientRect(g_main, &cr);
+    int cw = cr.right - cr.left;
+    int ch = cr.bottom - cr.top;
+    if (cw < 1 || ch < 1) return;
+    UINT dpi = 96;
+    typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+    PFN_GetDpiForWindow fn = (PFN_GetDpiForWindow)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    if (fn != NULL) {
+        UINT d = fn(g_main);
+        if (d >= 72) dpi = d;
+    }
+    float scale = (float)dpi / 96.0f;
+    int x = 0, y = 0, w = cw, h = ch;
+    if (!g_custom_fs) {
+        x = (int)((float)g_margin_l * scale + 0.5f);
+        y = (int)((float)g_margin_t * scale + 0.5f);
+        int rw = (int)((float)(g_margin_l + g_margin_r) * scale + 0.5f);
+        int rh = (int)((float)(g_margin_t + g_margin_b) * scale + 0.5f);
+        w = cw - rw;
+        h = ch - rh;
+        if (w < 100) w = 100;
+        if (h < 100) h = 100;
+    }
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    RECT nr = { x, y, x + w, y + h };
+    if (!g_have_last_rect || nr.left != g_last_view_rect.left || nr.top != g_last_view_rect.top ||
+        nr.right != g_last_view_rect.right || nr.bottom != g_last_view_rect.bottom) {
+        MoveWindow(g_view, x, y, w, h, TRUE);
+        g_last_view_rect = nr;
+        g_have_last_rect = 1;
+    }
+    if (g_ctl != NULL) {
+        RECT br = { 0, 0, w, h };
+        ICoreWebView2Controller_put_Bounds(g_ctl, br);
+        ICoreWebView2Controller_NotifyParentWindowPositionChanged(g_ctl);
+    }
+}
+
+static void execute_js(const wchar_t *js) {
+    if (g_wv == NULL || js == NULL) return;
+    ICoreWebView2_ExecuteScript(g_wv, js, NULL);
+}
+
+/* ---------------- COM event handlers ---------------- */
+
+#define HANDLER_BASE(T) \
+    static HRESULT STDMETHODCALLTYPE qi_##T(T *This, REFIID riid, void **out) { (void)riid; *out = This; return S_OK; } \
+    static ULONG STDMETHODCALLTYPE addref_##T(T *This) { (void)This; return 2; } \
+    static ULONG STDMETHODCALLTYPE release_##T(T *This) { (void)This; return 1; }
+
+HANDLER_BASE(ICoreWebView2NavigationStartingEventHandler)
+static HRESULT STDMETHODCALLTYPE on_nav_start(ICoreWebView2NavigationStartingEventHandler *This, ICoreWebView2 *sender, ICoreWebView2NavigationStartingEventArgs *args) {
+    (void)This; (void)sender;
+    LPWSTR uri = NULL;
+    if (SUCCEEDED(ICoreWebView2NavigationStartingEventArgs_get_Uri(args, &uri)) && uri != NULL) {
+        if (wcsncmp(uri, L"http://", 7) != 0 && wcsncmp(uri, L"https://", 8) != 0 && wcscmp(uri, L"about:blank") != 0) {
+            ICoreWebView2NavigationStartingEventArgs_put_Cancel(args, TRUE);
+        } else if (is_blocked_url(uri)) {
+            ICoreWebView2NavigationStartingEventArgs_put_Cancel(args, TRUE);
+            InterlockedIncrement(&g_v_blocked);
+        }
+        CoTaskMemFree(uri);
+    }
+    return S_OK;
+}
+static ICoreWebView2NavigationStartingEventHandlerVtbl nav_start_vtbl = {
+    qi_ICoreWebView2NavigationStartingEventHandler, addref_ICoreWebView2NavigationStartingEventHandler,
+    release_ICoreWebView2NavigationStartingEventHandler, on_nav_start
+};
+static ICoreWebView2NavigationStartingEventHandler nav_start_handler = { &nav_start_vtbl };
+
+HANDLER_BASE(ICoreWebView2NavigationCompletedEventHandler)
+static HRESULT STDMETHODCALLTYPE on_nav_done(ICoreWebView2NavigationCompletedEventHandler *This, ICoreWebView2 *sender, ICoreWebView2NavigationCompletedEventArgs *args) {
+    (void)This; (void)sender;
+    BOOL ok = FALSE;
+    ICoreWebView2NavigationCompletedEventArgs_get_IsSuccess(args, &ok);
+    InterlockedExchange(&g_v_loading, 0);
+    if (!ok) InterlockedExchange(&g_v_failed, 1);
+    return S_OK;
+}
+static ICoreWebView2NavigationCompletedEventHandlerVtbl nav_done_vtbl = {
+    qi_ICoreWebView2NavigationCompletedEventHandler, addref_ICoreWebView2NavigationCompletedEventHandler,
+    release_ICoreWebView2NavigationCompletedEventHandler, on_nav_done
+};
+static ICoreWebView2NavigationCompletedEventHandler nav_done_handler = { &nav_done_vtbl };
+
+HANDLER_BASE(ICoreWebView2NewWindowRequestedEventHandler)
+static HRESULT STDMETHODCALLTYPE on_new_window(ICoreWebView2NewWindowRequestedEventHandler *This, ICoreWebView2 *sender, ICoreWebView2NewWindowRequestedEventArgs *args) {
+    (void)This; (void)sender;
+    /* StreamBERT disables popups; player pages should stay in the embed. */
+    ICoreWebView2NewWindowRequestedEventArgs_put_Handled(args, TRUE);
+    InterlockedIncrement(&g_v_blocked);
+    return S_OK;
+}
+static ICoreWebView2NewWindowRequestedEventHandlerVtbl new_win_vtbl = {
+    qi_ICoreWebView2NewWindowRequestedEventHandler, addref_ICoreWebView2NewWindowRequestedEventHandler,
+    release_ICoreWebView2NewWindowRequestedEventHandler, on_new_window
+};
+static ICoreWebView2NewWindowRequestedEventHandler new_win_handler = { &new_win_vtbl };
+
+HANDLER_BASE(ICoreWebView2WebMessageReceivedEventHandler)
+static HRESULT STDMETHODCALLTYPE on_web_message(ICoreWebView2WebMessageReceivedEventHandler *This, ICoreWebView2 *sender, ICoreWebView2WebMessageReceivedEventArgs *args) {
+    (void)This; (void)sender;
+    LPWSTR msg = NULL;
+    if (SUCCEEDED(ICoreWebView2WebMessageReceivedEventArgs_TryGetWebMessageAsString(args, &msg)) && msg != NULL) {
+        if (wcscmp(msg, L"exit_fullscreen") == 0) {
+            InterlockedExchange(&g_v_exit_fs, 1);
+        } else if (wcsncmp(msg, L"p|", 2) == 0) {
+            long long t = 0, d = 0;
+            int paused = 1, ended = 0, found = 0;
+            if (swscanf(msg + 2, L"%lld|%lld|%d|%d|%d", &t, &d, &paused, &ended, &found) == 5) {
+                if (t < 0) t = 0;
+                if (d < 0) d = 0;
+                InterlockedExchange64(&g_v_time_ms, (LONG64)t);
+                InterlockedExchange64(&g_v_dur_ms, (LONG64)d);
+                InterlockedExchange(&g_v_found, found ? 1 : 0);
+                InterlockedExchange(&g_v_paused, paused ? 1 : 0);
+                InterlockedExchange(&g_v_ended, ended ? 1 : 0);
+                InterlockedExchange(&g_v_playing, (!paused && !ended) ? 1 : 0);
+            }
+        }
+        CoTaskMemFree(msg);
+    }
+    return S_OK;
+}
+static ICoreWebView2WebMessageReceivedEventHandlerVtbl web_msg_vtbl = {
+    qi_ICoreWebView2WebMessageReceivedEventHandler, addref_ICoreWebView2WebMessageReceivedEventHandler,
+    release_ICoreWebView2WebMessageReceivedEventHandler, on_web_message
+};
+static ICoreWebView2WebMessageReceivedEventHandler web_msg_handler = { &web_msg_vtbl };
+
+HANDLER_BASE(ICoreWebView2ProcessFailedEventHandler)
+static HRESULT STDMETHODCALLTYPE on_proc_failed(ICoreWebView2ProcessFailedEventHandler *This, ICoreWebView2 *sender, ICoreWebView2ProcessFailedEventArgs *args) {
+    (void)This; (void)sender; (void)args;
+    InterlockedExchange(&g_v_failed, 1);
+    InterlockedExchange(&g_v_loading, 0);
+    return S_OK;
+}
+static ICoreWebView2ProcessFailedEventHandlerVtbl proc_failed_vtbl = {
+    qi_ICoreWebView2ProcessFailedEventHandler, addref_ICoreWebView2ProcessFailedEventHandler,
+    release_ICoreWebView2ProcessFailedEventHandler, on_proc_failed
+};
+static ICoreWebView2ProcessFailedEventHandler proc_failed_handler = { &proc_failed_vtbl };
+
+HANDLER_BASE(ICoreWebView2WebResourceRequestedEventHandler)
+static HRESULT STDMETHODCALLTYPE on_web_resource(ICoreWebView2WebResourceRequestedEventHandler *This, ICoreWebView2 *sender, ICoreWebView2WebResourceRequestedEventArgs *args) {
+    (void)This; (void)sender;
+    ICoreWebView2WebResourceRequest *req = NULL;
+    if (SUCCEEDED(ICoreWebView2WebResourceRequestedEventArgs_get_Request(args, &req)) && req != NULL) {
+        LPWSTR uri = NULL;
+        if (SUCCEEDED(ICoreWebView2WebResourceRequest_get_Uri(req, &uri)) && uri != NULL) {
+            if (is_blocked_url(uri) && g_env != NULL) {
+                ICoreWebView2WebResourceResponse *resp = NULL;
+                if (SUCCEEDED(ICoreWebView2Environment_CreateWebResourceResponse(g_env, NULL, 403, L"Blocked", L"", &resp)) && resp != NULL) {
+                    ICoreWebView2WebResourceRequestedEventArgs_put_Response(args, resp);
+                    ICoreWebView2WebResourceResponse_Release(resp);
+                    InterlockedIncrement(&g_v_blocked);
+                }
+            }
+            CoTaskMemFree(uri);
+        }
+        ICoreWebView2WebResourceRequest_Release(req);
+    }
+    return S_OK;
+}
+static ICoreWebView2WebResourceRequestedEventHandlerVtbl web_resource_vtbl = {
+    qi_ICoreWebView2WebResourceRequestedEventHandler, addref_ICoreWebView2WebResourceRequestedEventHandler,
+    release_ICoreWebView2WebResourceRequestedEventHandler, on_web_resource
+};
+static ICoreWebView2WebResourceRequestedEventHandler web_resource_handler = { &web_resource_vtbl };
+
+HANDLER_BASE(ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler)
+static HRESULT STDMETHODCALLTYPE on_script_added(ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler *This, HRESULT hr, LPCWSTR id) {
+    (void)This; (void)hr; (void)id;
+    return S_OK;
+}
+static ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandlerVtbl script_added_vtbl = {
+    qi_ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler, addref_ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    release_ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler, on_script_added
+};
+static ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler script_added_handler = { &script_added_vtbl };
+
+HANDLER_BASE(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler)
+HANDLER_BASE(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler)
+
+/* Controller completed handler carries the session id. */
+typedef struct CtlDoneHandler {
+    ICoreWebView2CreateCoreWebView2ControllerCompletedHandler iface;
+    int session;
+} CtlDoneHandler;
+
+static void configure_webview(ICoreWebView2 *wv);
+
+static HRESULT STDMETHODCALLTYPE on_ctl_done(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *This, HRESULT hr, ICoreWebView2Controller *ctl) {
+    CtlDoneHandler *h = (CtlDoneHandler *)This;
+    g_ctl_pending = 0;
+    if (h->session != g_session || !g_want_open) {
+        if (ctl != NULL) ICoreWebView2Controller_Close(ctl);
+        return S_OK;
+    }
+    if (FAILED(hr) || ctl == NULL) {
+        InterlockedExchange(&g_v_failed, 1);
+        InterlockedExchange(&g_v_loading, 0);
+        return S_OK;
+    }
+    g_ctl = ctl;
+    ICoreWebView2Controller_AddRef(ctl);
+    ICoreWebView2Controller_get_CoreWebView2(ctl, &g_wv);
+    ICoreWebView2Controller2 *ctl2 = NULL;
+    if (SUCCEEDED(ICoreWebView2Controller_QueryInterface(ctl, &IID_ICoreWebView2Controller2, (void **)&ctl2)) && ctl2 != NULL) {
+        COREWEBVIEW2_COLOR bg = { 255, 12, 10, 20 };
+        ICoreWebView2Controller2_put_DefaultBackgroundColor(ctl2, bg);
+        ICoreWebView2Controller2_Release(ctl2);
+    }
+    if (g_wv != NULL) configure_webview(g_wv);
+    ShowWindow(g_view, SW_SHOWNA);
+    g_have_last_rect = 0;
+    apply_bounds();
+    RECT cr;
+    GetClientRect(g_view, &cr);
+    ICoreWebView2Controller_put_Bounds(ctl, cr);
+    ICoreWebView2Controller_put_IsVisible(ctl, TRUE);
+    ICoreWebView2Controller_NotifyParentWindowPositionChanged(ctl);
+    InterlockedExchange(&g_v_ready, 1);
+    if (g_url[0] != L'\0' && g_wv != NULL) {
+        ICoreWebView2_Navigate(g_wv, g_url);
+    }
+    return S_OK;
+}
+static ICoreWebView2CreateCoreWebView2ControllerCompletedHandlerVtbl ctl_done_vtbl = {
+    qi_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, addref_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+    release_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, on_ctl_done
+};
+static CtlDoneHandler ctl_done_handler = { { &ctl_done_vtbl }, 0 };
+
+typedef struct EnvDoneHandler {
+    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler iface;
+    int session;
+} EnvDoneHandler;
+
+static void create_controller(int session);
+
+static HRESULT STDMETHODCALLTYPE on_env_done(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *This, HRESULT hr, ICoreWebView2Environment *env) {
+    EnvDoneHandler *h = (EnvDoneHandler *)This;
+    g_env_pending = 0;
+    if (h->session != g_session || !g_want_open) return S_OK;
+    if (FAILED(hr) || env == NULL) {
+        InterlockedExchange(&g_v_failed, 1);
+        InterlockedExchange(&g_v_loading, 0);
+        return S_OK;
+    }
+    if (g_env == NULL) {
+        g_env = env;
+        ICoreWebView2Environment_AddRef(env);
+    }
+    create_controller(h->session);
+    return S_OK;
+}
+static ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandlerVtbl env_done_vtbl = {
+    qi_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, addref_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
+    release_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, on_env_done
+};
+static EnvDoneHandler env_done_handler = { { &env_done_vtbl }, 0 };
+
+static void create_controller(int session) {
+    if (g_env == NULL || g_view == NULL || g_ctl_pending) return;
+    g_ctl_pending = 1;
+    ctl_done_handler.session = session;
+    HRESULT hr = ICoreWebView2Environment_CreateCoreWebView2Controller(g_env, g_view,
+        (ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *)&ctl_done_handler);
+    if (FAILED(hr)) {
+        g_ctl_pending = 0;
+        InterlockedExchange(&g_v_failed, 1);
+        InterlockedExchange(&g_v_loading, 0);
+    }
+}
+
+static void configure_webview(ICoreWebView2 *wv) {
+    ICoreWebView2Settings *st = NULL;
+    if (SUCCEEDED(ICoreWebView2_get_Settings(wv, &st)) && st != NULL) {
+        ICoreWebView2Settings_put_IsStatusBarEnabled(st, FALSE);
+        ICoreWebView2Settings_put_AreDefaultContextMenusEnabled(st, FALSE);
+        ICoreWebView2Settings_put_AreDevToolsEnabled(st, FALSE);
+        ICoreWebView2Settings_put_IsZoomControlEnabled(st, FALSE);
+        ICoreWebView2Settings_put_IsBuiltInErrorPageEnabled(st, TRUE);
+        ICoreWebView2Settings_Release(st);
+    }
+    EventRegistrationToken tok;
+    ICoreWebView2_add_NavigationStarting(wv, &nav_start_handler, &tok);
+    ICoreWebView2_add_NavigationCompleted(wv, &nav_done_handler, &tok);
+    ICoreWebView2_add_NewWindowRequested(wv, &new_win_handler, &tok);
+    ICoreWebView2_add_WebMessageReceived(wv, &web_msg_handler, &tok);
+    ICoreWebView2_add_ProcessFailed(wv, &proc_failed_handler, &tok);
+    ICoreWebView2_AddWebResourceRequestedFilter(wv, L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    ICoreWebView2_add_WebResourceRequested(wv, &web_resource_handler, &tok);
+    ICoreWebView2_AddScriptToExecuteOnDocumentCreated(wv, PLAYER_JS, &script_added_handler);
+}
+
+static void ensure_user_data_dir(void) {
+    if (g_user_data[0] != L'\0') return;
+    wchar_t local[512];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, 512);
+    if (n == 0 || n >= 512) {
+        wcscpy(local, L".");
+    }
+    wchar_t d1[600], d2[800];
+    swprintf(d1, 600, L"%ls\\torlink", local);
+    CreateDirectoryW(d1, NULL);
+    swprintf(d2, 800, L"%ls\\torlink\\data", local);
+    CreateDirectoryW(d2, NULL);
+    swprintf(g_user_data, 1024, L"%ls\\torlink\\data\\webview2", local);
+    CreateDirectoryW(g_user_data, NULL);
+}
+
+/* ---------------- exported FFI ---------------- */
+
+__declspec(dllexport) int32_t torlink_wv_available(void) {
+    LPWSTR ver = NULL;
+    HRESULT hr = GetAvailableCoreWebView2BrowserVersionString(NULL, &ver);
+    if (FAILED(hr) || ver == NULL) return 0;
+    int ok = ver[0] != L'\0';
+    CoTaskMemFree(ver);
+    return ok ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t torlink_wv_open(const char *url, size_t len) {
+    if (url == NULL || len == 0 || len > 4000) return 0;
+    ensure_com();
+    if (find_main_hwnd() == NULL) return 0;
+    if (!ensure_view_window()) return 0;
+    utf8_to_wide(url, len, g_url, 4096);
+    if (g_url[0] == L'\0') return 0;
+    g_want_open = 1;
+    g_session++;
+    reset_video_state();
+    InterlockedExchange(&g_v_failed, 0);
+    InterlockedExchange(&g_v_loading, 1);
+    InterlockedExchange(&g_v_ready, 0);
+    ensure_user_data_dir();
+    if (g_ctl != NULL && g_wv != NULL) {
+        InterlockedExchange(&g_v_ready, 1);
+        ShowWindow(g_view, SW_SHOWNA);
+        apply_bounds();
+        ICoreWebView2_Navigate(g_wv, g_url);
+        return 1;
+    }
+    if (g_env != NULL) {
+        create_controller(g_session);
+        return 1;
+    }
+    if (!g_env_pending) {
+        g_env_pending = 1;
+        env_done_handler.session = g_session;
+        HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(NULL, g_user_data, NULL,
+            (ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *)&env_done_handler);
+        if (FAILED(hr)) {
+            g_env_pending = 0;
+            InterlockedExchange(&g_v_failed, 1);
+            InterlockedExchange(&g_v_loading, 0);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+__declspec(dllexport) void torlink_wv_close(void) {
+    g_want_open = 0;
+    g_session++;
+    InterlockedExchange(&g_v_ready, 0);
+    InterlockedExchange(&g_v_loading, 0);
+    InterlockedExchange(&g_v_failed, 0);
+    reset_video_state();
+    if (g_ctl != NULL) {
+        ICoreWebView2Controller_put_IsVisible(g_ctl, FALSE);
+        ICoreWebView2Controller_Close(g_ctl);
+        ICoreWebView2Controller_Release(g_ctl);
+        g_ctl = NULL;
+    }
+    if (g_wv != NULL) {
+        ICoreWebView2_Release(g_wv);
+        g_wv = NULL;
+    }
+    if (g_view != NULL && IsWindow(g_view)) ShowWindow(g_view, SW_HIDE);
+    g_url[0] = L'\0';
+}
+
+__declspec(dllexport) void torlink_wv_set_bounds(int32_t left, int32_t top, int32_t right, int32_t bottom) {
+    g_margin_l = left;
+    g_margin_t = top;
+    g_margin_r = right;
+    g_margin_b = bottom;
+    apply_bounds();
+}
+
+__declspec(dllexport) void torlink_wv_set_fullscreen(int32_t on) {
+    g_custom_fs = on ? 1 : 0;
+    apply_bounds();
+    execute_js(g_custom_fs ? L"window.__torlinkShowExit&&window.__torlinkShowExit(true)" : L"window.__torlinkShowExit&&window.__torlinkShowExit(false)");
+}
+
+__declspec(dllexport) void torlink_wv_clear_exit_fullscreen(void) {
+    InterlockedExchange(&g_v_exit_fs, 0);
+}
+
+__declspec(dllexport) void torlink_wv_command(const char *cmd, size_t len) {
+    wchar_t wcmd[512];
+    if (cmd == NULL || len == 0) return;
+    utf8_to_wide(cmd, len, wcmd, 512);
+    if (wcscmp(wcmd, L"reload") == 0) {
+        if (g_wv != NULL) {
+            InterlockedExchange(&g_v_failed, 0);
+            InterlockedExchange(&g_v_loading, 1);
+            ICoreWebView2_Reload(g_wv);
+        }
+        return;
+    }
+    if (wcscmp(wcmd, L"play") == 0) {
+        execute_js(L"(function(){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{vs[i].play();}catch(e){}}})()");
+        return;
+    }
+    if (wcscmp(wcmd, L"pause") == 0) {
+        execute_js(L"(function(){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{vs[i].pause();}catch(e){}}})()");
+        return;
+    }
+    if (wcscmp(wcmd, L"toggle") == 0) {
+        execute_js(L"(function(){var vs=document.querySelectorAll('video');var b=null;for(var i=0;i<vs.length;i++){var v=vs[i];var d=isFinite(v.duration)?v.duration:0;if(d>0||!v.paused){if(!b||d>(isFinite(b.duration)?b.duration:0))b=v;}}if(!b&&vs.length)b=vs[0];if(b){if(b.paused){try{b.play();}catch(e){}}else{b.pause();}}})()");
+        return;
+    }
+    if (wcsncmp(wcmd, L"seek:", 5) == 0) {
+        long long ms = _wtoi64(wcmd + 5);
+        if (ms < 0) ms = 0;
+        wchar_t js[256];
+        swprintf(js, 256, L"(function(){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{vs[i].currentTime=%lld/1000.0;}catch(e){}}})()", ms);
+        execute_js(js);
+        return;
+    }
+    if (wcscmp(wcmd, L"show_exit") == 0) {
+        execute_js(L"window.__torlinkShowExit&&window.__torlinkShowExit(true)");
+        return;
+    }
+    if (wcscmp(wcmd, L"hide_exit") == 0) {
+        execute_js(L"window.__torlinkShowExit&&window.__torlinkShowExit(false)");
+        return;
+    }
+}
+
+__declspec(dllexport) uint32_t torlink_wv_flags(void) {
+    uint32_t f = 0;
+    if (g_v_ready) f |= WV_FLAG_READY;
+    if (g_v_loading) f |= WV_FLAG_LOADING;
+    if (g_v_failed) f |= WV_FLAG_FAILED;
+    if (g_v_found) f |= WV_FLAG_FOUND;
+    if (g_v_playing) f |= WV_FLAG_PLAYING;
+    if (g_v_paused) f |= WV_FLAG_PAUSED;
+    if (g_v_ended) f |= WV_FLAG_ENDED;
+    if (g_custom_fs) f |= WV_FLAG_FULLSCREEN;
+    if (g_v_exit_fs) f |= WV_FLAG_EXIT_FS;
+    return f;
+}
+
+__declspec(dllexport) uint64_t torlink_wv_time_ms(void) {
+    return (uint64_t)(g_v_time_ms < 0 ? 0 : g_v_time_ms);
+}
+
+__declspec(dllexport) uint64_t torlink_wv_duration_ms(void) {
+    return (uint64_t)(g_v_dur_ms < 0 ? 0 : g_v_dur_ms);
+}
+
+__declspec(dllexport) uint32_t torlink_wv_blocked(void) {
+    return (uint32_t)(g_v_blocked < 0 ? 0 : g_v_blocked);
+}

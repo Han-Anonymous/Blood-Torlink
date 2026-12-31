@@ -9,6 +9,21 @@ pub const STREAM_VIEW_ANIME: u64 = 3u64
 pub const STREAM_VIEW_SEARCH: u64 = 4u64
 pub const STREAM_VIEW_LIBRARY: u64 = 5u64
 pub const STREAM_VIEW_DETAILS: u64 = 6u64
+pub const STREAM_VIEW_PLAYER: u64 = 7u64
+
+pub extern service WebPlayer {
+    fn available() -> i32 = "torlink_wv_available"
+    fn open(url: [u8]) -> i32 = "torlink_wv_open"
+    fn close() -> () = "torlink_wv_close"
+    fn set_bounds(left: i32, top: i32, right: i32, bottom: i32) -> () = "torlink_wv_set_bounds"
+    fn set_fullscreen(on: i32) -> () = "torlink_wv_set_fullscreen"
+    fn command(cmd: [u8]) -> () = "torlink_wv_command"
+    fn time_ms() -> u64 = "torlink_wv_time_ms"
+    fn duration_ms() -> u64 = "torlink_wv_duration_ms"
+    fn flags() -> u32 = "torlink_wv_flags"
+    fn blocked() -> u32 = "torlink_wv_blocked"
+    fn clear_exit_fullscreen() -> () = "torlink_wv_clear_exit_fullscreen"
+}
 
 pub const TMDB_BASE: str = "https://api.themoviedb.org/3"
 pub const TMDB_IMG_BASE: str = "https://image.tmdb.org/t/p"
@@ -184,6 +199,8 @@ pub struct StreamHistory {
     pub episode_name: str = "",
     pub watched_at: u64 = 0u64,
     pub key: str = "",
+    pub progress_ms: u64 = 0u64,
+    pub duration_ms: u64 = 0u64,
 }
 
 @derive(std.Json)
@@ -374,6 +391,42 @@ pub fn stream_history_add(mut data: StreamData, media: StreamMedia, season: u64,
     }
     data.history = next
     key
+}
+
+/// Updates the stored playback position for a history entry and auto-marks it
+/// watched once 90% has been played. Returns true when it just became watched.
+pub fn stream_history_update_progress(mut data: StreamData, key: str, time_ms: u64, duration_ms: u64) -> bool {
+    let became_watched = false
+    for i in 0..data.history.len() {
+        if data.history[i].key == key {
+            data.history[i].progress_ms = time_ms
+            data.history[i].duration_ms = duration_ms
+            if duration_ms > 0u64 && time_ms * 100u64 >= duration_ms * 90u64 {
+                if !stream_is_watched(data.clone(), key.clone()) {
+                    let added = stream_toggle_watched(mut data, key.clone())
+                    let _ = added
+                    became_watched = true
+                }
+            }
+            break
+        }
+    }
+    became_watched
+}
+
+pub fn format_clock_ms(ms: u64) -> str {
+    let total = ms / 1000u64
+    let h = total / 3600u64
+    let m = (total % 3600u64) / 60u64
+    let s = total % 60u64
+    if h > 0u64 {
+        let mm = if m < 10u64 { "0${m}".clone() } else { "${m}".clone() }
+        let ss = if s < 10u64 { "0${s}".clone() } else { "${s}".clone() }
+        "${h}:${mm}:${ss}".clone()
+    } else {
+        let ss = if s < 10u64 { "0${s}".clone() } else { "${s}".clone() }
+        "${m}:${ss}".clone()
+    }
 }
 
 pub fn stream_history_remove_at(mut data: StreamData, at: u64) {

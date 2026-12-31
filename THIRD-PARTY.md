@@ -25,6 +25,14 @@ Torlink Desktop is an independent native desktop port inspired by the original t
 
 The optional Stream workspace is a native Blood reimplementation of StreamBERT's streaming discovery features: the TMDB metadata flow, stream-source URL table (VidSrc, Vidfast, Vidlove, Aether, Vidrift, Vidnest, DeVideoSrc, Frembed, KinoHub, HiAnime), watchlist/history model and settings layout are adapted from StreamBERT. No Electron/JavaScript code is bundled or executed. Provider names and third-party services belong to their respective owners; stream URLs are built at runtime and opened in the user's browser.
 
+## Microsoft Edge WebView2 SDK
+
+- Project: https://learn.microsoft.com/microsoft-edge/webview2/
+- Package: Microsoft.Web.WebView2 1.0.4443.33 (NuGet)
+- License: Microsoft WebView2 SDK license (see `native/webview2/LICENSE.txt` and `NOTICE.txt`)
+
+`native/webview2/WebView2.h` and `WebView2LoaderStatic.lib` are vendored and statically linked into Torlink Desktop to host provider embeds inside the native window. The WebView2 Evergreen Runtime itself is provided by Windows/Microsoft Edge and is not redistributed with Torlink Desktop.
+
 ## TMDB, AniList, Wikidata and stream providers
 
 The Stream workspace uses the public TMDB API with a user-supplied API key, poster/backdrop images from image.tmdb.org, and Wikidata SPARQL (for KinoHub's Kinopoisk ID lookup). Stream playback URLs point to third-party providers and open in the user's default browser. Torlink Desktop does not host or proxy any media and is not affiliated with TMDB or any provider.

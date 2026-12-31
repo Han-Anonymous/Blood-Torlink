@@ -660,7 +660,8 @@ fn begin_stream_browse(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, k
     }
 }
 
-fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs } {
+fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs, WebPlayer } {
+    stop_stream_player(mut s)
     let q = raw.trim().clone()
     if q.is_empty() {
         set_notice(mut s, "Type a movie, TV show or anime to search.", 0u64)
@@ -719,6 +720,23 @@ fn begin_stream_details(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) 
     }
 }
 
+fn stop_stream_player(mut s: AppState) needs { WebPlayer } {
+    if s.player_active {
+        WebPlayer.close()
+        s.player_active = false
+        s.player_embedded = false
+        s.player_fullscreen = false
+        s.player_loading = false
+        s.player_failed = false
+        s.player_found = false
+        s.player_playing = false
+        s.player_paused = false
+        s.player_ended = false
+        s.player_time_ms = 0u64
+        s.player_duration_ms = 0u64
+    }
+}
+
 fn current_stream_url(s: AppState, season: u64, episode: u64) -> (str, str) {
     let media = s.stream_selected.clone()
     let det = s.stream_details.clone()
@@ -752,7 +770,7 @@ fn handle_msg(
     upd_sink: std.sync.Sink<UpdateReq>,
     stream_sink: std.sync.Sink<StreamReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer } {
     match move msg {
         Msg.Tick => {
             s.ticks += 1u64
@@ -764,6 +782,34 @@ fn handle_msg(
                 begin_stream_home(mut s, stream_sink)
             }
             schedule_stream_images(mut s, thumb_sink)
+            if s.stream_view == STREAM_VIEW_PLAYER && s.player_active && s.player_embedded {
+                WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+                let fl = WebPlayer.flags()
+                s.player_loading = (fl & 2u32) != 0u32
+                s.player_failed = (fl & 4u32) != 0u32
+                s.player_found = (fl & 8u32) != 0u32
+                s.player_playing = (fl & 16u32) != 0u32
+                s.player_paused = (fl & 32u32) != 0u32
+                s.player_ended = (fl & 64u32) != 0u32
+                if (fl & 256u32) != 0u32 {
+                    s.player_fullscreen = false
+                    WebPlayer.set_fullscreen(0i32)
+                    WebPlayer.clear_exit_fullscreen()
+                }
+                s.player_time_ms = WebPlayer.time_ms()
+                s.player_duration_ms = WebPlayer.duration_ms()
+                let blk = WebPlayer.blocked()
+                if blk > s.player_blocked { s.player_blocked = blk }
+                if s.player_duration_ms > 0u64 {
+                    let newly_watched = stream_history_update_progress(mut s.stream_data, s.player_history_key.clone(), s.player_time_ms, s.player_duration_ms)
+                    if newly_watched {
+                        set_notice(mut s, "Finished: ${truncate(s.player_title.clone(), 44u64)} - added to watched", 1u64)
+                    }
+                    if s.ticks % 10u64 == 0u64 || newly_watched {
+                        let _ = save_stream_data(s.stream_data.clone())
+                    }
+                }
+            }
             // Quiet startup update check: runs after the initial search settles (or at 8 s),
             // with one automatic retry if the first request fails.
             let want_check = (s.update_auto_pending && !s.update_checking && (!s.searching || s.ticks >= 80u64))
@@ -825,6 +871,7 @@ fn handle_msg(
             start_search(mut s, net_sink, "".clone())
         }
         Msg.PickNav(nav) => {
+            stop_stream_player(mut s)
             if nav <= CAT_ANIME {
                 s.cat = nav
                 s.screen = nav
@@ -1123,6 +1170,7 @@ fn handle_msg(
             }
         }
         Msg.SetWorkspace(w) => {
+            stop_stream_player(mut s)
             reset_stream_images(mut s)
             if w == 1u64 {
                 s.workspace = 1u64
@@ -1139,6 +1187,7 @@ fn handle_msg(
             }
         }
         Msg.PickStreamView(view) => {
+            stop_stream_player(mut s)
             s.workspace = 1u64
             s.screen = CAT_STREAM
             if s.stream_data.api_key.is_empty() {
@@ -1186,6 +1235,7 @@ fn handle_msg(
             begin_stream_search(mut s, stream_sink, q)
         }
         Msg.StreamOpenDetails(media) => {
+            stop_stream_player(mut s)
             s.workspace = 1u64
             s.screen = CAT_STREAM
             if s.stream_view != STREAM_VIEW_DETAILS { s.stream_return_view = s.stream_view }
@@ -1195,6 +1245,7 @@ fn handle_msg(
             begin_stream_details(mut s, stream_sink)
         }
         Msg.StreamBack => {
+            stop_stream_player(mut s)
             s.stream_view = s.stream_return_view
             s.stream_details_ok = false
             s.stream_details_loading = false
@@ -1240,23 +1291,56 @@ fn handle_msg(
             let media = s.stream_selected.clone()
             let src_label = stream_source_label(s.stream_data.source.clone())
             let title = media_title(media.clone())
+            let tv = media.media_type == "tv"
+            let se = if tv { if season == 0u64 { s.stream_season } else { season } } else { 0u64 }
+            let ep = if tv { episode } else { 0u64 }
+            let ep_name = if tv {
+                let nm = ""
+                for e in s.stream_episodes {
+                    if e.episode_number == ep { nm = e.name.clone(); break }
+                }
+                nm
+            } else { "".clone() }
+            let hist_key = stream_history_add(mut s.stream_data, media.clone(), se, ep, ep_name.clone(), now_secs_now())
+            let _ = save_stream_data(s.stream_data.clone())
+            let label = if tv { "${title} S${se}E${ep}" } else { title.clone() }
+            let url_bytes = std.bytes.of_str(url.clone())
+            let embedded = WebPlayer.available() != 0 && WebPlayer.open(url_bytes.view_of()) == 1
+            if embedded {
+                s.player_active = true
+                s.player_embedded = true
+                s.player_url = url.clone()
+                s.player_source = src_label.clone()
+                s.player_title = title.clone()
+                s.player_season = se
+                s.player_episode = ep
+                s.player_episode_name = ep_name.clone()
+                s.player_history_key = hist_key.clone()
+                s.player_fullscreen = false
+                s.player_loading = true
+                s.player_failed = false
+                s.player_found = false
+                s.player_playing = false
+                s.player_paused = false
+                s.player_ended = false
+                s.player_time_ms = 0u64
+                s.player_duration_ms = 0u64
+                s.player_blocked = 0u32
+                s.stream_play_error = "".clone()
+                s.stream_view = STREAM_VIEW_PLAYER
+                reset_stream_images(mut s)
+                WebPlayer.clear_exit_fullscreen()
+                WebPlayer.set_fullscreen(0i32)
+                WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+                set_notice(mut s, "Playing in embedded WebView2 - ${src_label} - ${truncate(label, 44u64)}", 1u64)
+                return
+            }
+            // Fallback: WebView2 runtime unavailable or controller failed to start.
             match open_url_safe(url.clone()) {
                 .Ok(_) => {
                     s.stream_play_error = "".clone()
-                    let tv = media.media_type == "tv"
-                    let se = if tv { if season == 0u64 { s.stream_season } else { season } } else { 0u64 }
-                    let ep = if tv { episode } else { 0u64 }
-                    let ep_name = if tv {
-                        let nm = ""
-                        for e in s.stream_episodes {
-                            if e.episode_number == ep { nm = e.name.clone(); break }
-                        }
-                        nm
-                    } else { "".clone() }
-                    let _ = stream_history_add(mut s.stream_data, media.clone(), se, ep, ep_name.clone(), now_secs_now())
-                    let _ = save_stream_data(s.stream_data.clone())
-                    let label = if tv { "${title} S${se}E${ep}" } else { title.clone() }
-                    set_notice(mut s, "${src_label} opened in your browser - ${truncate(label, 52u64)}", 1u64)
+                    let fb = if WebPlayer.available() != 0 { "embedded player failed; opened in your browser" } else { "WebView2 runtime unavailable; opened in your browser" }
+                    set_notice(mut s, "${src_label}: ${fb} - ${truncate(label, 44u64)}", 2u64)
                 }
                 .Err(e) => {
                     s.stream_play_error = "Could not open your browser.".clone()
@@ -1310,6 +1394,7 @@ fn handle_msg(
             else { set_notice(mut s, "Marked as unwatched.", 0u64) }
         }
         Msg.StreamFindTorrents => {
+            stop_stream_player(mut s)
             if s.stream_selected.id == 0u64 { return }
             let media = s.stream_selected.clone()
             let title = media_title(media.clone())
@@ -1418,6 +1503,53 @@ fn handle_msg(
                 .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
             }
         }
+        Msg.StreamPlayerClose => {
+            if s.player_duration_ms > 0u64 && !s.player_history_key.is_empty() {
+                let _ = stream_history_update_progress(mut s.stream_data, s.player_history_key.clone(), s.player_time_ms, s.player_duration_ms)
+                let _ = save_stream_data(s.stream_data.clone())
+            }
+            stop_stream_player(mut s)
+            s.stream_view = STREAM_VIEW_DETAILS
+            reset_stream_images(mut s)
+        }
+        Msg.StreamPlayerToggle => {
+            if s.player_active {
+                WebPlayer.command(std.bytes.of_str("toggle".clone()).view_of())
+            }
+        }
+        Msg.StreamPlayerFullscreen => {
+            if s.player_active {
+                if s.player_fullscreen {
+                    s.player_fullscreen = false
+                    WebPlayer.set_fullscreen(0i32)
+                    WebPlayer.command(std.bytes.of_str("hide_exit".clone()).view_of())
+                } else {
+                    s.player_fullscreen = true
+                    WebPlayer.set_fullscreen(1i32)
+                    WebPlayer.command(std.bytes.of_str("show_exit".clone()).view_of())
+                    set_notice(mut s, "Fullscreen - use the Exit Fullscreen button in the top-right corner.", 0u64)
+                }
+            }
+        }
+        Msg.StreamPlayerReload => {
+            if s.player_active {
+                s.player_loading = true
+                s.player_failed = false
+                s.player_found = false
+                s.player_time_ms = 0u64
+                s.player_duration_ms = 0u64
+                WebPlayer.command(std.bytes.of_str("reload".clone()).view_of())
+                set_notice(mut s, "Reloading embedded player...", 2u64)
+            }
+        }
+        Msg.StreamPlayerOpenBrowser => {
+            if !s.player_url.is_empty() {
+                match open_url_safe(s.player_url.clone()) {
+                    .Ok(_) => set_notice(mut s, "Opened the stream in your browser.", 0u64),
+                    .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
+                }
+            }
+        }
         Msg.DismissNotice => {
             s.notice = "".clone()
         }
@@ -1432,6 +1564,7 @@ pub fn main() -> u8 {
         ui.desktop.Host.Live,
         ClipboardSys,
         UpdateSys,
+        WebPlayer,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
@@ -1443,6 +1576,7 @@ pub fn main() -> u8 {
         let exe_path = if args.len() > 0u64 { args[0u64].clone() } else { "".clone() }
         let exe_dir = exe_dir_of(exe_path)
         let state = new_state()
+        state.webview_ready = WebPlayer.available() != 0
         let dl_dir = state.config.download_dir.clone()
         match (try std.sys.Fs.make_dir_all(dl_dir.clone())) {
             .Ok(_) => (),
@@ -1527,6 +1661,7 @@ pub fn main() -> u8 {
                 )
                 flush_thumb_work(mut state, mut r)
             }
+            if state.player_active { WebPlayer.close() }
             persist_state(state)
 
             let _ = eng_sink.try_send(EngineReq.Shutdown)

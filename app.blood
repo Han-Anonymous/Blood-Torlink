@@ -83,6 +83,11 @@ pub enum Msg {
     StreamRemoveWatchlist(u64),
     StreamClearHistory,
     OpenTmdbKeyPage,
+    StreamPlayerClose,
+    StreamPlayerToggle,
+    StreamPlayerFullscreen,
+    StreamPlayerReload,
+    StreamPlayerOpenBrowser,
 }
 
 pub struct ThumbEntry {
@@ -204,6 +209,27 @@ pub struct AppState {
     pub stream_imgs: Vec<StreamImageEntry> = [],
     pub stream_img_uploads: Vec<StreamImageUpload> = [],
     pub retired_stream_imgs: Vec<ui.ImageId> = [],
+    // Embedded WebView2 player state.
+    pub webview_ready: bool = false,
+    pub player_active: bool = false,
+    pub player_embedded: bool = false,
+    pub player_url: str = "",
+    pub player_source: str = "",
+    pub player_title: str = "",
+    pub player_season: u64 = 0u64,
+    pub player_episode: u64 = 0u64,
+    pub player_episode_name: str = "",
+    pub player_history_key: str = "",
+    pub player_fullscreen: bool = false,
+    pub player_loading: bool = false,
+    pub player_failed: bool = false,
+    pub player_found: bool = false,
+    pub player_playing: bool = false,
+    pub player_paused: bool = false,
+    pub player_ended: bool = false,
+    pub player_time_ms: u64 = 0u64,
+    pub player_duration_ms: u64 = 0u64,
+    pub player_blocked: u32 = 0u32,
 }
 
 pub fn find_stream_img_index(s: AppState, key: str) -> Option<u64> {

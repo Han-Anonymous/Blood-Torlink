@@ -440,8 +440,18 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
                                 }
                             }
                             let when = format_relative(h.watched_at, s.now_secs)
-                            let sub_txt = "Watched ${when}  ·  via ${stream_source_label(s.stream_data.source.clone())}".clone()
-                            v.text("sub", sub_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                            if h.duration_ms > 0u64 && h.progress_ms > 0u64 && !watched {
+                                let pfrac: f32 = (h.progress_ms.to_f32() / h.duration_ms.to_f32()).clamp(0.0, 1.0)
+                                let pct = (pfrac * 100.0 + 0.5).to_u64()
+                                v.row("sl_progrow_${i}", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                                    ui.kit.progress_bar(mut v, "sl_prog_${i}", pfrac, 200.0, .Dark)
+                                    let ptxt = "${pct}%  ·  ${format_clock_ms(h.progress_ms)} / ${format_clock_ms(h.duration_ms)}  ·  via ${stream_source_label(s.stream_data.source.clone())}".clone()
+                                    v.text("sl_progtxt", ptxt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                                }
+                            } else {
+                                let sub_txt = "Watched ${when}  ·  via ${stream_source_label(s.stream_data.source.clone())}".clone()
+                                v.text("sub", sub_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                            }
                         }
                         v.space()
                         action_button(mut v, "sl_hop_${i}", "play.fill", "Open", .Hug, 30.0, 3u64, .StreamOpenDetails(h.media.clone()))
@@ -707,6 +717,83 @@ fn stream_runtime_text(d: StreamDetails) -> str {
     if mins == 0u64 { "".clone() } else { format_runtime(mins) }
 }
 
+// ---------------- embedded WebView2 player ----------------
+
+fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
+    let screen_st = screen_style(mut v)
+    if s.player_fullscreen {
+        // The WebView2 child HWND covers the whole client area in fullscreen.
+        v.col("stream_player_fs", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
+            v.space()
+        }
+        return
+    }
+    v.col("stream_player", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
+        v.row("pl_head", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 7.0, pad: ui.Insets.xy(14.0, 5.0) }) { mut v =>
+            action_button(mut v, "pl_back", "arrow.up", "Back", .Hug, 32.0, 1u64, .StreamPlayerClose)
+            v.col("pl_titles", ui.Box { h: .Hug, gap: 0.0 }) { mut v =>
+                let title = if s.player_season > 0u64 {
+                    "${s.player_title}  ·  S${s.player_season}E${s.player_episode}".clone()
+                } else { s.player_title.clone() }
+                let ep_txt = if s.player_episode_name.is_empty() { "".clone() } else { "  ·  ${truncate(s.player_episode_name.clone(), 40u64)}".clone() }
+                let line = "${title}${ep_txt}".clone()
+                v.text("pl_title", truncate(line, 72u64), ts(mut v, 15.0, ui.FACE_SEMIBOLD, c_text()))
+                let sub_txt = "${s.player_source}  ·  embedded WebView2 player".clone()
+                v.text("pl_sub", sub_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+            }
+            v.space()
+            let state_txt = if s.player_failed { "Failed".clone() } else if s.player_loading { "Loading".clone() } else if s.player_found {
+                if s.player_ended { "Finished".clone() } else if s.player_paused { "Paused".clone() } else if s.player_playing { "Playing".clone() } else { "Ready".clone() }
+            } else { "Waiting".clone() }
+            let state_c = if s.player_failed { c_bad() } else if s.player_loading || !s.player_found { c_warn() } else { c_good() }
+            let state_sym = if s.player_failed { "exclamationmark.triangle.fill" } else if s.player_loading || !s.player_found { "clock" } else if s.player_paused { "pause.fill" } else { "play.fill" }
+            icon_pill(mut v, "pl_state_pill", state_sym, state_txt, state_c, 10.0)
+            action_button(mut v, "pl_reload", "arrow.clockwise", "Reload", .Hug, 32.0, 1u64, .StreamPlayerReload)
+            action_button(mut v, "pl_fs", "arrow.up.and.down", "Fullscreen", .Hug, 32.0, 1u64, .StreamPlayerFullscreen)
+            action_button(mut v, "pl_browser", "arrow.up.right.square", "Browser", .Hug, 32.0, 1u64, .StreamPlayerOpenBrowser)
+        }
+        v.col("pl_stage", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            v.system_symbol("pl_stage_ic", "play.circle", 54.0, 46.0, 1u8, ui.IconTint.Color { color: c_faint().scale_alpha(0.5) })
+            v.text("pl_stage_txt", "Embedded WebView2 player", ts(mut v, 12.0, ui.FACE_MEDIUM, c_faint()))
+        }
+        let dur = s.player_duration_ms
+        let tm = s.player_time_ms
+        let frac: f32 = if dur > 0u64 { (tm.to_f32() / dur.to_f32()).clamp(0.0, 1.0) } else { 0.0 }
+        let time_txt = if dur > 0u64 { "${format_clock_ms(tm)} / ${format_clock_ms(dur)}" } else { "${format_clock_ms(tm)} / --:--" }
+        v.col("pl_foot", ui.Box { h: .Fixed { pt: 60.0 }, gap: 5.0, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
+            v.row("pl_controls", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                let playing_now = s.player_playing && !s.player_paused
+                action_button(mut v, "pl_toggle", if playing_now { "pause.fill" } else { "play.fill" }, if playing_now { "Pause" } else { "Play" }, .Hug, 32.0, 0u64, .StreamPlayerToggle)
+                v.text("pl_time", time_txt, ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
+                ui.kit.progress_bar(mut v, "pl_bar", frac, 270.0, .Dark)
+                v.space()
+                if s.player_loading {
+                    ui.kit.spinner(mut v, "pl_spin", 14.0, c_warn())
+                }
+                let status = if s.player_failed {
+                    "Stream failed - try Browser or Reload".clone()
+                } else if s.player_loading {
+                    "Loading stream...".clone()
+                } else if s.player_found {
+                    if s.player_ended { "Finished".clone() }
+                    else if s.player_playing { "Playing in embedded WebView2".clone() }
+                    else if s.player_paused { "Paused".clone() }
+                    else { "Video detected".clone() }
+                } else {
+                    "Waiting for the embed to start a video...".clone()
+                }
+                let sc = if s.player_failed { c_bad() } else if s.player_loading || !s.player_found { c_warn() } else { c_good() }
+                v.text("pl_status", status, ts(mut v, 11.5, ui.FACE_MEDIUM, sc))
+                if s.player_blocked > 0u32 {
+                    icon_pill(mut v, "pl_blocked", "eye.slash", "${s.player_blocked} blocked", c_accent2(), 9.5)
+                }
+            }
+            let hint = "Popups and known ad/tracker hosts are blocked. Playback progress and watched status are saved automatically.".clone()
+            v.text("pl_hint", hint, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
 // ---------------- main dispatch ----------------
 
 pub fn draw_stream_app(s: AppState, mut v: ui.View<Msg>) {
@@ -722,6 +809,8 @@ pub fn draw_stream_app(s: AppState, mut v: ui.View<Msg>) {
         draw_stream_library(s, mut v)
     } else if s.stream_view == STREAM_VIEW_DETAILS {
         draw_stream_details(s, mut v)
+    } else if s.stream_view == STREAM_VIEW_PLAYER {
+        draw_stream_player(s, mut v)
     } else {
         draw_stream_home(s, mut v)
     }
@@ -767,6 +856,16 @@ pub fn draw_stream_settings_card(s: AppState, mut v: ui.View<Msg>) {
                 v.text("cs2_msg", s.stream_settings_msg.clone(), ts(mut v, 12.0, ui.FACE_MEDIUM, mc))
             }
         }
+        v.row("cs2_wv_row", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            let wv_c = if s.webview_ready { c_good() } else { c_warn() }
+            let wv_txt = if s.webview_ready {
+                "Embedded WebView2 player ready  ·  ad/popup blocking + progress tracking enabled".clone()
+            } else {
+                "WebView2 Runtime not detected  ·  streams fall back to your default browser".clone()
+            }
+            v.system_symbol("cs2_wv_ic", if s.webview_ready { "checkmark.circle.fill" } else { "info.circle" }, 15.0, 12.0, 1u8, ui.IconTint.Color { color: wv_c })
+            v.text("cs2_wv_txt", wv_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, wv_c))
+        }
         v.text("cs2_help", "Paste the long API Read Access Token (starts with eyJ...) or the 32-character v3 API key. Both work; the key is stored only in %LOCALAPPDATA%\\torlink\\data\\stream.json on this PC.", small_st)
         v.row("cs2_pref_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             v.text("cs2_lang_lbl", "Metadata language", lbl_st)
@@ -780,6 +879,6 @@ pub fn draw_stream_settings_card(s: AppState, mut v: ui.View<Msg>) {
             let note = "${def.note}  ·  click to cycle".clone()
             v.text("cs2_src_hint", note, small_st)
         }
-        v.text("cs2_note", "Playback opens the selected provider in your default browser (no Electron webview). Portable downloads are handled by the Torrents workspace via Find torrents on any title.", desc_st)
+        v.text("cs2_note", "Playback uses an embedded WebView2 player inside the Torlink window (falls back to the default browser if the WebView2 Runtime is missing). Portable downloads stay in the Torrents workspace via Find torrents on any title.", desc_st)
     }
 }

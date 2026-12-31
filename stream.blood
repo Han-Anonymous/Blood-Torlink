@@ -23,6 +23,7 @@ pub extern service WebPlayer {
     fn flags() -> u32 = "torlink_wv_flags"
     fn blocked() -> u32 = "torlink_wv_blocked"
     fn clear_exit_fullscreen() -> () = "torlink_wv_clear_exit_fullscreen"
+    fn ensure_audio() -> () = "torlink_wv_ensure_audio"
 }
 
 pub const TMDB_BASE: str = "https://api.themoviedb.org/3"

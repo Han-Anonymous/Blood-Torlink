@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -715,7 +716,206 @@ static void set_os_fullscreen(int on) {
     }
 }
 
+/* ---------------- Windows audio session unmute ----------------
+ * WebView2 audio runs in an msedgewebview2.exe audio-service child process and
+ * Windows stores per-app volume/mute for msedgewebview2.exe in the Volume Mixer.
+ * If that shared entry is muted (for example muted earlier for Teams or another
+ * WebView2 app), the video plays silently even when the page is unmuted. We
+ * locate our own WebView2 audio session (descendant of torlink.exe) on the
+ * default render endpoint and, once per session process, clear mute / zero
+ * volume so Torlink playback is audible. Subsequent user changes are respected
+ * because each session PID is fixed at most once. */
+
+static const GUID TORLINK_CLSID_MMDeviceEnumerator =
+    { 0xbcde0395, 0xe52f, 0x467c, { 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e } };
+static const GUID TORLINK_IID_IMMDeviceEnumerator =
+    { 0xa95664d2, 0x9614, 0x4f35, { 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 } };
+static const GUID TORLINK_IID_IAudioSessionManager2 =
+    { 0x77aa99a0, 0x1bd6, 0x484f, { 0x8b, 0xc7, 0x2c, 0x65, 0x4c, 0x9a, 0x9b, 0x6f } };
+static const GUID TORLINK_IID_ISimpleAudioVolume =
+    { 0x87ce5498, 0x68d6, 0x44e5, { 0x92, 0x15, 0x6d, 0xa4, 0x7e, 0xf8, 0x83, 0xd8 } };
+
+typedef struct AudioEnumVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG (STDMETHODCALLTYPE *Release)(void *This);
+    HRESULT (STDMETHODCALLTYPE *EnumAudioEndpoints)(void *This, int dataFlow, uint32_t stateMask, void **devices);
+    HRESULT (STDMETHODCALLTYPE *GetDefaultAudioEndpoint)(void *This, int dataFlow, int role, void **endpoint);
+    HRESULT (STDMETHODCALLTYPE *GetDevice)(void *This, const wchar_t *id, void **device);
+    HRESULT (STDMETHODCALLTYPE *RegisterEndpointNotificationCallback)(void *This, void *client);
+    HRESULT (STDMETHODCALLTYPE *UnregisterEndpointNotificationCallback)(void *This, void *client);
+} AudioEnumVtbl;
+
+typedef struct AudioDeviceVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG (STDMETHODCALLTYPE *Release)(void *This);
+    HRESULT (STDMETHODCALLTYPE *Activate)(void *This, REFIID iid, uint32_t clsCtx, void *activationParams, void **iface);
+    HRESULT (STDMETHODCALLTYPE *OpenPropertyStore)(void *This, uint32_t stgmAccess, void **props);
+    HRESULT (STDMETHODCALLTYPE *GetId)(void *This, wchar_t **id);
+    HRESULT (STDMETHODCALLTYPE *GetState)(void *This, uint32_t *state);
+} AudioDeviceVtbl;
+
+typedef struct AudioSessionMgrVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG (STDMETHODCALLTYPE *Release)(void *This);
+    HRESULT (STDMETHODCALLTYPE *GetAudioSessionControl)(void *This, const GUID *sessionGuid, uint32_t streamFlags, void **sessionControl);
+    HRESULT (STDMETHODCALLTYPE *GetSimpleAudioVolume)(void *This, const GUID *sessionGuid, uint32_t streamFlags, void **simpleVolume);
+    HRESULT (STDMETHODCALLTYPE *GetSessionEnumerator)(void *This, void **sessionEnum);
+} AudioSessionMgrVtbl;
+
+typedef struct AudioSessionEnumVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG (STDMETHODCALLTYPE *Release)(void *This);
+    HRESULT (STDMETHODCALLTYPE *GetCount)(void *This, int *count);
+    HRESULT (STDMETHODCALLTYPE *GetSession)(void *This, int index, void **session);
+} AudioSessionEnumVtbl;
+
+typedef struct AudioSessionCtrlVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG (STDMETHODCALLTYPE *Release)(void *This);
+    HRESULT (STDMETHODCALLTYPE *GetState)(void *This, int *state);
+    HRESULT (STDMETHODCALLTYPE *GetDisplayName)(void *This, wchar_t **name);
+    HRESULT (STDMETHODCALLTYPE *SetDisplayName)(void *This, const wchar_t *name, const GUID *ctx);
+    HRESULT (STDMETHODCALLTYPE *GetIconPath)(void *This, wchar_t **path);
+    HRESULT (STDMETHODCALLTYPE *SetIconPath)(void *This, const wchar_t *path, const GUID *ctx);
+    HRESULT (STDMETHODCALLTYPE *GetGroupingParam)(void *This, GUID *param);
+    HRESULT (STDMETHODCALLTYPE *SetGroupingParam)(void *This, const GUID *param, const GUID *ctx);
+    HRESULT (STDMETHODCALLTYPE *RegisterAudioSessionNotification)(void *This, void *notify);
+    HRESULT (STDMETHODCALLTYPE *UnregisterAudioSessionNotification)(void *This, void *notify);
+    HRESULT (STDMETHODCALLTYPE *GetSessionIdentifier)(void *This, wchar_t **id);
+    HRESULT (STDMETHODCALLTYPE *GetSessionInstanceIdentifier)(void *This, wchar_t **id);
+    HRESULT (STDMETHODCALLTYPE *GetProcessId)(void *This, uint32_t *pid);
+    HRESULT (STDMETHODCALLTYPE *IsSystemSoundsSession)(void *This);
+    HRESULT (STDMETHODCALLTYPE *SetDuckingPreference)(void *This, int optOut);
+} AudioSessionCtrlVtbl;
+
+typedef struct SimpleAudioVolumeVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, REFIID riid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG (STDMETHODCALLTYPE *Release)(void *This);
+    HRESULT (STDMETHODCALLTYPE *SetMasterVolume)(void *This, float level, const GUID *ctx);
+    HRESULT (STDMETHODCALLTYPE *GetMasterVolume)(void *This, float *level);
+    HRESULT (STDMETHODCALLTYPE *SetMute)(void *This, int mute, const GUID *ctx);
+    HRESULT (STDMETHODCALLTYPE *GetMute)(void *This, int *mute);
+} SimpleAudioVolumeVtbl;
+
+static uint32_t g_audio_fixed_pids[64];
+static int g_audio_fixed_count = 0;
+
+static int audio_pid_already_fixed(uint32_t pid) {
+    for (int i = 0; i < g_audio_fixed_count && i < 64; i++) {
+        if (g_audio_fixed_pids[i] == pid) return 1;
+    }
+    return 0;
+}
+
+static void audio_mark_fixed(uint32_t pid) {
+    if (audio_pid_already_fixed(pid)) return;
+    if (g_audio_fixed_count < 64) {
+        g_audio_fixed_pids[g_audio_fixed_count++] = pid;
+    } else {
+        g_audio_fixed_pids[(g_audio_fixed_count++) % 64] = pid;
+    }
+}
+
+static int audio_pid_is_ours(uint32_t pid) {
+    DWORD self = GetCurrentProcessId();
+    if (pid == self) return 1;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    static struct { DWORD pid; DWORD ppid; } procs[1024];
+    int n = 0;
+    PROCESSENTRY32W pe;
+    ZeroMemory(&pe, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (n < 1024) { procs[n].pid = pe.th32ProcessID; procs[n].ppid = pe.th32ParentProcessID; n++; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    DWORD cur = pid;
+    for (int depth = 0; depth < 16 && cur != 0; depth++) {
+        if (cur == self) return 1;
+        DWORD parent = 0;
+        for (int i = 0; i < n; i++) {
+            if (procs[i].pid == cur) { parent = procs[i].ppid; break; }
+        }
+        if (parent == 0 || parent == cur) break;
+        cur = parent;
+    }
+    return 0;
+}
+
+static void unmute_our_audio_sessions(void) {
+    static int busy = 0;
+    if (busy) return;
+    busy = 1;
+    void *en = NULL;
+    HRESULT hr = CoCreateInstance(&TORLINK_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                  &TORLINK_IID_IMMDeviceEnumerator, &en);
+    if (SUCCEEDED(hr) && en != NULL) {
+        AudioEnumVtbl *ve = *(AudioEnumVtbl **)en;
+        void *dev = NULL;
+        if (SUCCEEDED(ve->GetDefaultAudioEndpoint(en, 0, 0, &dev)) && dev != NULL) {
+            AudioDeviceVtbl *vd = *(AudioDeviceVtbl **)dev;
+            void *mgr = NULL;
+            if (SUCCEEDED(vd->Activate(dev, &TORLINK_IID_IAudioSessionManager2, CLSCTX_ALL, NULL, &mgr)) && mgr != NULL) {
+                AudioSessionMgrVtbl *vm = *(AudioSessionMgrVtbl **)mgr;
+                void *sen = NULL;
+                if (SUCCEEDED(vm->GetSessionEnumerator(mgr, &sen)) && sen != NULL) {
+                    AudioSessionEnumVtbl *vs = *(AudioSessionEnumVtbl **)sen;
+                    int count = 0;
+                    if (SUCCEEDED(vs->GetCount(sen, &count))) {
+                        if (count > 256) count = 256;
+                        for (int i = 0; i < count; i++) {
+                            void *ctrl = NULL;
+                            if (FAILED(vs->GetSession(sen, i, &ctrl)) || ctrl == NULL) continue;
+                            AudioSessionCtrlVtbl *vc = *(AudioSessionCtrlVtbl **)ctrl;
+                            uint32_t pid = 0;
+                            int state = 0;
+                            if (SUCCEEDED(vc->GetProcessId(ctrl, &pid)) && SUCCEEDED(vc->GetState(ctrl, &state)) &&
+                                state == 1 && pid != 0 && audio_pid_is_ours(pid) && !audio_pid_already_fixed(pid)) {
+                                void *sav = NULL;
+                                if (SUCCEEDED(vc->QueryInterface(ctrl, &TORLINK_IID_ISimpleAudioVolume, &sav)) && sav != NULL) {
+                                    SimpleAudioVolumeVtbl *vv = *(SimpleAudioVolumeVtbl **)sav;
+                                    int mute = 0;
+                                    float vol = 1.0f;
+                                    vv->GetMute(sav, &mute);
+                                    vv->GetMasterVolume(sav, &vol);
+                                    if (mute) vv->SetMute(sav, 0, NULL);
+                                    if (vol < 0.01f) vv->SetMasterVolume(sav, 1.0f, NULL);
+                                    audio_mark_fixed(pid);
+                                    vv->Release(sav);
+                                }
+                            }
+                            vc->Release(ctrl);
+                        }
+                    }
+                    vs->Release(sen);
+                }
+                vm->Release(mgr);
+            }
+            vd->Release(dev);
+        }
+        ve->Release(en);
+    }
+    busy = 0;
+}
+
 /* ---------------- exported FFI ---------------- */
+
+__declspec(dllexport) void torlink_wv_ensure_audio(void) {
+    static ULONGLONG last = 0;
+    ULONGLONG now = GetTickCount64();
+    if (last != 0 && now - last < 500ULL) return;
+    last = now;
+    unmute_our_audio_sessions();
+}
 
 __declspec(dllexport) int32_t torlink_wv_available(void) {
     LPWSTR ver = NULL;

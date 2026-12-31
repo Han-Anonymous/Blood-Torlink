@@ -785,6 +785,7 @@ fn handle_msg(
             schedule_stream_images(mut s, thumb_sink)
             if s.stream_view == STREAM_VIEW_PLAYER && s.player_active && s.player_embedded {
                 WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+                WebPlayer.ensure_audio()
                 let fl = WebPlayer.flags()
                 s.player_loading = (fl & 2u32) != 0u32
                 s.player_failed = (fl & 4u32) != 0u32

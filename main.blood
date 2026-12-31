@@ -366,6 +366,15 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 }
             }
             if staged_ok {
+                let info = StagedUpdateInfo {
+                    version: version.clone(),
+                    size: bytes.len(),
+                    digest: s.update_release.asset_digest.clone(),
+                }
+                match (try std.sys.Fs.write(update_stage_info_path(), std.bytes.of_str(std.json.encode<StagedUpdateInfo>(info)))) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
                 s.update_ready = true
                 s.update_ready_version = version.clone()
                 s.update_ready_path = stage_path

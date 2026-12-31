@@ -52,6 +52,11 @@ __declspec(dllexport) int torlink_clipboard_set(const char *utf8, size_t len) {
 
 static wchar_t *torlink_utf8_to_wide(const char *s, size_t len) {
     if (s == NULL) return NULL;
+    if (len == 0) {
+        wchar_t *empty = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(wchar_t));
+        if (empty != NULL) empty[0] = L'\0';
+        return empty;
+    }
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, (int)len, NULL, 0);
     if (n <= 0) return NULL;
     wchar_t *out = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ((size_t)n + 1) * sizeof(wchar_t));

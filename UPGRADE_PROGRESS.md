@@ -258,3 +258,14 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified UI in isolated profile: sidebar/topbar entry points visible; setup overlay opens with Open AI settings jump (filtered AI card); connected overlay renders provider/model, tools and scrollable answer; AI settings jump works.
 - Verification baseline: `blood check`, `blood test` (30/30), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.8**.
+
+---
+
+# v0.12.9 - Fix "Restart & install now" with Atom-feed updates (empty digest)
+
+- [x] Root cause: after switching update checks to the Atom feed, `UpdateRelease.asset_digest` is empty. `torlink_utf8_to_wide("", 0)` returned NULL, so both `torlink_update_spawn_helper` and `torlink_update_swap` skipped their entire body: the helper process was never spawned on "Restart & install now"/normal exit, and a manually spawned helper could not swap the exe. This affected all Atom-feed updates.
+- [x] `torlink_utf8_to_wide` now returns an allocated empty wide string for zero-length input, so helper spawn and swap run with empty digest (digest verification is skipped when no digest is provided, as before; PE validation and safe rename/swap remain).
+- [x] UI-downloaded updates now also write `stage.json` (matching `--prefetch` staging), so a staged update can be recognized/reused on the next launch.
+- [x] Verified: helper swap with empty digest works; spawn+swap flow works end-to-end (tested with a fixed build against the published release).
+- Verification baseline: `blood check`, `blood test` (30/30), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.9**.

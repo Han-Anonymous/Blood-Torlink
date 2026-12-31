@@ -129,3 +129,17 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified isolated profile with OpenCode subscription bridge: `ai test` -> OK, `ai ask` -> PONG, `ai suggestions --refresh` -> 5 valid picks, `ai fix-metadata` -> 2/2 items filled and merged into `library list`, `ai organize-plan`, bridge detection paths. (Hermes openai-codex bridge verified directly with matching args; isolated LOCALAPPDATA uses empty Hermes config by design.)
 - Verification baseline: `blood check`, `blood test` (28/28), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.11.0**.
+
+---
+
+# v0.11.1 - AI provider UX + model picker + config repair
+
+- [x] Fixed legacy `config.json` writer bug: `config_to_json` closed the root object right after `indexers`, leaving `closeToTray`/`sequentialDownload`/AI fields outside JSON. `load_config` now repairs existing malformed configs in memory; next save writes valid JSON. This caused Test connection to report "Choose an AI provider first" even after selecting OpenCode.
+- [x] Test connection request now uses the live `AppState.config` directly (also saved) instead of re-reading config from disk.
+- [x] Redesigned AI Assistant card: selectable provider tiles (Off / OpenCode / Hermes Agent), quick preset chips, clearer step labels (1 Choose provider, 2 Choose a model), status pills/messages, Sign in + Test connection actions, Hermes provider chips (OpenAI Codex, OpenCode Console, Hermes default).
+- [x] Model picker dropdown: `AiReq.Models` worker calls `opencode models` for OpenCode; Hermes reads `provider_models_cache.json` for the selected provider (or OpenCode catalog for opencode-console / fallback). Loading/error/empty states, selectable list with checkmarks, `(Hermes default model)` entry, custom model ID field, Save.
+- [x] New messages/events: `AiPickProvider`, `AiPickHermesProvider`, `AiFetchModels`, `AiPickModel`, `AiModelsClose`, `AppEvent.AiModelsDone`.
+- [x] CLI `torlink-cli ai models` added; docs updated with model picker and config repair notes.
+- Verified isolated profile with legacy malformed config: `settings get` repaired ai.provider=opencode, `ai test` -> OK, `ai models` -> 29 OpenCode models; Hermes `ai models` with openai-codex cache -> 18 models.
+- Verification baseline: `blood check`, `blood test` (28/28), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.11.1**.

@@ -1,6 +1,6 @@
 Package {
     name: "torlink_cli_launcher"
-    version: "0.11.0"
+    version: "0.11.1"
     entry: "launcher.main"
     ffi: Ffi {
         symbols: ["torlink_cli_*"]

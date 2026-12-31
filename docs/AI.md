@@ -125,14 +125,18 @@ Settings → **AI Assistant (subscription)** offers:
 | **OpenCode via Hermes** (`hermes` + provider `opencode-console`) | Uses Hermes's OpenCode Console provider login. | `opencode-go/deepseek-v4.1-flash` |
 | **Hermes default** | Uses whatever provider/model Hermes Agent is already configured with. | blank |
 
+- **Provider tiles** (`Off`, `OpenCode`, `Hermes Agent`) select the bridge directly; quick presets fill provider + model in one click.
 - **Sign in...** opens the OpenCode (`opencode auth login`) or Hermes (`hermes model`) login console in a new terminal. Complete the browser/device sign-in there; Torlink just invokes the local bridge afterward.
+- **Model picker dropdown**: selecting a provider (or clicking the model selector / **Load models**) fetches the available models from that provider — OpenCode via `opencode models`, Hermes via its provider model cache (and OpenCode's catalog for OpenCode Console). Click a model to select and save it, or type a custom model ID.
 - **Test connection** sends a tiny prompt and reports the result.
+- Note: Torlink 0.11.1 fixes a legacy `config.json` formatting bug where fields appended after `indexers` were outside the JSON object, which caused the AI provider to appear unset after saving. Existing config files are repaired automatically on load.
 - **OpenCode/Hermes tokens remain in those apps** (OpenCode's service/auth store or `%LOCALAPPDATA%\hermes\auth.json`); Torlink stores only provider/model names in `config.json`.
 
 ### AI CLI & MCP commands
 
 ```powershell
 torlink-cli ai status
+torlink-cli ai models
 torlink-cli ai test
 torlink-cli ai ask "Which two titles in my library pair well for a movie night?"
 torlink-cli ai suggestions --refresh

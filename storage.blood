@@ -156,6 +156,28 @@ fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
+fn cfg_repair_legacy(text: str) -> str {
+    // Older builds closed the config object right after "indexers" and appended
+    // closeToTray/sequentialDownload/ai fields outside it. Strip that premature
+    // closing brace so the whole config parses as one object.
+    let b = std.bytes.of_str(text.clone())
+    let close_at = b.len()
+    for i in 0..b.len() {
+        if b[i] == 125u8 { close_at = i; break }
+    }
+    if close_at >= b.len() { return text.clone() }
+    let mut_i = close_at + 1u64
+    while mut_i < b.len() {
+        let c = b[mut_i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { mut_i += 1u64; continue }
+        break
+    }
+    if mut_i >= b.len() || b[mut_i] != 44u8 { return text.clone() }
+    let out = text[0u64..close_at].clone()
+    out.push(text[mut_i..b.len()].clone())
+    out
+}
+
 pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
     let default_dir = default_download_dir()
     let path = config_path()
@@ -166,6 +188,7 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
     if text.is_empty() || !text.starts_with("{") {
         return Config { download_dir: default_dir, trackers: [], indexers: [] }
     }
+    let text = cfg_repair_legacy(text)
     let raw: Vec<u8> = std.bytes.of_str(text)
     let root = std.json.Cursor.new(raw)
     let dir = cfg_read_str(root, "downloadDir")
@@ -198,7 +221,7 @@ pub fn config_to_json(cfg: Config) -> str {
             if k > 0u64 { out.push(",") }
             out.push(jstr(ix.categories[k].clone()))
         }
-        out.push("]}")
+        out.push("]")
     }
     out.push("]}")
     out.push(",\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }}")

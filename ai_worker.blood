@@ -15,12 +15,14 @@ pub const AI_KIND_DAILY: u64 = 1u64
 pub const AI_KIND_METADATA: u64 = 2u64
 pub const AI_KIND_ORGANIZE: u64 = 3u64
 pub const AI_KIND_ASK: u64 = 4u64
+pub const AI_KIND_MODELS: u64 = 5u64
 
 pub enum AiReq {
     Test { cfg: Config },
     Daily { cfg: Config, context: str, suggestions_path: str, state_path: str },
     Metadata { cfg: Config, gaps: Vec<LocalItem>, metadata_path: str },
     Organize { cfg: Config, candidates: Vec<LocalItem>, plan_path: str },
+    Models { provider: str, hermes_provider: str, hermes_cache_path: str },
     Shutdown,
 }
 
@@ -538,6 +540,20 @@ pub fn ai_suggestions_result(refresh: bool) -> Result<str, str> needs { std.sys.
     .Ok(out)
 }
 
+
+pub fn ai_list_models_cfg(cfg: Config) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
+    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI provider first (opencode or hermes).".clone()) }
+    let cache = "${local_app_data()}\\hermes\\provider_models_cache.json".clone()
+    let list = ai_list_models(cfg.ai_provider.clone(), cfg.ai_hermes_provider.clone(), cache)?
+    let out = "{\"ok\":true,\"provider\":${jstr(cfg.ai_provider.clone())},\"hermesProvider\":${jstr(cfg.ai_hermes_provider.clone())},\"count\":${list.len()},\"models\":["
+    for i in 0..list.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(jstr(list[i].clone()))
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
 pub fn ai_provider_status() -> str needs { std.sys.Env, std.sys.Fs, AiSys } {
     let cfg = load_config()
     let oc = ai_find_bridge_path("opencode".clone())
@@ -549,8 +565,13 @@ pub fn ai_provider_status() -> str needs { std.sys.Env, std.sys.Fs, AiSys } {
 
 // Request builders run on the UI/config thread (need Env/Fs) so the AI worker
 // only needs shareable services.
-pub fn ai_make_test_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
-    AiReq.Test { cfg: load_config() }
+pub fn ai_test_req(cfg: Config) -> AiReq {
+    AiReq.Test { cfg: cfg.clone() }
+}
+
+pub fn ai_make_models_req(provider: str, hermes_provider: str) -> AiReq needs { std.sys.Env } {
+    let cache = "${local_app_data()}\\hermes\\provider_models_cache.json".clone()
+    AiReq.Models { provider: provider.clone(), hermes_provider: hermes_provider.clone(), hermes_cache_path: cache }
 }
 
 pub fn ai_make_daily_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
@@ -577,6 +598,131 @@ pub fn ai_make_organize_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
         if messy && candidates.len() < 15u64 { candidates.push(it.clone()) }
     }
     AiReq.Organize { cfg, candidates, plan_path: ai_organize_plan_path() }
+}
+
+fn ai_dedupe_models(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in list {
+        if m.is_empty() { continue }
+        if out.contains(m.clone()) { continue }
+        out.push(m.clone())
+    }
+    out
+}
+
+fn ai_parse_model_lines(out: str) -> Vec<str> {
+    let list: Vec<str> = []
+    for line in out.lines() {
+        let t = line.trim().clone()
+        if t.is_empty() { continue }
+        if t.contains(" ") || t.contains("\t") { continue }
+        if !t.contains("/") { continue }
+        list.push(t)
+    }
+    ai_dedupe_models(list)
+}
+
+fn ai_models_from_hermes_cache(path: str, provider: str) -> Vec<str> needs { std.sys.Fs } {
+    let list: Vec<str> = []
+    let text = match ai_read_opt(path.clone()) {
+        .Some(t) => t,
+        .None => return list,
+    }
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw)
+    let prov = provider.trim().clone()
+    if !prov.is_empty() {
+        let pcur = match (try root.get_field(prov.clone())) {
+            .Ok(.Some(v)) => v,
+            _ => return list,
+        }
+        let models = match (try pcur.get_field("models")) {
+            .Ok(.Some(v)) => v,
+            _ => return list,
+        }
+        loop {
+            match (try models.next_elem()) {
+                .Ok(.Some(el)) => match (try el.as_str()) {
+                    .Ok(m) => { if !m.is_empty() { list.push(m.trim().clone()) } },
+                    .Err(_) => (),
+                },
+                _ => break,
+            }
+        }
+        return ai_dedupe_models(list)
+    }
+    // No explicit Hermes provider: merge all cached providers' models.
+    let mut_root = root
+    loop {
+        let field = match (try mut_root.next_field()) {
+            .Ok(.Some(v)) => v,
+            _ => break,
+        }
+        let key = match (try std.json.Field.key_str(field)) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let pcur = match (try root.get_field(key.clone())) {
+            .Ok(.Some(v)) => v,
+            _ => continue,
+        }
+        let models = match (try pcur.get_field("models")) {
+            .Ok(.Some(v)) => v,
+            _ => continue,
+        }
+        loop {
+            match (try models.next_elem()) {
+                .Ok(.Some(el)) => match (try el.as_str()) {
+                    .Ok(m) => { if !m.is_empty() { list.push(m.trim().clone()) } },
+                    .Err(_) => (),
+                },
+                _ => break,
+            }
+        }
+    }
+    ai_dedupe_models(list)
+}
+
+pub fn ai_list_models(provider: str, hermes_provider: str, hermes_cache_path: str) -> Result<Vec<str>, str> needs { std.sys.Fs, AiSys } {
+    let prov = ai_lower(provider.clone())
+    if prov == "opencode" {
+        let exe = ai_find_bridge_path("opencode".clone())
+        if exe.is_empty() { return .Err("OpenCode CLI was not found on this PC.".clone()) }
+        let res = ai_exec_bridge(exe, "models".clone(), 30000i32)
+        if res.code != 0 {
+            let detail = if !res.err.trim().is_empty() { res.err.trim().clone() } else { res.out.trim().clone() }
+            return .Err("OpenCode models failed: ${truncate(detail, 180u64)}")
+        }
+        let list = ai_parse_model_lines(res.out)
+        if list.is_empty() { return .Err("OpenCode returned no models.".clone()) }
+        return .Ok(list)
+    }
+    if prov == "hermes" {
+        let hp = ai_lower(hermes_provider.clone())
+        let mut_list = ai_models_from_hermes_cache(hermes_cache_path.clone(), hp.clone())
+        if !mut_list.is_empty() { return .Ok(mut_list) }
+        // Hermes uses OpenCode's catalog for its opencode-console provider and can
+        // fall back to OpenCode's model list when Hermes has no model cache yet.
+        let exe = ai_find_bridge_path("opencode".clone())
+        if !exe.is_empty() {
+            let res = ai_exec_bridge(exe, "models".clone(), 30000i32)
+            if res.code == 0 {
+                let all = ai_parse_model_lines(res.out)
+                if hp == "opencode-console" {
+                    let go: Vec<str> = []
+                    for m in all { if m.starts_with("opencode-go/") { go.push(m.clone()) } }
+                    if !go.is_empty() { return .Ok(ai_dedupe_models(go)) }
+                }
+                if !all.is_empty() { return .Ok(all) }
+            }
+        }
+        if hp == "openai-codex" {
+            let fallback: Vec<str> = ["gpt-6.3-astra".clone(), "gpt-6.2-astra".clone(), "gpt-6.1-astra".clone()]
+            return .Ok(fallback)
+        }
+        return .Err("No Hermes models found. Sign in with Hermes once or type a model ID manually.".clone())
+    }
+    .Err("Choose a provider first.".clone())
 }
 
 pub fn ai_worker(reqs: std.sync.Channel<AiReq>, move evts: std.sync.Sink<AppEvent>) needs { std.sys.Fs, std.sys.Clock, AiSys } {
@@ -610,6 +756,12 @@ pub fn ai_worker(reqs: std.sync.Channel<AiReq>, move evts: std.sync.Sink<AppEven
                         .Ok(text) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_METADATA, ok: true, text, error: "".clone() }) }
                         .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_METADATA, ok: false, text: "".clone(), error }) }
                     }
+                }
+            }
+            AiReq.Models { provider, hermes_provider, hermes_cache_path } => {
+                match ai_list_models(provider, hermes_provider, hermes_cache_path) {
+                    .Ok(models) => { let _ = evts.send(AppEvent.AiModelsDone { ok: true, models, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.AiModelsDone { ok: false, models: [], error }) }
                 }
             }
             AiReq.Organize { cfg, candidates, plan_path } => {

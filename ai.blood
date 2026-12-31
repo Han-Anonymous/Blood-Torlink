@@ -635,7 +635,7 @@ fn ai_cli_help() -> str {
     h.push("  torlink qr play <movie|tv> <tmdb-id> [--title T] [--source S] [--out PNG]\n")
     h.push("  torlink settings get\n")
     h.push("  torlink settings set <sequentialDownload|stream.source|stream.lang|ai.provider|ai.model|ai.hermesProvider|ai.dailySuggestions> <value>\n")
-    h.push("  torlink ai status|test\n")
+    h.push("  torlink ai status|test|models\n")
     h.push("  torlink ai ask <prompt>\n")
     h.push("  torlink ai suggestions [--refresh]\n")
     h.push("  torlink ai fix-metadata\n")
@@ -720,6 +720,8 @@ pub fn ai_cli_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "status".clone() }
         if sub == "status" {
             .Ok(ai_provider_status())
+        } else if sub == "models" {
+            ai_list_models_cfg(load_config())
         } else if sub == "test" {
             ai_task_test()
         } else if sub == "ask" {

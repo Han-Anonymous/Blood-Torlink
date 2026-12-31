@@ -404,6 +404,21 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 set_notice(mut s, "Auto-subtitles: ${truncate(why, 70u64)}", 2u64)
             }
         }
+        AppEvent.AiModelsDone { ok, models, error } => {
+            s.ai_models_loading = false
+            if ok {
+                s.ai_models = models.clone()
+                s.ai_models_for = s.config.ai_provider.clone()
+                s.ai_models_error = "".clone()
+                s.ai_models_open = true
+                s.ai_status = "Linked - ${models.len()} models available from this provider.".clone()
+                s.ai_status_ok = true
+            } else {
+                s.ai_models = []
+                s.ai_models_error = truncate(error.clone(), 160u64)
+                s.ai_models_open = true
+            }
+        }
         AppEvent.AiTaskDone { kind, ok, text: _, error } => {
             s.ai_busy = false
             s.ai_testing = false
@@ -2530,6 +2545,76 @@ fn handle_msg(
             let lbl = if s.config.ai_provider.is_empty() { "Off".clone() } else if s.config.ai_provider == "opencode" { "OpenCode subscription".clone() } else { "Hermes subscription".clone() }
             set_notice(mut s, "AI provider: ${lbl}. Press Test connection or Save.", 2u64)
         }
+        Msg.AiPickProvider(choice) => {
+            let prov = ai_lower(choice.clone())
+            s.config.ai_provider = if prov == "off" || prov == "none" { "".clone() } else if prov == "opencode" || prov == "hermes" { prov.clone() } else { "".clone() }
+            s.ai_models = []
+            s.ai_models_error = "".clone()
+            s.ai_models_open = false
+            s.ai_models_loading = false
+            s.ai_models_for = s.config.ai_provider.clone()
+            let _ = save_config(s.config.clone())
+            if s.config.ai_provider.is_empty() {
+                set_notice(mut s, "AI assistant turned off.", 0u64)
+            } else {
+                let lbl = if s.config.ai_provider == "opencode" { "OpenCode" } else { "Hermes Agent" }
+                set_notice(mut s, "AI provider set to ${lbl}. Loading available models...", 2u64)
+                if ai_sink.try_send(ai_make_models_req(s.config.ai_provider.clone(), s.config.ai_hermes_provider.clone())) is .Ok(_) {
+                    s.ai_models_loading = true
+                    s.ai_models_open = true
+                } else {
+                    s.ai_models_error = "AI worker unavailable.".clone()
+                }
+            }
+        }
+        Msg.AiPickHermesProvider(choice) => {
+            let hp = choice.trim().clone()
+            s.ai_hermes_input = hp.clone()
+            s.config.ai_hermes_provider = hp.clone()
+            s.config.ai_provider = "hermes".clone()
+            s.config.ai_model = s.ai_model_input.trim().clone()
+            let _ = save_config(s.config.clone())
+            s.ai_models = []
+            s.ai_models_error = "".clone()
+            s.ai_models_loading = true
+            s.ai_models_open = true
+            if ai_sink.try_send(ai_make_models_req(s.config.ai_provider.clone(), s.config.ai_hermes_provider.clone())) is .Err(_) {
+                s.ai_models_loading = false
+                s.ai_models_error = "AI worker unavailable.".clone()
+            } else {
+                set_notice(mut s, "Loading models for Hermes provider ${truncate(hp.clone(), 32u64)}...", 2u64)
+            }
+        }
+        Msg.AiFetchModels => {
+            if s.config.ai_provider.trim().is_empty() {
+                set_notice(mut s, "Choose OpenCode or Hermes Agent first.", 3u64)
+            } else {
+                s.config.ai_model = s.ai_model_input.trim().clone()
+                s.config.ai_hermes_provider = s.ai_hermes_input.trim().clone()
+                let _ = save_config(s.config.clone())
+                s.ai_models_error = "".clone()
+                s.ai_models_loading = true
+                s.ai_models_open = true
+                if ai_sink.try_send(ai_make_models_req(s.config.ai_provider.clone(), s.config.ai_hermes_provider.clone())) is .Err(_) {
+                    s.ai_models_loading = false
+                    s.ai_models_error = "AI worker unavailable.".clone()
+                }
+            }
+        }
+        Msg.AiPickModel(model) => {
+            s.config.ai_model = model.trim().clone()
+            s.ai_model_input = s.config.ai_model.clone()
+            s.ai_models_open = false
+            let _ = save_config(s.config.clone())
+            if s.config.ai_model.is_empty() {
+                set_notice(mut s, "Model reset to provider default.", 1u64)
+            } else {
+                set_notice(mut s, "AI model selected: ${truncate(s.config.ai_model.clone(), 48u64)}", 1u64)
+            }
+        }
+        Msg.AiModelsClose => {
+            s.ai_models_open = false
+        }
         Msg.AiModelChanged(text) => {
             s.ai_model_input = text
         }
@@ -2568,6 +2653,16 @@ fn handle_msg(
                 set_notice(mut s, "AI preset applied: Hermes current subscription and default model.", 2u64)
             }
             let _ = save_config(s.config.clone())
+            s.ai_models = []
+            s.ai_models_error = "".clone()
+            s.ai_models_open = false
+            s.ai_models_for = s.config.ai_provider.clone()
+            if !s.config.ai_provider.trim().is_empty() {
+                if ai_sink.try_send(ai_make_models_req(s.config.ai_provider.clone(), s.config.ai_hermes_provider.clone())) is .Ok(_) {
+                    s.ai_models_loading = true
+                    s.ai_models_open = true
+                }
+            }
         }
         Msg.AiSaveSettings => {
             s.config.ai_model = s.ai_model_input.trim().clone()
@@ -2597,7 +2692,7 @@ fn handle_msg(
                 set_notice(mut s, "Choose an AI provider first (OpenCode or Hermes subscription).", 3u64)
             } else if s.ai_busy {
                 set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
-            } else if ai_sink.try_send(ai_make_test_req()) is .Ok(_) {
+            } else if ai_sink.try_send(ai_test_req(s.config.clone())) is .Ok(_) {
                 s.ai_busy = true
                 s.ai_testing = true
                 s.ai_status = "Testing AI subscription connection...".clone()
@@ -2806,7 +2901,11 @@ pub fn main() -> u8 {
                 return ai_cli_run(args)
             }
         }
-        if AppSys.claim_single_instance() == 0 { return 0 }
+        let allow_multi = match std.sys.Env.var("TORLINK_MULTI_INSTANCE") {
+            .Some(v) => v == "1",
+            .None => false,
+        }
+        if !allow_multi && AppSys.claim_single_instance() == 0 { return 0 }
         let exe_path = if args.len() > 0u64 { args[0u64].clone() } else { "".clone() }
         let exe_dir = exe_dir_of(exe_path)
         let state = new_state()
@@ -2816,6 +2915,10 @@ pub fn main() -> u8 {
             state.stream_view = STREAM_VIEW_LOCAL
             state.local_items = load_local_library()
             state.local_loaded = true
+        }
+        if args.len() >= 1u64 && args[0u64] == "--open-settings" {
+            state.workspace = 1u64
+            state.screen = CAT_SETTINGS
         }
         state.webview_ready = WebPlayer.available() != 0
         state.installed_app = AppSys.is_installed() != 0
@@ -2832,6 +2935,7 @@ pub fn main() -> u8 {
         state.ai_model_input = state.config.ai_model.clone()
         state.ai_hermes_input = state.config.ai_hermes_provider.clone()
         state.ai_suggestions = ai_load_suggestions()
+        state.ai_models_for = state.config.ai_provider.clone()
         state.serve_user_input = state.serve_cfg.username.clone()
         state.serve_pass_input = state.serve_cfg.password.clone()
         state.serve_port_input = "${state.serve_cfg.port}"

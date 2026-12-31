@@ -1384,7 +1384,6 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
     if s.player_fullscreen {
         // The WebView2 child HWND covers the whole client area in fullscreen.
         v.col("stream_player_fs", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
-            v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.StreamPlayerFullscreen)
             v.space()
         }
         return

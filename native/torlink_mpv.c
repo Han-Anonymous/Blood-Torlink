@@ -31,7 +31,7 @@ static HWND g_main = NULL;
 static HWND g_host = NULL;
 static int g_class_registered = 0;
 static int g_open = 0;
-static int g_custom_fs = 0;
+static volatile LONG g_custom_fs = 0;
 static int g_margin_l = 194;
 static int g_margin_t = 111;
 static int g_margin_r = 0;
@@ -57,9 +57,11 @@ static volatile LONG g_ended = 0;
 static volatile LONG g_core_idle = 1;
 static volatile LONG64 g_time_ms = 0;
 static volatile LONG64 g_dur_ms = 0;
+static volatile LONG g_pending_fs = -1;
 
 static void mpv_apply_bounds(void);
 static void mpv_send_line(const char *line);
+static void mpv_set_fullscreen_internal(int want, int echo);
 
 static BOOL CALLBACK mpv_enum_main_cb(HWND hwnd, LPARAM lp) {
     (void)lp;
@@ -365,6 +367,10 @@ static void mpv_handle_line(const char *line) {
         if (!b) InterlockedExchange(&g_failed, 0);
     } else if (mpv_json_bool(line, "\"name\":\"core-idle\"", &b)) {
         InterlockedExchange(&g_core_idle, b ? 1 : 0);
+    } else if (mpv_json_bool(line, "\"name\":\"fullscreen\"", &b)) {
+        int want = b ? 1 : 0;
+        int cur = InterlockedCompareExchange(&g_custom_fs, 0, 0) != 0 ? 1 : 0;
+        if (want != cur) InterlockedExchange(&g_pending_fs, want);
     }
 }
 
@@ -404,6 +410,7 @@ static DWORD WINAPI mpv_reader_thread(LPVOID arg) {
         "{\"command\":[\"observe_property\",3,\"pause\"]}",
         "{\"command\":[\"observe_property\",4,\"eof-reached\"]}",
         "{\"command\":[\"observe_property\",5,\"core-idle\"]}",
+        "{\"command\":[\"observe_property\",6,\"fullscreen\"]}",
     };
     for (size_t i = 0; i < sizeof(obs) / sizeof(obs[0]); i++) {
         mpv_send_line(obs[i]);
@@ -440,6 +447,7 @@ static DWORD WINAPI mpv_reader_thread(LPVOID arg) {
 }
 
 static void mpv_reset_state(void) {
+    InterlockedExchange(&g_pending_fs, -1);
     InterlockedExchange(&g_loading, 0);
     InterlockedExchange(&g_failed, 0);
     InterlockedExchange(&g_found, 0);
@@ -523,8 +531,8 @@ __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_
     if (!mpv_ensure_host()) return 0;
 
     mpv_stop_process();
+    if (InterlockedExchange(&g_custom_fs, 0) != 0) torlink_set_os_fullscreen(0);
     g_open = 1;
-    g_custom_fs = 0;
     g_have_last_rect = 0;
     InterlockedExchange(&g_pipe_stop, 0);
     mpv_reset_state();
@@ -592,8 +600,7 @@ __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_
 
 __declspec(dllexport) void torlink_mpv_close(void) {
     g_open = 0;
-    if (g_custom_fs) {
-        g_custom_fs = 0;
+    if (InterlockedExchange(&g_custom_fs, 0) != 0) {
         torlink_set_os_fullscreen(0);
     }
     mpv_stop_process();
@@ -631,7 +638,31 @@ __declspec(dllexport) void torlink_mpv_command(const char *cmd, size_t len) {
     }
 }
 
+static int mpv_foreground_is_ours(void) {
+    HWND fg = GetForegroundWindow();
+    if (fg == NULL) return 0;
+    if (g_main != NULL && fg == g_main) return 1;
+    if (g_host != NULL && (fg == g_host || IsChild(g_host, fg))) return 1;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+
 __declspec(dllexport) uint32_t torlink_mpv_flags(void) {
+    LONG pf = InterlockedExchange(&g_pending_fs, -1);
+    if (pf >= 0) {
+        int want = pf ? 1 : 0;
+        int cur = InterlockedCompareExchange(&g_custom_fs, 0, 0) != 0 ? 1 : 0;
+        if (want != cur) mpv_set_fullscreen_internal(want, 1);
+    }
+    /* Escape exits native fullscreen even though the mpv child window owns
+       mouse input; poll the async key state and consume the "pressed since
+       last call" bit every tick so earlier presses cannot leak in. */
+    SHORT esc = GetAsyncKeyState(VK_ESCAPE);
+    if ((esc & 0x0001) != 0 && InterlockedCompareExchange(&g_custom_fs, 0, 0) != 0
+        && mpv_foreground_is_ours()) {
+        InterlockedExchange(&g_pending_fs, 0);
+    }
     uint32_t f = 0;
     int alive = 0;
     if (g_proc != NULL) {
@@ -656,7 +687,7 @@ __declspec(dllexport) uint32_t torlink_mpv_flags(void) {
     if (found && !paused && !ended && !loading && !failed && !idle) f |= MPV_FLAG_PLAYING;
     if (found && paused) f |= MPV_FLAG_PAUSED;
     if (ended) f |= MPV_FLAG_ENDED;
-    if (g_custom_fs) f |= MPV_FLAG_FULLSCREEN;
+    if (InterlockedCompareExchange(&g_custom_fs, 0, 0) != 0) f |= MPV_FLAG_FULLSCREEN;
     return f;
 }
 
@@ -688,21 +719,30 @@ __declspec(dllexport) void torlink_mpv_set_bounds(int32_t left, int32_t top, int
     mpv_apply_bounds();
 }
 
-__declspec(dllexport) void torlink_mpv_set_fullscreen(int32_t on) {
-    int want = on ? 1 : 0;
+static void mpv_set_fullscreen_internal(int want, int echo) {
+    int cur = InterlockedCompareExchange(&g_custom_fs, 0, 0) != 0 ? 1 : 0;
+    if (want == cur) {
+        if (echo) {
+            mpv_send_line(want ? "{\"command\":[\"set_property\",\"fullscreen\",true]}"
+                               : "{\"command\":[\"set_property\",\"fullscreen\",false]}");
+        }
+        return;
+    }
     if (want) {
-        if (!g_custom_fs) {
-            g_custom_fs = 1;
-            mpv_find_main_hwnd();
-            torlink_set_os_fullscreen(1);
-            mpv_send_line("{\"command\":[\"show-text\",\"Press Esc to exit fullscreen\",2500]}");
-        }
+        InterlockedExchange(&g_custom_fs, 1);
+        mpv_find_main_hwnd();
+        torlink_set_os_fullscreen(1);
+        mpv_send_line("{\"command\":[\"show-text\",\"Press Esc to exit fullscreen\",2500]}");
+        if (echo) mpv_send_line("{\"command\":[\"set_property\",\"fullscreen\",true]}");
     } else {
-        if (g_custom_fs) {
-            g_custom_fs = 0;
-            torlink_set_os_fullscreen(0);
-        }
+        InterlockedExchange(&g_custom_fs, 0);
+        torlink_set_os_fullscreen(0);
+        if (echo) mpv_send_line("{\"command\":[\"set_property\",\"fullscreen\",false]}");
     }
     g_have_last_rect = 0;
     mpv_apply_bounds();
+}
+
+__declspec(dllexport) void torlink_mpv_set_fullscreen(int32_t on) {
+    mpv_set_fullscreen_internal(on ? 1 : 0, 1);
 }

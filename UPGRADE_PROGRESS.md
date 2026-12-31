@@ -210,3 +210,13 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Local Library toolbar shows "Native player ready (instant codecs)"; player header/status/hint reflect native mpv vs WebView2 fallback.
 - Verified isolated flow: bundled `dist\tools\mpv.exe` played the real HEVC Main 10 MKV ("In the Lost Lands") instantly in the embedded mpv overlay (video frame and OSC rendered, progress saved) without remuxing; OSC play/pause click toggled mpv pause while the main Torlink window kept keyboard focus. Tiny HEVC clip auto-played and marked played. WebView2 + FFmpeg fallback verified with mpv absent (`nav_done ok=1`, `video_meta` loaded). `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1` passed.
 - Release version: **0.12.4**.
+
+---
+
+# v0.12.5 - Native player fullscreen toggle and double-click
+
+- [x] Fixed native mpv fullscreen: mpv's OSC fullscreen button and double-clicking the video both emit mpv's `fullscreen` property; `torlink_mpv.c` now observes that property over IPC and maps it to Torlink's OS-level fullscreen/bounds, while the Blood UI header Fullscreen button echoes the state back to mpv so all controls stay in sync.
+- [x] Esc exits native fullscreen: `torlink_mpv_flags` polls the async Escape key state each UI tick while fullscreen and exits through the same synchronized path (clears stale key state so earlier presses cannot trigger on entry).
+- [x] Verified isolated: header Fullscreen button enters fullscreen; double-click enters and exits fullscreen; OSC fullscreen button enters fullscreen; Esc exits fullscreen; mpv pause click still works while the main window keeps keyboard focus.
+- Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.5**.

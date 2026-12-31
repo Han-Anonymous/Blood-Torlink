@@ -53,6 +53,10 @@ static int g_margin_t = 111;
 static int g_margin_r = 0;
 static int g_margin_b = 90;
 static int g_custom_fs = 0;
+static int g_os_fs = 0;
+static LONG_PTR g_fs_style = 0;
+static LONG_PTR g_fs_exstyle = 0;
+static WINDOWPLACEMENT g_fs_place = { 0 };
 static RECT g_last_view_rect = { 0, 0, 0, 0 };
 static int g_have_last_rect = 0;
 
@@ -78,7 +82,8 @@ L"function best(){var vs=document.querySelectorAll('video');var b=null;"
 L"for(var i=0;i<vs.length;i++){var v=vs[i];var d=isFinite(v.duration)?v.duration:0;"
 L"if(d>0||!v.paused||v.currentTime>0){if(!b){b=v;}else{var bd=isFinite(b.duration)?b.duration:0;if(d>bd||(d===bd&&v.currentTime>b.currentTime)){b=v;}}}}"
 L"if(!b&&vs.length)b=vs[0];return b;}"
-L"function send(){var v=best();if(!v)return;var d=isFinite(v.duration)?Math.round(v.duration*1000):0;"
+L"function unmute(v){if(v&&v.muted&&!v.__torlinkUnmuted){v.__torlinkUnmuted=true;try{v.muted=false;}catch(e){}if(v.volume<0.001){try{v.volume=1;}catch(e){}}}}"
+L"function send(){var v=best();if(!v)return;unmute(v);var d=isFinite(v.duration)?Math.round(v.duration*1000):0;"
 L"var t=isFinite(v.currentTime)?Math.round(v.currentTime*1000):0;"
 L"post('p|'+t+'|'+d+'|'+(v.paused?1:0)+'|'+(v.ended?1:0)+'|1');}"
 L"window.__torlinkBestVideo=best;window.__torlinkSend=send;"
@@ -598,6 +603,118 @@ static void ensure_user_data_dir(void) {
     CreateDirectoryW(g_user_data, NULL);
 }
 
+/* ---------------- WebView2 environment options ---------------- */
+
+/* Minimal ICoreWebView2EnvironmentOptions implementation. We only need
+ * AdditionalBrowserArguments so embedded videos may autoplay with audio
+ * instead of Chromium muting them until a user gesture. */
+typedef struct WvEnvOptions {
+    ICoreWebView2EnvironmentOptions iface;
+} WvEnvOptions;
+
+static HRESULT opt_copy_string(const wchar_t *s, LPWSTR *out) {
+    if (out == NULL) return E_POINTER;
+    size_t n = wcslen(s) + 1;
+    LPWSTR buf = (LPWSTR)CoTaskMemAlloc(n * sizeof(wchar_t));
+    if (buf == NULL) return E_OUTOFMEMORY;
+    memcpy(buf, s, n * sizeof(wchar_t));
+    *out = buf;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE wvopt_qi(ICoreWebView2EnvironmentOptions *This, REFIID riid, void **out) {
+    if (out == NULL) return E_POINTER;
+    *out = NULL;
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_ICoreWebView2EnvironmentOptions)) {
+        *out = This;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE wvopt_addref(ICoreWebView2EnvironmentOptions *This) { (void)This; return 2; }
+static ULONG STDMETHODCALLTYPE wvopt_release(ICoreWebView2EnvironmentOptions *This) { (void)This; return 1; }
+static HRESULT STDMETHODCALLTYPE wvopt_get_args(ICoreWebView2EnvironmentOptions *This, LPWSTR *value) {
+    (void)This;
+    return opt_copy_string(L"--autoplay-policy=no-user-gesture-required", value);
+}
+static HRESULT STDMETHODCALLTYPE wvopt_put_args(ICoreWebView2EnvironmentOptions *This, LPCWSTR value) {
+    (void)This; (void)value;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE wvopt_get_lang(ICoreWebView2EnvironmentOptions *This, LPWSTR *value) {
+    (void)This;
+    return opt_copy_string(L"", value);
+}
+static HRESULT STDMETHODCALLTYPE wvopt_put_lang(ICoreWebView2EnvironmentOptions *This, LPCWSTR value) {
+    (void)This; (void)value;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE wvopt_get_target(ICoreWebView2EnvironmentOptions *This, LPWSTR *value) {
+    (void)This;
+    return opt_copy_string(L"160.0.4443.33", value);
+}
+static HRESULT STDMETHODCALLTYPE wvopt_put_target(ICoreWebView2EnvironmentOptions *This, LPCWSTR value) {
+    (void)This; (void)value;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE wvopt_get_sso(ICoreWebView2EnvironmentOptions *This, BOOL *allow) {
+    (void)This;
+    if (allow == NULL) return E_POINTER;
+    *allow = FALSE;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE wvopt_put_sso(ICoreWebView2EnvironmentOptions *This, BOOL allow) {
+    (void)This; (void)allow;
+    return S_OK;
+}
+
+static ICoreWebView2EnvironmentOptionsVtbl wvopt_vtbl = {
+    wvopt_qi, wvopt_addref, wvopt_release,
+    wvopt_get_args, wvopt_put_args,
+    wvopt_get_lang, wvopt_put_lang,
+    wvopt_get_target, wvopt_put_target,
+    wvopt_get_sso, wvopt_put_sso
+};
+static WvEnvOptions wv_env_options = { { &wvopt_vtbl } };
+
+/* ---------------- OS-level fullscreen ---------------- */
+
+static void set_os_fullscreen(int on) {
+    if (on) {
+        if (g_os_fs) return;
+        if (g_main == NULL || !IsWindow(g_main)) return;
+        HMONITOR mon = MonitorFromWindow(g_main, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi;
+        mi.cbSize = sizeof(mi);
+        if (mon == NULL || !GetMonitorInfoW(mon, &mi)) return;
+        g_fs_place.length = sizeof(WINDOWPLACEMENT);
+        if (!GetWindowPlacement(g_main, &g_fs_place)) return;
+        g_fs_style = GetWindowLongPtrW(g_main, GWL_STYLE);
+        g_fs_exstyle = GetWindowLongPtrW(g_main, GWL_EXSTYLE);
+        g_os_fs = 1;
+        LONG_PTR st = (g_fs_style & ~(LONG_PTR)(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_MINIMIZE)) | WS_POPUP | WS_VISIBLE;
+        SetWindowLongPtrW(g_main, GWL_STYLE, st);
+        LONG_PTR ex = g_fs_exstyle & ~(LONG_PTR)(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
+        SetWindowLongPtrW(g_main, GWL_EXSTYLE, ex);
+        SetWindowPos(g_main, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        SetForegroundWindow(g_main);
+        SetActiveWindow(g_main);
+    } else {
+        if (!g_os_fs) return;
+        g_os_fs = 0;
+        if (g_main != NULL && IsWindow(g_main)) {
+            SetWindowLongPtrW(g_main, GWL_STYLE, g_fs_style);
+            SetWindowLongPtrW(g_main, GWL_EXSTYLE, g_fs_exstyle);
+            SetWindowPlacement(g_main, &g_fs_place);
+            SetWindowPos(g_main, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+            SetForegroundWindow(g_main);
+        }
+    }
+}
+
 /* ---------------- exported FFI ---------------- */
 
 __declspec(dllexport) int32_t torlink_wv_available(void) {
@@ -638,7 +755,7 @@ __declspec(dllexport) int32_t torlink_wv_open(const char *url, size_t len) {
     if (!g_env_pending) {
         g_env_pending = 1;
         env_done_handler.session = g_session;
-        HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(NULL, g_user_data, NULL,
+        HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(NULL, g_user_data, &wv_env_options.iface,
             (ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler *)&env_done_handler);
         if (FAILED(hr)) {
             g_env_pending = 0;
@@ -653,6 +770,8 @@ __declspec(dllexport) int32_t torlink_wv_open(const char *url, size_t len) {
 __declspec(dllexport) void torlink_wv_close(void) {
     g_want_open = 0;
     g_open = 0;
+    if (g_os_fs) set_os_fullscreen(0);
+    g_custom_fs = 0;
     g_session++;
     InterlockedExchange(&g_v_ready, 0);
     InterlockedExchange(&g_v_loading, 0);
@@ -682,7 +801,14 @@ __declspec(dllexport) void torlink_wv_set_bounds(int32_t left, int32_t top, int3
 }
 
 __declspec(dllexport) void torlink_wv_set_fullscreen(int32_t on) {
-    g_custom_fs = on ? 1 : 0;
+    int want = on ? 1 : 0;
+    if (want && !g_custom_fs && g_open) {
+        find_main_hwnd();
+        set_os_fullscreen(1);
+    }
+    g_custom_fs = want;
+    if (!want && g_os_fs) set_os_fullscreen(0);
+    g_have_last_rect = 0;
     apply_bounds();
     execute_js(g_custom_fs ? L"window.__torlinkShowExit&&window.__torlinkShowExit(true)" : L"window.__torlinkShowExit&&window.__torlinkShowExit(false)");
 }
@@ -704,7 +830,7 @@ __declspec(dllexport) void torlink_wv_command(const char *cmd, size_t len) {
         return;
     }
     if (wcscmp(wcmd, L"play") == 0) {
-        execute_js(L"(function(){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){try{vs[i].play();}catch(e){}}})()");
+        execute_js(L"(function(){var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){var v=vs[i];if(v.muted&&!v.__torlinkUnmuted){v.__torlinkUnmuted=true;try{v.muted=false;}catch(e){}}try{v.play();}catch(e){}}})()");
         return;
     }
     if (wcscmp(wcmd, L"pause") == 0) {
@@ -712,7 +838,7 @@ __declspec(dllexport) void torlink_wv_command(const char *cmd, size_t len) {
         return;
     }
     if (wcscmp(wcmd, L"toggle") == 0) {
-        execute_js(L"(function(){var vs=document.querySelectorAll('video');var b=null;for(var i=0;i<vs.length;i++){var v=vs[i];var d=isFinite(v.duration)?v.duration:0;if(d>0||!v.paused){if(!b||d>(isFinite(b.duration)?b.duration:0))b=v;}}if(!b&&vs.length)b=vs[0];if(b){if(b.paused){try{b.play();}catch(e){}}else{b.pause();}}})()");
+        execute_js(L"(function(){var vs=document.querySelectorAll('video');var b=null;for(var i=0;i<vs.length;i++){var v=vs[i];var d=isFinite(v.duration)?v.duration:0;if(d>0||!v.paused){if(!b||d>(isFinite(b.duration)?b.duration:0))b=v;}}if(!b&&vs.length)b=vs[0];if(b){if(b.paused){if(b.muted&&!b.__torlinkUnmuted){b.__torlinkUnmuted=true;try{b.muted=false;}catch(e){}}try{b.play();}catch(e){}}else{b.pause();}}})()");
         return;
     }
     if (wcsncmp(wcmd, L"seek:", 5) == 0) {

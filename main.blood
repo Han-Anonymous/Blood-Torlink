@@ -722,6 +722,7 @@ fn begin_stream_details(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) 
 
 fn stop_stream_player(mut s: AppState) needs { WebPlayer } {
     if s.player_active {
+        if s.player_fullscreen { WebPlayer.set_fullscreen(0i32) }
         WebPlayer.close()
         s.player_active = false
         s.player_embedded = false
@@ -1332,7 +1333,6 @@ fn handle_msg(
                 WebPlayer.clear_exit_fullscreen()
                 WebPlayer.set_fullscreen(0i32)
                 WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
-                set_notice(mut s, "Playing in embedded WebView2 - ${src_label} - ${truncate(label, 44u64)}", 1u64)
                 return
             }
             // Fallback: WebView2 runtime unavailable or controller failed to start.
@@ -1512,11 +1512,6 @@ fn handle_msg(
             s.stream_view = STREAM_VIEW_DETAILS
             reset_stream_images(mut s)
         }
-        Msg.StreamPlayerToggle => {
-            if s.player_active {
-                WebPlayer.command(std.bytes.of_str("toggle".clone()).view_of())
-            }
-        }
         Msg.StreamPlayerFullscreen => {
             if s.player_active {
                 if s.player_fullscreen {
@@ -1527,7 +1522,6 @@ fn handle_msg(
                     s.player_fullscreen = true
                     WebPlayer.set_fullscreen(1i32)
                     WebPlayer.command(std.bytes.of_str("show_exit".clone()).view_of())
-                    set_notice(mut s, "Fullscreen - use the Exit Fullscreen button in the top-right corner.", 0u64)
                 }
             }
         }

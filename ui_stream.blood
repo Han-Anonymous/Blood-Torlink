@@ -742,12 +742,6 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                 v.text("pl_sub", sub_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             }
             v.space()
-            let state_txt = if s.player_failed { "Failed".clone() } else if s.player_loading { "Loading".clone() } else if s.player_found {
-                if s.player_ended { "Finished".clone() } else if s.player_paused { "Paused".clone() } else if s.player_playing { "Playing".clone() } else { "Ready".clone() }
-            } else { "Waiting".clone() }
-            let state_c = if s.player_failed { c_bad() } else if s.player_loading || !s.player_found { c_warn() } else { c_good() }
-            let state_sym = if s.player_failed { "exclamationmark.triangle.fill" } else if s.player_loading || !s.player_found { "clock" } else if s.player_paused { "pause.fill" } else { "play.fill" }
-            icon_pill(mut v, "pl_state_pill", state_sym, state_txt, state_c, 10.0)
             action_button(mut v, "pl_reload", "arrow.clockwise", "Reload", .Hug, 32.0, 1u64, .StreamPlayerReload)
             action_button(mut v, "pl_fs", "arrow.up.and.down", "Fullscreen", .Hug, 32.0, 1u64, .StreamPlayerFullscreen)
             action_button(mut v, "pl_browser", "arrow.up.right.square", "Browser", .Hug, 32.0, 1u64, .StreamPlayerOpenBrowser)
@@ -756,17 +750,8 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
             v.system_symbol("pl_stage_ic", "play.circle", 54.0, 46.0, 1u8, ui.IconTint.Color { color: c_faint().scale_alpha(0.5) })
             v.text("pl_stage_txt", "Embedded WebView2 player", ts(mut v, 12.0, ui.FACE_MEDIUM, c_faint()))
         }
-        let dur = s.player_duration_ms
-        let tm = s.player_time_ms
-        let frac: f32 = if dur > 0u64 { (tm.to_f32() / dur.to_f32()).clamp(0.0, 1.0) } else { 0.0 }
-        let time_txt = if dur > 0u64 { "${format_clock_ms(tm)} / ${format_clock_ms(dur)}" } else { "${format_clock_ms(tm)} / --:--" }
         v.col("pl_foot", ui.Box { h: .Fixed { pt: 60.0 }, gap: 5.0, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
-            v.row("pl_controls", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                let playing_now = s.player_playing && !s.player_paused
-                action_button(mut v, "pl_toggle", if playing_now { "pause.fill" } else { "play.fill" }, if playing_now { "Pause" } else { "Play" }, .Hug, 32.0, 0u64, .StreamPlayerToggle)
-                v.text("pl_time", time_txt, ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
-                ui.kit.progress_bar(mut v, "pl_bar", frac, 270.0, .Dark)
-                v.space()
+            v.row("pl_statusrow", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 if s.player_loading {
                     ui.kit.spinner(mut v, "pl_spin", 14.0, c_warn())
                 }

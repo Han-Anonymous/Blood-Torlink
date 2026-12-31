@@ -84,7 +84,6 @@ pub enum Msg {
     StreamClearHistory,
     OpenTmdbKeyPage,
     StreamPlayerClose,
-    StreamPlayerToggle,
     StreamPlayerFullscreen,
     StreamPlayerReload,
     StreamPlayerOpenBrowser,

@@ -491,10 +491,12 @@ fn schedule_thumbs(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
     let sel_can = if s.selected < s.visible.len() { can_thumb_result(s.visible[s.selected].clone()) } else { false }
     if sel_can && find_thumb_index(s, s.visible[s.selected].info_hash.clone()) is .None {
         let r = s.visible[s.selected].clone()
-        s.thumbs.push(ThumbEntry { id: r.info_hash.clone(), state: 1u64 })
-        let _ = thumb_sink.try_send(ThumbReq.Need {
+        let sent = thumb_sink.try_send(ThumbReq.Need {
             generation: s.search_gen, id: r.info_hash.clone(), name: r.name.clone(), groups: r.groups, poster_url: r.poster_url.clone(),
         })
+        if sent is .Ok(_) {
+            s.thumbs.push(ThumbEntry { id: r.info_hash.clone(), state: 1u64 })
+        }
     }
     if s.thumbs.len() >= THUMB_SEARCH_LIMIT { return }
     for i in 0..s.visible.len() {
@@ -502,10 +504,12 @@ fn schedule_thumbs(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
         let r = s.visible[i].clone()
         if !can_thumb_result(r.clone()) { continue }
         if find_thumb_index(s, r.info_hash.clone()) is .Some(_) { continue }
-        s.thumbs.push(ThumbEntry { id: r.info_hash.clone(), state: 1u64 })
-        let _ = thumb_sink.try_send(ThumbReq.Need {
+        let sent = thumb_sink.try_send(ThumbReq.Need {
             generation: s.search_gen, id: r.info_hash.clone(), name: r.name.clone(), groups: r.groups, poster_url: r.poster_url.clone(),
         })
+        if sent is .Ok(_) {
+            s.thumbs.push(ThumbEntry { id: r.info_hash.clone(), state: 1u64 })
+        }
     }
 }
 
@@ -552,9 +556,13 @@ fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) nee
 fn need_stream_img(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, key: str, url: str, w: u32, h: u32) {
     if key.is_empty() || url.is_empty() { return }
     if find_stream_img_index(s, key.clone()) is .Some(_) { return }
-    if s.stream_imgs.len() >= 220u64 { return }
-    s.stream_imgs.push(StreamImageEntry { key: key.clone(), state: 1u64 })
-    let _ = thumb_sink.try_send(ThumbReq.Image { key: key.clone(), url: url.clone(), w, h })
+    if s.stream_imgs.len() >= 260u64 { return }
+    // Only mark the image pending once the request was actually queued; if the worker
+    // queue is full, leave it out so the next tick retries instead of showing a stuck placeholder.
+    let sent = thumb_sink.try_send(ThumbReq.Image { key: key.clone(), url: url.clone(), w, h })
+    if sent is .Ok(_) {
+        s.stream_imgs.push(StreamImageEntry { key: key.clone(), state: 1u64 })
+    }
 }
 
 fn need_stream_poster(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, path: str) {
@@ -1742,7 +1750,7 @@ pub fn main() -> u8 {
         let net_sink = net_ch.sink()
         let eng_ch = std.sync.Channel.new<EngineReq>(128u64)
         let eng_sink = eng_ch.sink()
-        let thumb_ch = std.sync.Channel.new<ThumbReq>(64u64)
+        let thumb_ch = std.sync.Channel.new<ThumbReq>(512u64)
         let thumb_sink = thumb_ch.sink()
         let upd_ch = std.sync.Channel.new<UpdateReq>(8u64)
         let upd_sink = upd_ch.sink()

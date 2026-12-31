@@ -1,7 +1,10 @@
-/* Torlink Desktop embedded player: WebView2 child window hosted inside the
- * native pkg/ui window. Configured with Microsoft.Web.WebView2 SDK 1.0.4443.33
- * (WebView2.h + WebView2LoaderStatic.lib). No WebView2Loader.dll is required;
- * the Evergreen WebView2 Runtime is used from Windows 10/11.
+/* Torlink Desktop embedded player: WebView2 overlay window positioned over the
+ * native pkg/ui window (pkg/ui uses DirectComposition + WS_EX_NOREDIRECTIONBITMAP,
+ * so a WS_CHILD HWND would be hidden behind its swapchain; an owned WS_POPUP
+ * overlay composites above it and looks embedded). Configured with
+ * Microsoft.Web.WebView2 SDK 1.0.4443.33 (WebView2.h + WebView2LoaderStatic.lib).
+ * No WebView2Loader.dll is required; the Evergreen WebView2 Runtime is used
+ * from Windows 10/11.
  *
  * Blood polls simple integer FFI getters (no callbacks): progress/flags are
  * updated by the injected JS bridge through window.chrome.webview.postMessage.
@@ -38,6 +41,7 @@ static ICoreWebView2Controller *g_ctl = NULL;
 static ICoreWebView2 *g_wv = NULL;
 static int g_class_registered = 0;
 static int g_com_ready = 0;
+static int g_open = 0;
 static int g_want_open = 0;
 static int g_env_pending = 0;
 static int g_ctl_pending = 0;
@@ -87,6 +91,7 @@ L"setInterval(send,500);"
 L"document.addEventListener('play',function(e){if(e.target&&e.target.tagName==='VIDEO')send();},true);"
 L"document.addEventListener('pause',send,true);document.addEventListener('ended',send,true);"
 L"document.addEventListener('timeupdate',send,true);"
+L"document.addEventListener('keydown',function(e){if(e.key==='Escape'||e.keyCode===27)post('exit_fullscreen');},true);"
 L"})();";
 
 /* Common blocked ad/tracker hosts (suffix match). */
@@ -193,6 +198,8 @@ static void ensure_com(void) {
     if (hr == S_OK || hr == S_FALSE || hr == RPC_E_CHANGED_MODE) g_com_ready = 1;
 }
 
+static void apply_bounds(void);
+
 static LRESULT CALLBACK wv_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_SIZE: {
@@ -207,6 +214,10 @@ static LRESULT CALLBACK wv_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         if (g_ctl != NULL) ICoreWebView2Controller_NotifyParentWindowPositionChanged(g_ctl);
         break;
     }
+    case WM_TIMER: {
+        if (wp == 1u) apply_bounds();
+        return 0;
+    }
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -220,6 +231,10 @@ static LRESULT CALLBACK wv_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_CLOSE:
+        /* Alt+F4 on the player overlay should close the app, not just hide it. */
+        if (g_main != NULL && IsWindow(g_main)) PostMessageW(g_main, WM_CLOSE, 0, 0);
+        return 0;
     default:
         break;
     }
@@ -239,15 +254,31 @@ static int ensure_view_window(void) {
         if (RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
         g_class_registered = 1;
     }
-    g_view = CreateWindowExW(0, L"TorlinkWV2Host", L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+    /* Owned WS_POPUP overlay: pkg/ui's main window is WS_EX_NOREDIRECTIONBITMAP
+       with a DirectComposition swapchain, which hides WS_CHILD windows. A
+       borderless owned popup stays above the main window like an embedded panel
+       while remaining out of the taskbar and Alt-Tab (WS_EX_TOOLWINDOW). */
+    g_view = CreateWindowExW(WS_EX_TOOLWINDOW, L"TorlinkWV2Host", L"", WS_POPUP,
                              0, 0, 16, 16, g_main, NULL, GetModuleHandleW(NULL), NULL);
     if (g_view == NULL) return 0;
     ShowWindow(g_view, SW_HIDE);
+    SetTimer(g_view, 1, 16, NULL);
     return 1;
 }
 
 static void apply_bounds(void) {
     if (g_view == NULL || !IsWindow(g_view) || g_main == NULL || !IsWindow(g_main)) return;
+    if (!g_open) {
+        if (IsWindowVisible(g_view)) ShowWindow(g_view, SW_HIDE);
+        return;
+    }
+    if (IsIconic(g_main) || !IsWindowVisible(g_main)) {
+        if (IsWindowVisible(g_view)) ShowWindow(g_view, SW_HIDE);
+        return;
+    }
+    HWND fg = GetForegroundWindow();
+    int active = fg == g_main || fg == g_view || (fg != NULL && IsChild(g_view, fg));
+    if (!active) return; /* never force the overlay over another app's window */
     RECT cr;
     GetClientRect(g_main, &cr);
     int cw = cr.right - cr.left;
@@ -274,15 +305,19 @@ static void apply_bounds(void) {
     }
     if (x < 0) x = 0;
     if (y < 0) y = 0;
-    RECT nr = { x, y, x + w, y + h };
-    if (!g_have_last_rect || nr.left != g_last_view_rect.left || nr.top != g_last_view_rect.top ||
+    POINT pt = { x, y };
+    ClientToScreen(g_main, &pt);
+    RECT nr = { pt.x, pt.y, pt.x + w, pt.y + h };
+    int visible = IsWindowVisible(g_view) ? 1 : 0;
+    if (!g_have_last_rect || !visible || nr.left != g_last_view_rect.left || nr.top != g_last_view_rect.top ||
         nr.right != g_last_view_rect.right || nr.bottom != g_last_view_rect.bottom) {
-        MoveWindow(g_view, x, y, w, h, TRUE);
+        SetWindowPos(g_view, HWND_TOP, nr.left, nr.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         g_last_view_rect = nr;
         g_have_last_rect = 1;
     }
     if (g_ctl != NULL) {
-        RECT br = { 0, 0, w, h };
+        RECT br;
+        GetClientRect(g_view, &br);
         ICoreWebView2Controller_put_Bounds(g_ctl, br);
         ICoreWebView2Controller_NotifyParentWindowPositionChanged(g_ctl);
     }
@@ -465,7 +500,6 @@ static HRESULT STDMETHODCALLTYPE on_ctl_done(ICoreWebView2CreateCoreWebView2Cont
         ICoreWebView2Controller2_Release(ctl2);
     }
     if (g_wv != NULL) configure_webview(g_wv);
-    ShowWindow(g_view, SW_SHOWNA);
     g_have_last_rect = 0;
     apply_bounds();
     RECT cr;
@@ -583,6 +617,7 @@ __declspec(dllexport) int32_t torlink_wv_open(const char *url, size_t len) {
     utf8_to_wide(url, len, g_url, 4096);
     if (g_url[0] == L'\0') return 0;
     g_want_open = 1;
+    g_open = 1;
     g_session++;
     reset_video_state();
     InterlockedExchange(&g_v_failed, 0);
@@ -591,7 +626,7 @@ __declspec(dllexport) int32_t torlink_wv_open(const char *url, size_t len) {
     ensure_user_data_dir();
     if (g_ctl != NULL && g_wv != NULL) {
         InterlockedExchange(&g_v_ready, 1);
-        ShowWindow(g_view, SW_SHOWNA);
+        g_have_last_rect = 0;
         apply_bounds();
         ICoreWebView2_Navigate(g_wv, g_url);
         return 1;
@@ -617,6 +652,7 @@ __declspec(dllexport) int32_t torlink_wv_open(const char *url, size_t len) {
 
 __declspec(dllexport) void torlink_wv_close(void) {
     g_want_open = 0;
+    g_open = 0;
     g_session++;
     InterlockedExchange(&g_v_ready, 0);
     InterlockedExchange(&g_v_loading, 0);
@@ -633,6 +669,7 @@ __declspec(dllexport) void torlink_wv_close(void) {
         g_wv = NULL;
     }
     if (g_view != NULL && IsWindow(g_view)) ShowWindow(g_view, SW_HIDE);
+    g_have_last_rect = 0;
     g_url[0] = L'\0';
 }
 

@@ -571,7 +571,7 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                             if !tv {
                                 action_button(mut v, "sd_watched", if movie_watched { "checkmark.circle.fill" } else { "checkmark" }, if movie_watched { "Watched" } else { "Mark watched" }, .Hug, 32.0, if movie_watched { 4u64 } else { 1u64 }, .StreamToggleWatched { season: 0u64, episode: 0u64 })
                             }
-                            let hint = if tv { "Pick an episode below to watch or track progress.".clone() } else { "Streams open in your default browser; torrents can be downloaded in the Torrents workspace.".clone() }
+                            let hint = if tv { "Pick an episode below to watch or track progress.".clone() } else { "Streams play in the embedded WebView2 player; torrents can be downloaded in the Torrents workspace.".clone() }
                             v.text("sd_hint", truncate(hint, 80u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
                         }
                         if !s.stream_play_error.is_empty() {

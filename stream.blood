@@ -10,6 +10,12 @@ pub const STREAM_VIEW_SEARCH: u64 = 4u64
 pub const STREAM_VIEW_LIBRARY: u64 = 5u64
 pub const STREAM_VIEW_DETAILS: u64 = 6u64
 pub const STREAM_VIEW_PLAYER: u64 = 7u64
+pub const STREAM_HERO_MAX: u64 = 8u64
+
+/// Number of trending movies rotated by the Discover hero carousel.
+pub fn stream_hero_count(total: u64) -> u64 {
+    if total < STREAM_HERO_MAX { total } else { STREAM_HERO_MAX }
+}
 
 pub extern service WebPlayer {
     fn available() -> i32 = "torlink_wv_available"
@@ -210,6 +216,7 @@ pub struct StreamData {
     pub lang: str = "en-US",
     pub source: str = "vidrift",
     pub watchlist: Vec<StreamMedia> = [],
+    pub playlist: Vec<StreamMedia> = [],
     pub history: Vec<StreamHistory> = [],
     pub watched: Vec<str> = [],
     pub recent_searches: Vec<str> = [],
@@ -234,6 +241,51 @@ pub fn media_is_tv(m: StreamMedia) -> bool {
 
 pub fn media_type_label(m: StreamMedia) -> str {
     if media_is_tv(m) { "TV".clone() } else { "Movie".clone() }
+}
+
+fn tmdb_genre_name(id: u64) -> str {
+    match id {
+        28u64 => "Action",
+        12u64 => "Adventure",
+        16u64 => "Animation",
+        35u64 => "Comedy",
+        80u64 => "Crime",
+        99u64 => "Documentary",
+        18u64 => "Drama",
+        10751u64 => "Family",
+        14u64 => "Fantasy",
+        36u64 => "History",
+        27u64 => "Horror",
+        10402u64 => "Music",
+        9648u64 => "Mystery",
+        10749u64 => "Romance",
+        878u64 => "Sci-Fi",
+        10770u64 => "TV Movie",
+        53u64 => "Thriller",
+        10752u64 => "War",
+        37u64 => "Western",
+        10759u64 => "Action & Adventure",
+        10762u64 => "Kids",
+        10763u64 => "News",
+        10764u64 => "Reality",
+        10765u64 => "Sci-Fi & Fantasy",
+        10766u64 => "Soap",
+        10767u64 => "Talk",
+        10768u64 => "War & Politics",
+        _ => "",
+    }.clone()
+}
+
+/// Comma-separated genre names mapped from TMDB genre ids (empty when unknown).
+pub fn media_genres_text(m: StreamMedia) -> str {
+    let out = ""
+    for id in m.genre_ids {
+        let nm = tmdb_genre_name(id)
+        if nm.is_empty() { continue }
+        if !out.is_empty() { out.push("  /  ") }
+        out.push(nm)
+    }
+    out
 }
 
 pub fn watch_key(media_type: str, id: u64, season: u64, episode: u64) -> str {
@@ -341,6 +393,33 @@ pub fn stream_toggle_watchlist(mut data: StreamData, media: StreamMedia) -> bool
             let saved: Vec<StreamMedia> = [media.clone()]
             for old in data.watchlist { saved.push(old.clone()) }
             data.watchlist = saved
+            true
+        }
+    }
+}
+
+pub fn stream_in_playlist(data: StreamData, media_type: str, id: u64) -> Option<u64> {
+    for i in 0..data.playlist.len() {
+        let m = data.playlist[i].clone()
+        if m.id == id && m.media_type == media_type { return .Some(i) }
+    }
+    .None
+}
+
+pub fn stream_toggle_playlist(mut data: StreamData, media: StreamMedia) -> bool {
+    match stream_in_playlist(data.clone(), media.media_type.clone(), media.id) {
+        .Some(i) => {
+            let kept: Vec<StreamMedia> = []
+            for k in 0..data.playlist.len() {
+                if k != i { kept.push(data.playlist[k].clone()) }
+            }
+            data.playlist = kept
+            false
+        }
+        .None => {
+            let saved: Vec<StreamMedia> = [media.clone()]
+            for old in data.playlist { saved.push(old.clone()) }
+            data.playlist = saved
             true
         }
     }
@@ -729,12 +808,12 @@ pub struct StreamHomeData {
 }
 
 pub fn fetch_stream_home(key: str, lang: str, history: Vec<StreamHistory>) -> Result<StreamHomeData, str> needs { http.Client } {
-    let tm = page_items(tmdb_get<TmdbPage>("/trending/movie/week", key.clone(), lang.clone())?, "movie".clone(), 16u64)
-    let tt = page_items(tmdb_get<TmdbPage>("/trending/tv/week", key.clone(), lang.clone())?, "tv".clone(), 16u64)
-    let topm = page_items(tmdb_get<TmdbPage>("/movie/top_rated?page=1", key.clone(), lang.clone())?, "movie".clone(), 12u64)
-    let topt = page_items(tmdb_get<TmdbPage>("/tv/top_rated?page=1", key.clone(), lang.clone())?, "tv".clone(), 12u64)
+    let tm = page_items(tmdb_get<TmdbPage>("/trending/movie/week", key.clone(), lang.clone())?, "movie".clone(), 20u64)
+    let tt = page_items(tmdb_get<TmdbPage>("/trending/tv/week", key.clone(), lang.clone())?, "tv".clone(), 20u64)
+    let topm = page_items(tmdb_get<TmdbPage>("/movie/top_rated?page=1", key.clone(), lang.clone())?, "movie".clone(), 14u64)
+    let topt = page_items(tmdb_get<TmdbPage>("/tv/top_rated?page=1", key.clone(), lang.clone())?, "tv".clone(), 14u64)
     let top_rated: Vec<StreamMedia> = []
-    for i in 0..12u64 {
+    for i in 0..14u64 {
         if i < topm.len() { top_rated.push(topm[i].clone()) }
         if i < topt.len() { top_rated.push(topt[i].clone()) }
     }
@@ -747,19 +826,24 @@ pub fn fetch_stream_home(key: str, lang: str, history: Vec<StreamHistory>) -> Re
         match tmdb_get<TmdbPage>(path.clone(), key.clone(), lang.clone()) {
             .Ok(p) => {
                 seen_sources += 1u64
-                merge_unique(mut recommended, page_items(p, kind.clone(), 14u64), 18u64)
+                merge_unique(mut recommended, page_items(p, kind.clone(), 14u64), 24u64)
             }
             .Err(_) => {
                 let alt = if kind == "tv" { "/tv/${h.media.id}/similar" } else { "/movie/${h.media.id}/similar" }
                 match tmdb_get<TmdbPage>(alt, key.clone(), lang.clone()) {
                     .Ok(p) => {
                         seen_sources += 1u64
-                        merge_unique(mut recommended, page_items(p, kind.clone(), 14u64), 18u64)
+                        merge_unique(mut recommended, page_items(p, kind.clone(), 14u64), 24u64)
                     }
                     .Err(_) => (),
                 }
             },
         }
+    }
+    // New accounts have no watch history yet: fill the row with popular picks.
+    if recommended.len() == 0u64 {
+        merge_unique(mut recommended, tm.clone(), 20u64)
+        merge_unique(mut recommended, top_rated.clone(), 20u64)
     }
     .Ok(StreamHomeData {
         trending_movies: tm,
@@ -770,26 +854,43 @@ pub fn fetch_stream_home(key: str, lang: str, history: Vec<StreamHistory>) -> Re
 }
 
 pub fn fetch_stream_browse(key: str, lang: str, kind: u64) -> Result<Vec<StreamMedia>, str> needs { http.Client } {
-    if kind == STREAM_VIEW_TV {
-        let p: TmdbPage = tmdb_get<TmdbPage>("/tv/popular?page=1", key, lang)?
-        return .Ok(page_items(p, "tv".clone(), 24u64))
+    let base = if kind == STREAM_VIEW_TV {
+        "/tv/popular".clone()
+    } else if kind == STREAM_VIEW_ANIME {
+        "/discover/tv?with_genres=16&with_origin_country=JP&sort_by=popularity.desc&include_adult=false".clone()
+    } else {
+        "/movie/popular".clone()
     }
-    if kind == STREAM_VIEW_ANIME {
-        let p: TmdbPage = tmdb_get<TmdbPage>("/discover/tv?with_genres=16&with_origin_country=JP&sort_by=popularity.desc&page=1&include_adult=false", key, lang)?
-        return .Ok(page_items(p, "tv".clone(), 24u64))
+    let mkind = if kind == STREAM_VIEW_MOVIES { "movie".clone() } else { "tv".clone() }
+    let sep = if base.contains("?") { "&" } else { "?" }
+    let p1: TmdbPage = tmdb_get<TmdbPage>("${base}${sep}page=1", key.clone(), lang.clone())?
+    let out: Vec<StreamMedia> = []
+    merge_unique(mut out, page_items(p1, mkind.clone(), 20u64), 40u64)
+    match tmdb_get<TmdbPage>("${base}${sep}page=2", key.clone(), lang.clone()) {
+        .Ok(p2) => merge_unique(mut out, page_items(p2, mkind.clone(), 20u64), 40u64),
+        .Err(_) => (),
     }
-    let p: TmdbPage = tmdb_get<TmdbPage>("/movie/popular?page=1", key, lang)?
-    .Ok(page_items(p, "movie".clone(), 24u64))
+    .Ok(out)
 }
 
 pub fn fetch_stream_search(key: str, lang: str, query: str) -> Result<Vec<StreamMedia>, str> needs { http.Client } {
-    let path = "/search/multi?query=${url_encode(query)}&include_adult=false&page=1"
-    let p: TmdbPage = tmdb_get<TmdbPage>(path, key, lang)?
+    let base = "/search/multi?query=${url_encode(query)}&include_adult=false"
+    let p: TmdbPage = tmdb_get<TmdbPage>("${base}&page=1", key.clone(), lang.clone())?
     let out: Vec<StreamMedia> = []
     for it in p.results {
         if it.media_type == "movie" || it.media_type == "tv" {
-            if out.len() < 30u64 { out.push(it.clone()) }
+            if out.len() < 40u64 { out.push(it.clone()) }
         }
+    }
+    match tmdb_get<TmdbPage>("${base}&page=2", key.clone(), lang.clone()) {
+        .Ok(p2) => {
+            for it in p2.results {
+                if it.media_type == "movie" || it.media_type == "tv" {
+                    if out.len() < 40u64 { out.push(it.clone()) }
+                }
+            }
+        }
+        .Err(_) => (),
     }
     .Ok(out)
 }
@@ -1019,6 +1120,10 @@ test "stream library helpers toggle watchlist and history" {
     assert stream_in_watchlist(data.clone(), "movie".clone(), 550u64) is .Some(_)
     assert !stream_toggle_watchlist(mut data, movie.clone())
     assert stream_in_watchlist(data.clone(), "movie".clone(), 550u64) is .None
+    assert stream_toggle_playlist(mut data, movie.clone())
+    assert stream_in_playlist(data.clone(), "movie".clone(), 550u64) is .Some(_)
+    assert !stream_toggle_playlist(mut data, movie.clone())
+    assert stream_in_playlist(data.clone(), "movie".clone(), 550u64) is .None
     let key = stream_history_add(mut data, movie.clone(), 0u64, 0u64, "".clone(), 100u64)
     assert key == "movie_550" && data.history.len() == 1u64
     stream_history_add(mut data, movie.clone(), 0u64, 0u64, "".clone(), 200u64)
@@ -1035,4 +1140,6 @@ test "stream media metadata parsing" {
     assert media_year(m.clone()) == "1999" && format_score(m.vote_average) == "8.4"
     assert format_runtime(139u64) == "2h 19m" && format_runtime(45u64) == "45m"
     assert watch_key("tv".clone(), 1396u64, 1u64, 2u64) == "tv_1396_s1e2"
+    assert stream_hero_count(20u64) == 8u64 && stream_hero_count(3u64) == 3u64
+    assert media_genres_text(m.clone()) == "Drama  /  Thriller"
 }

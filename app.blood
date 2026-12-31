@@ -87,6 +87,15 @@ pub enum Msg {
     StreamPlayerFullscreen,
     StreamPlayerReload,
     StreamPlayerOpenBrowser,
+    StreamHeroPrev,
+    StreamHeroNext,
+    StreamHeroGo(u64),
+    StreamCardMenu { media: StreamMedia, x: f32, y: f32 },
+    StreamContextClose,
+    StreamMediaWatchlist(StreamMedia),
+    StreamMediaPlaylist(StreamMedia),
+    StreamMediaTorrents(StreamMedia),
+    StreamCopyTitle(StreamMedia),
 }
 
 pub struct ThumbEntry {
@@ -182,6 +191,12 @@ pub struct AppState {
     pub stream_trending_tv: Vec<StreamMedia> = [],
     pub stream_top_rated: Vec<StreamMedia> = [],
     pub stream_recommended: Vec<StreamMedia> = [],
+    pub stream_hero_idx: u64 = 0u64,
+    pub stream_hero_next_tick: u64 = 0u64,
+    pub stream_ctx_open: bool = false,
+    pub stream_ctx_media: StreamMedia = StreamMedia {},
+    pub stream_ctx_x: f32 = 0.0,
+    pub stream_ctx_y: f32 = 0.0,
     pub stream_browse: Vec<StreamMedia> = [],
     pub stream_browse_kind: u64 = 0u64,
     pub stream_searching: bool = false,

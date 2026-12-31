@@ -413,6 +413,8 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 s.stream_top_rated = top_rated.clone()
                 s.stream_recommended = recommended.clone()
                 s.stream_home_loaded = true
+                s.stream_hero_idx = 0u64
+                s.stream_hero_next_tick = s.ticks + 60u64
                 s.stream_error = "".clone()
                 let msg = "TMDB Discover ready  ·  ${s.stream_trending_movies.len()} movies, ${s.stream_trending_tv.len()} shows".clone()
                 set_notice(mut s, msg, 1u64)
@@ -542,14 +544,14 @@ fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) nee
 fn need_stream_img(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, key: str, url: str, w: u32, h: u32) {
     if key.is_empty() || url.is_empty() { return }
     if find_stream_img_index(s, key.clone()) is .Some(_) { return }
-    if s.stream_imgs.len() >= 90u64 { return }
+    if s.stream_imgs.len() >= 220u64 { return }
     s.stream_imgs.push(StreamImageEntry { key: key.clone(), state: 1u64 })
     let _ = thumb_sink.try_send(ThumbReq.Image { key: key.clone(), url: url.clone(), w, h })
 }
 
 fn need_stream_poster(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, path: str) {
     if path.is_empty() { return }
-    need_stream_img(mut s, thumb_sink, "p:${path}", "${TMDB_IMG_BASE}/w500${path}", 168u32, 252u32)
+    need_stream_img(mut s, thumb_sink, "p:${path}", "${TMDB_IMG_BASE}/w342${path}", 168u32, 252u32)
 }
 
 fn need_stream_backdrop(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, path: str) {
@@ -572,19 +574,21 @@ fn need_list_posters(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, list:
 fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
     if s.workspace != 1u64 || s.screen != CAT_STREAM || s.stream_data.api_key.is_empty() { return }
     if s.stream_view == STREAM_VIEW_HOME {
-        if s.stream_trending_movies.len() > 0u64 {
-            need_stream_backdrop(mut s, thumb_sink, s.stream_trending_movies[0u64].backdrop_path.clone())
+        let hero_n = if s.stream_trending_movies.len() < 8u64 { s.stream_trending_movies.len() } else { 8u64 }
+        for i in 0..hero_n {
+            need_stream_backdrop(mut s, thumb_sink, s.stream_trending_movies[i].backdrop_path.clone())
         }
-        need_list_posters(mut s, thumb_sink, s.stream_trending_movies.clone(), 6u64)
-        need_list_posters(mut s, thumb_sink, s.stream_trending_tv.clone(), 6u64)
-        need_list_posters(mut s, thumb_sink, s.stream_top_rated.clone(), 6u64)
-        need_list_posters(mut s, thumb_sink, s.stream_recommended.clone(), 6u64)
+        need_list_posters(mut s, thumb_sink, s.stream_trending_movies.clone(), 20u64)
+        need_list_posters(mut s, thumb_sink, s.stream_trending_tv.clone(), 20u64)
+        need_list_posters(mut s, thumb_sink, s.stream_top_rated.clone(), 28u64)
+        need_list_posters(mut s, thumb_sink, s.stream_recommended.clone(), 24u64)
     } else if s.stream_view == STREAM_VIEW_MOVIES || s.stream_view == STREAM_VIEW_TV || s.stream_view == STREAM_VIEW_ANIME {
-        need_list_posters(mut s, thumb_sink, s.stream_browse.clone(), 24u64)
+        need_list_posters(mut s, thumb_sink, s.stream_browse.clone(), 40u64)
     } else if s.stream_view == STREAM_VIEW_SEARCH {
-        need_list_posters(mut s, thumb_sink, s.stream_results.clone(), 24u64)
+        need_list_posters(mut s, thumb_sink, s.stream_results.clone(), 40u64)
     } else if s.stream_view == STREAM_VIEW_LIBRARY {
-        need_list_posters(mut s, thumb_sink, s.stream_data.watchlist.clone(), 18u64)
+        need_list_posters(mut s, thumb_sink, s.stream_data.watchlist.clone(), 32u64)
+        need_list_posters(mut s, thumb_sink, s.stream_data.playlist.clone(), 32u64)
         let hist_media: Vec<StreamMedia> = []
         for i in 0..s.stream_data.history.len() {
             if i >= 12u64 { break }
@@ -599,9 +603,9 @@ fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) 
             for i in 0..cast_n {
                 need_stream_profile(mut s, thumb_sink, s.stream_details.credits.cast[i].profile_path.clone())
             }
-            need_list_posters(mut s, thumb_sink, s.stream_details.collection_items.clone(), 8u64)
-            need_list_posters(mut s, thumb_sink, s.stream_details.recommendations.results.clone(), 6u64)
-            need_list_posters(mut s, thumb_sink, s.stream_details.similar.results.clone(), 6u64)
+            need_list_posters(mut s, thumb_sink, s.stream_details.collection_items.clone(), 20u64)
+            need_list_posters(mut s, thumb_sink, s.stream_details.recommendations.results.clone(), 20u64)
+            need_list_posters(mut s, thumb_sink, s.stream_details.similar.results.clone(), 20u64)
         }
     }
 }
@@ -662,6 +666,7 @@ fn begin_stream_browse(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, k
 
 fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs, WebPlayer } {
     stop_stream_player(mut s)
+    s.stream_ctx_open = false
     let q = raw.trim().clone()
     if q.is_empty() {
         set_notice(mut s, "Type a movie, TV show or anime to search.", 0u64)
@@ -783,6 +788,16 @@ fn handle_msg(
                 begin_stream_home(mut s, stream_sink)
             }
             schedule_stream_images(mut s, thumb_sink)
+            // Discover hero carousel auto-advances every 6 seconds while visible.
+            if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_HOME
+                && !s.player_active && !s.stream_ctx_open && s.stream_trending_movies.len() > 1u64 {
+                let hero_n = stream_hero_count(s.stream_trending_movies.len())
+                if s.stream_hero_next_tick == 0u64 { s.stream_hero_next_tick = s.ticks + 60u64 }
+                if s.ticks >= s.stream_hero_next_tick {
+                    s.stream_hero_idx = (s.stream_hero_idx + 1u64) % hero_n
+                    s.stream_hero_next_tick = s.ticks + 60u64
+                }
+            }
             if s.stream_view == STREAM_VIEW_PLAYER && s.player_active && s.player_embedded {
                 WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
                 WebPlayer.ensure_audio()
@@ -874,6 +889,7 @@ fn handle_msg(
         }
         Msg.PickNav(nav) => {
             stop_stream_player(mut s)
+            s.stream_ctx_open = false
             if nav <= CAT_ANIME {
                 s.cat = nav
                 s.screen = nav
@@ -1173,6 +1189,7 @@ fn handle_msg(
         }
         Msg.SetWorkspace(w) => {
             stop_stream_player(mut s)
+            s.stream_ctx_open = false
             reset_stream_images(mut s)
             if w == 1u64 {
                 s.workspace = 1u64
@@ -1190,6 +1207,7 @@ fn handle_msg(
         }
         Msg.PickStreamView(view) => {
             stop_stream_player(mut s)
+            s.stream_ctx_open = false
             s.workspace = 1u64
             s.screen = CAT_STREAM
             if s.stream_data.api_key.is_empty() {
@@ -1211,12 +1229,15 @@ fn handle_msg(
             }
         }
         Msg.StreamRefreshHome => {
+            s.stream_ctx_open = false
             if !s.stream_data.api_key.is_empty() {
                 s.workspace = 1u64
                 s.screen = CAT_STREAM
                 s.stream_view = STREAM_VIEW_HOME
                 s.stream_home_loaded = false
                 s.stream_loading = false
+                s.stream_hero_idx = 0u64
+                s.stream_hero_next_tick = s.ticks + 60u64
                 reset_stream_images(mut s)
                 begin_stream_home(mut s, stream_sink)
                 set_notice(mut s, "Refreshing TMDB discover feed...", 2u64)
@@ -1238,6 +1259,7 @@ fn handle_msg(
         }
         Msg.StreamOpenDetails(media) => {
             stop_stream_player(mut s)
+            s.stream_ctx_open = false
             s.workspace = 1u64
             s.screen = CAT_STREAM
             if s.stream_view != STREAM_VIEW_DETAILS { s.stream_return_view = s.stream_view }
@@ -1248,6 +1270,7 @@ fn handle_msg(
         }
         Msg.StreamBack => {
             stop_stream_player(mut s)
+            s.stream_ctx_open = false
             s.stream_view = s.stream_return_view
             s.stream_details_ok = false
             s.stream_details_loading = false
@@ -1396,6 +1419,7 @@ fn handle_msg(
         }
         Msg.StreamFindTorrents => {
             stop_stream_player(mut s)
+            s.stream_ctx_open = false
             if s.stream_selected.id == 0u64 { return }
             let media = s.stream_selected.clone()
             let title = media_title(media.clone())
@@ -1543,6 +1567,79 @@ fn handle_msg(
                     .Ok(_) => set_notice(mut s, "Opened the stream in your browser.", 0u64),
                     .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
                 }
+            }
+        }
+        Msg.StreamHeroPrev => {
+            let n = stream_hero_count(s.stream_trending_movies.len())
+            if n > 0u64 {
+                s.stream_hero_idx = if s.stream_hero_idx == 0u64 { n - 1u64 } else { s.stream_hero_idx - 1u64 }
+                s.stream_hero_next_tick = s.ticks + 60u64
+            }
+        }
+        Msg.StreamHeroNext => {
+            let n = stream_hero_count(s.stream_trending_movies.len())
+            if n > 0u64 {
+                s.stream_hero_idx = (s.stream_hero_idx + 1u64) % n
+                s.stream_hero_next_tick = s.ticks + 60u64
+            }
+        }
+        Msg.StreamHeroGo(idx) => {
+            let n = stream_hero_count(s.stream_trending_movies.len())
+            if n > 0u64 {
+                s.stream_hero_idx = idx % n
+                s.stream_hero_next_tick = s.ticks + 60u64
+            }
+        }
+        Msg.StreamCardMenu { media, x, y } => {
+            s.stream_ctx_open = true
+            s.stream_ctx_media = media
+            s.stream_ctx_x = x
+            s.stream_ctx_y = y
+        }
+        Msg.StreamContextClose => {
+            s.stream_ctx_open = false
+        }
+        Msg.StreamMediaWatchlist(media) => {
+            s.stream_ctx_open = false
+            let added = stream_toggle_watchlist(mut s.stream_data, media.clone())
+            let _ = save_stream_data(s.stream_data.clone())
+            if added {
+                set_notice(mut s, "Added to Watch Later: ${truncate(media_title(media.clone()), 44u64)}", 1u64)
+            } else {
+                set_notice(mut s, "Removed from Watch Later: ${truncate(media_title(media), 44u64)}", 0u64)
+            }
+        }
+        Msg.StreamMediaPlaylist(media) => {
+            s.stream_ctx_open = false
+            let added = stream_toggle_playlist(mut s.stream_data, media.clone())
+            let _ = save_stream_data(s.stream_data.clone())
+            if added {
+                set_notice(mut s, "Added to Playlist: ${truncate(media_title(media.clone()), 44u64)}", 1u64)
+            } else {
+                set_notice(mut s, "Removed from Playlist: ${truncate(media_title(media), 44u64)}", 0u64)
+            }
+        }
+        Msg.StreamMediaTorrents(media) => {
+            s.stream_ctx_open = false
+            stop_stream_player(mut s)
+            let title = media_title(media.clone())
+            let year = media_year(media.clone())
+            let q = if year.is_empty() { title.clone() } else { "${title} ${year}".clone() }
+            s.workspace = 0u64
+            s.screen = CAT_ALL
+            s.cat = CAT_ALL
+            s.query = q.clone()
+            reset_stream_images(mut s)
+            start_search(mut s, net_sink, q.clone())
+            set_notice(mut s, "Searching torrent sources for \"${truncate(q, 40u64)}\"...", 2u64)
+        }
+        Msg.StreamCopyTitle(media) => {
+            s.stream_ctx_open = false
+            let title = media_title(media)
+            if copy_text(title.clone()) {
+                set_notice(mut s, "Copied \"${truncate(title, 44u64)}\" to the clipboard.", 1u64)
+            } else {
+                set_notice(mut s, "Could not write to the clipboard.", 3u64)
             }
         }
         Msg.DismissNotice => {

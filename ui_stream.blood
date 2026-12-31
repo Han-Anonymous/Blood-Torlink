@@ -55,52 +55,209 @@ fn stream_profile_box(s: AppState, path: str, w: f32, h: f32, radius: f32, key: 
     stream_art(mut v, key, "star.fill", w, h, radius, c_card_hover(), c_faint())
 }
 
-fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, mut v: ui.View<Msg>) {
+/// Per-title accent palette so cards, popups and menus feel richer and varied.
+fn media_accent(m: StreamMedia) -> ui.Color {
+    match m.id % 6u64 {
+        0u64 => ui.Color.srgb(167u8, 139u8, 250u8, 1.0),
+        1u64 => ui.Color.srgb(244u8, 114u8, 182u8, 1.0),
+        2u64 => ui.Color.srgb(56u8, 189u8, 248u8, 1.0),
+        3u64 => ui.Color.srgb(251u8, 191u8, 36u8, 1.0),
+        4u64 => ui.Color.srgb(52u8, 211u8, 153u8, 1.0),
+        _ => ui.Color.srgb(251u8, 146u8, 60u8, 1.0),
+    }
+}
+
+fn round_action_button(mut v: ui.View<Msg>, key: str, symbol: str, tone: ui.Color, active: bool, size: f32, label: str, move msg: Msg) {
+    let base = if active { ui.Color.over_srgb(c_card(), tone, 0.26) } else { c_card() }
     let st = v.style(ui.Style {
-        bg: .Some(c_card()),
-        hover_bg: .Some(c_card_hover()),
-        pressed_bg: .Some(c_selected()),
+        bg: .Some(base),
+        hover_bg: .Some(ui.Color.over_srgb(c_card(), tone, 0.34)),
+        pressed_bg: .Some(ui.Color.over_srgb(c_card(), tone, 0.42)),
         border_w: 1.0,
-        border: .Some(c_border()),
-        hover_border: .Some(c_border_hi()),
-        radius: 11.0,
-        pad: ui.Insets.xy(6.0, 6.0),
+        border: .Some(tone.scale_alpha(if active { 0.62 } else { 0.28 })),
+        hover_border: .Some(tone.scale_alpha(0.68)),
+        radius: 8.0,
         animate: true,
     })
+    let fg = if active { tone } else { ui.Color.mix_srgb(tone, c_text(), 0.22) }
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        v.system_symbol("ic", symbol, size * 0.56, size * 0.42, 1u8, ui.IconTint.Color { color: fg })
+    }
+    v.describe_click_label(label)
+}
+
+fn poster_badge(mut v: ui.View<Msg>, key: str, symbol: str, label: str, tone: ui.Color) {
+    let bg = ui.Color.srgb(8u8, 7u8, 14u8, 0.74)
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        border_w: 1.0,
+        border: .Some(tone.scale_alpha(0.55)),
+        corners: .Capsule,
+        radius: 10.0,
+        pad: ui.Insets.xy(6.0, 2.0),
+    })
+    let fg = ui.Color.mix_srgb(tone, c_text(), 0.2)
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 3.0, style: st }) { mut v =>
+        if !symbol.is_empty() {
+            v.system_symbol("ic", symbol, 11.5, 9.0, 1u8, ui.IconTint.Color { color: fg })
+        }
+        v.text("lbl", label, ts(mut v, 9.5, ui.FACE_SEMIBOLD, c_text()))
+    }
+}
+
+/// Rich hover preview panel shown over a hovered card (anchored by the card stack).
+fn stream_hover_preview(s: AppState, item: StreamMedia, key: str, mut v: ui.View<Msg>) {
+    let tone = media_accent(item.clone())
     let title = media_title(item.clone())
-    let pw = width - 12.0
-    let typ = media_type_label(item.clone())
-    let type_c = if media_is_tv(item.clone()) { c_accent2() } else { c_good() }
-    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 4.0, style: st }) { mut v =>
+    let yr = media_year(item.clone())
+    let genres = media_genres_text(item.clone())
+    let overview = truncate(clean_text(item.overview.clone()), 190u64)
+    let in_wl = stream_in_watchlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
+    let in_pl = stream_in_playlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
+    let top = ui.Color.over_srgb(c_panel(), tone, 0.17)
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        direction: .LeftToRight,
+        gradient: .Some(ui.Gradient { from: top, to: c_panel(), vertical: false, rim_alpha: 0.50 }),
+        border_w: 1.0,
+        border: .Some(tone.scale_alpha(0.72)),
+        radius: 14.0,
+        pad: ui.Insets.all(10.0),
+        shadow_blur: 26.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.55,
+        animate: true,
+    })
+    v.row("${key}_hover", ui.Box { w: .Fixed { pt: 366.0 }, h: .Fixed { pt: 194.0 }, align: .Start, gap: 11.0, style: panel_st }) { mut v =>
         v.on_click(Msg.StreamOpenDetails(item.clone()))
-        stream_poster_box(s, item.poster_path.clone(), pw, pw * 1.5, 8.0, "${key}_img", mut v)
-        v.text("t", truncate(title.clone(), 30u64), ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text()))
-        v.row("meta", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-            v.system_symbol("star_ic", "star.fill", 12.0, 9.5, 1u8, ui.IconTint.Color { color: c_warn() })
-            v.text("score", format_score(item.vote_average), ts(mut v, 10.5, ui.FACE_SEMIBOLD, c_text()))
-            let yr = media_year(item.clone())
-            if !yr.is_empty() {
-                v.text("dot", "·", ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
-                v.text("yr", yr, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+        stream_poster_box(s, item.poster_path.clone(), 108.0, 162.0, 9.0, "${key}_hposter", mut v)
+        v.col("${key}_hinfo", ui.Box { w: .Fill, h: .Fixed { pt: 172.0 }, gap: 4.0 }) { mut v =>
+            v.row("${key}_htop", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                v.text("t", truncate(title, 34u64), ts(mut v, 14.5, ui.FACE_SEMIBOLD, c_text()))
+            }
+            v.row("${key}_hmeta", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                v.system_symbol("star", "star.fill", 12.0, 9.5, 1u8, ui.IconTint.Color { color: c_warn() })
+                v.text("score", format_score(item.vote_average), ts(mut v, 11.0, ui.FACE_SEMIBOLD, c_text()))
+                if !yr.is_empty() {
+                    v.text("sep", " / ", ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                    v.text("yr", yr, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                }
+                v.space()
+                icon_pill(mut v, "${key}_htype", if media_is_tv(item.clone()) { "display" } else { "video.fill" }, media_type_label(item.clone()), tone, 9.0)
+            }
+            if !genres.is_empty() {
+                v.text("${key}_hgenres", truncate(genres, 44u64), ts(mut v, 10.5, ui.FACE_SEMIBOLD, ui.Color.mix_srgb(tone, c_text(), 0.2)))
+            }
+            if !overview.is_empty() && overview != "Untitled" {
+                v.text("${key}_hov", overview, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
             }
             v.space()
-            v.text("type", typ, ts(mut v, 9.5, ui.FACE_SEMIBOLD, type_c))
+            v.row("${key}_hacts", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                action_button(mut v, "${key}_hdetails", "play.fill", "Details", .Hug, 27.0, 0u64, .StreamOpenDetails(item.clone()))
+                round_action_button(mut v, "${key}_hwl", if in_wl { "checkmark.circle.fill" } else { "star.fill" }, ui.Color.srgb(251u8, 191u8, 36u8, 1.0), in_wl, 27.0, "Watch Later", .StreamMediaWatchlist(item.clone()))
+                round_action_button(mut v, "${key}_hpl", if in_pl { "checkmark.circle.fill" } else { "plus.circle" }, ui.Color.srgb(56u8, 189u8, 248u8, 1.0), in_pl, 27.0, "Playlist", .StreamMediaPlaylist(item.clone()))
+                round_action_button(mut v, "${key}_hdl", "arrow.down.circle", ui.Color.srgb(74u8, 222u8, 128u8, 1.0), false, 27.0, "Download torrent", .StreamMediaTorrents(item.clone()))
+            }
+            v.text("${key}_hhint", "Right-click for Watch Later, Playlist & downloads".clone(), ts(mut v, 9.0, ui.FACE_REGULAR, c_faint()))
         }
     }
+}
+
+fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, popup_left: bool, mut v: ui.View<Msg>) {
+    let card_h = (width - 12.0) * 1.5 + 46.0
+    let card_id = v.scope_id().child(key)
+    let hovered = v.hover_within(card_id)
+    let tone = media_accent(item.clone())
+    let title = media_title(item.clone())
+    let yr = media_year(item.clone())
+    let genres = media_genres_text(item.clone())
+    let pw = width - 12.0
+    let ph = pw * 1.5
+    let root_style = v.style(ui.Style {
+        direction: if popup_left { .RightToLeft } else { .LeftToRight },
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: card_h }, style: root_style }) { mut v =>
+        v.on_click(Msg.StreamOpenDetails(item.clone()))
+        let content_bg = if hovered { ui.Color.over_srgb(c_card(), tone, 0.11) } else { c_card() }
+        let content_st = v.style(ui.Style {
+            direction: .LeftToRight,
+            bg: .Some(content_bg),
+            hover_bg: .Some(content_bg),
+            border_w: 1.0,
+            border: .Some(if hovered { tone.scale_alpha(0.85) } else { c_border() }),
+            radius: 12.0,
+            pad: ui.Insets.xy(6.0, 6.0),
+            shadow_blur: if hovered { 18.0 } else { 0.0 },
+            shadow_dy: if hovered { 6.0 } else { 0.0 },
+            shadow_alpha: if hovered { 0.34 } else { 0.0 },
+            scale: if hovered { 1.035 } else { 1.0 },
+            anchor_x: 0.5,
+            anchor_y: 0.5,
+            animate: true,
+        })
+        v.col("${key}_card", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: card_h }, gap: 4.0, style: content_st }) { mut v =>
+            v.stack("${key}_poster_wrap", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph } }) { mut v =>
+                stream_poster_box(s, item.poster_path.clone(), pw, ph, 8.0, "${key}_img", mut v)
+                v.col("${key}_pbadges", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+                    v.row("${key}_ptop", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                        poster_badge(mut v, "score", "star.fill", format_score(item.vote_average), tone)
+                        v.space()
+                        poster_badge(mut v, "type", if media_is_tv(item.clone()) { "display" } else { "video.fill" }, media_type_label(item.clone()), tone)
+                    }
+                }
+            }
+            v.text("${key}_title", truncate(title, 30u64), ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text()))
+            v.row("${key}_meta", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                if !yr.is_empty() {
+                    v.text("yr", yr, ts(mut v, 10.0, ui.FACE_MEDIUM, c_muted()))
+                }
+                if !genres.is_empty() {
+                    v.text("gdot", " / ", ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+                    v.text("genres", truncate(genres, 18u64), ts(mut v, 10.0, ui.FACE_MEDIUM, ui.Color.mix_srgb(tone, c_muted(), 0.35)))
+                }
+                v.space()
+                v.row("tone_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(tone), corners: .Circle }) }) { mut _v => }
+            }
+        }
+        if hovered && !s.stream_ctx_open {
+            stream_hover_preview(s, item.clone(), key, mut v)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down), |move ev| -> ui.Reply<Msg> {
+        match ev.kind {
+            ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(Msg.StreamCardMenu {
+                media: item.clone(),
+                x: ev.rect.x + ev.x,
+                y: ev.rect.y + ev.y,
+            }),
+            _ => ui.Reply.Pass,
+        }
+    })
 }
 
 fn stream_grid(s: AppState, items: Vec<StreamMedia>, prefix: str, max_items: u64, mut v: ui.View<Msg>) {
     let n = if items.len() < max_items { items.len() } else { max_items }
     if n == 0u64 { return }
-    let cols = 6u64
+    let vp_w = v.vp().w
+    let usable = vp_w - 194.0 - 44.0
+    let min_w = 132.0
+    let gap = 10.0
+    let fit_f = (usable + gap) / (min_w + gap)
+    let fit = if fit_f < 2.0 { 2u64 } else if fit_f > 12.0 { 12u64 } else { fit_f.to_u64() }
+    let cols = if n < fit { n } else { fit }
+    let spread = (usable - (cols - 1u64).to_f32() * gap) / cols.to_f32()
+    let card_w = if spread < 118.0 { 118.0 } else if spread > 190.0 { 190.0 } else { spread }
     let rows = (n + cols - 1u64) / cols
     for r in 0..rows {
-        v.row("${prefix}_r${r}", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        v.row("${prefix}_r${r}", ui.Box { h: .Hug, gap: gap }) { mut v =>
             for c in 0..cols {
                 let idx = r * cols + c
                 if idx >= n { break }
                 let item = items[idx].clone()
-                stream_card(s, item, 132.0, "${prefix}_${idx}", mut v)
+                let popup_left = cols > 1u64 && c + 2u64 > cols
+                stream_card(s, item, card_w, "${prefix}_${idx}", popup_left, mut v)
             }
         }
     }
@@ -170,42 +327,88 @@ fn draw_stream_setup(s: AppState, mut v: ui.View<Msg>) {
 
 // ---------------- home ----------------
 
-fn draw_stream_hero(s: AppState, item: StreamMedia, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style {
-        bg: .Some(c_panel()),
-        border_w: 1.0,
-        border: .Some(c_border_hi().scale_alpha(0.55)),
-        radius: 14.0,
-        pad: ui.Insets.all(12.0),
-        animate: true,
-    })
+fn draw_stream_hero(s: AppState, mut v: ui.View<Msg>) {
+    let count = stream_hero_count(s.stream_trending_movies.len())
+    if count == 0u64 { return }
+    let idx = s.stream_hero_idx % count
+    let item = s.stream_trending_movies[idx].clone()
+    let tone = media_accent(item.clone())
     let title = media_title(item.clone())
-    let overview = truncate(clean_text(item.overview.clone()), 230u64)
+    let overview = truncate(clean_text(item.overview.clone()), 260u64)
     let yr = media_year(item.clone())
     let typ = media_type_label(item.clone())
-    v.row("hero", ui.Box { h: .Hug, align: .Start, gap: 14.0, style: st }) { mut v =>
-        stream_backdrop_box(s, item.backdrop_path.clone(), 348.0, 196.0, 10.0, "hero_bg", mut v)
-        v.col("hero_info", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
-            v.row("hero_pills", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                icon_pill(mut v, "hero_trend", "bolt.fill", "Trending #1", c_accent2(), 10.0)
-                icon_pill(mut v, "hero_type", if media_is_tv(item.clone()) { "display" } else { "video.fill" }, typ, if media_is_tv(item.clone()) { c_accent2() } else { c_good() }, 10.0)
+    let genres = media_genres_text(item.clone())
+    let in_wl = stream_in_watchlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
+    let in_pl = stream_in_playlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
+    let top = ui.Color.over_srgb(c_panel(), tone, 0.15)
+    let hero_st = v.style(ui.Style {
+        gradient: .Some(ui.Gradient { from: top, to: c_panel(), vertical: false, rim_alpha: 0.38 }),
+        border_w: 1.0,
+        border: .Some(tone.scale_alpha(0.42)),
+        radius: 16.0,
+        pad: ui.Insets.all(12.0),
+        shadow_blur: 24.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.28,
+        animate: true,
+    })
+    v.row("hero", ui.Box { h: .Hug, align: .Start, gap: 16.0, style: hero_st }) { mut v =>
+        v.stack("hero_media", ui.Box { w: .Fixed { pt: 440.0 }, h: .Fixed { pt: 248.0 } }) { mut v =>
+            stream_backdrop_box(s, item.backdrop_path.clone(), 440.0, 248.0, 12.0, "hero_bg", mut v)
+            v.col("hero_media_badges", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(10.0) }) { mut v =>
+                v.row("hero_top_badges", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    icon_pill(mut v, "hero_trend", "bolt.fill", "Trending #${idx + 1u64}", tone, 10.0)
+                    v.space()
+                    icon_pill(mut v, "hero_type", if media_is_tv(item.clone()) { "display" } else { "video.fill" }, typ.clone(), ui.Color.srgb(255u8, 255u8, 255u8, 1.0), 10.0)
+                }
             }
-            v.text("hero_title", truncate(title, 48u64), ts(mut v, 21.0, ui.FACE_SEMIBOLD, c_text()))
+        }
+        v.col("hero_info", ui.Box { h: .Fixed { pt: 248.0 }, gap: 6.0 }) { mut v =>
             v.row("hero_meta", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 v.system_symbol("hero_star", "star.fill", 15.0, 11.5, 1u8, ui.IconTint.Color { color: c_warn() })
                 v.text("hero_score", format_score(item.vote_average), ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
                 if !yr.is_empty() {
-                    v.text("hero_dot", "·", ts(mut v, 12.0, ui.FACE_REGULAR, c_faint()))
+                    v.text("hero_dot", " / ", ts(mut v, 12.0, ui.FACE_REGULAR, c_faint()))
                     v.text("hero_yr", yr, ts(mut v, 12.0, ui.FACE_REGULAR, c_muted()))
                 }
-                v.text("hero_dot2", "·", ts(mut v, 12.0, ui.FACE_REGULAR, c_faint()))
-                v.text("hero_hint", "Trending this week on TMDB".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
+                if !genres.is_empty() {
+                    v.text("hero_dot2", " / ", ts(mut v, 12.0, ui.FACE_REGULAR, c_faint()))
+                    v.text("hero_genres", truncate(genres, 56u64), ts(mut v, 11.5, ui.FACE_MEDIUM, ui.Color.mix_srgb(tone, c_text(), 0.25)))
+                }
+                v.space()
+                v.text("hero_slide_lbl", "Featured ${idx + 1u64} of ${count}", ts(mut v, 10.5, ui.FACE_SEMIBOLD, c_faint()))
             }
-            if !overview.is_empty() {
+            v.text("hero_title", truncate(title, 58u64), ts(mut v, 23.0, ui.FACE_BOLD, c_text()))
+            if !overview.is_empty() && overview != "Untitled" {
                 v.text("hero_overview", overview, ts(mut v, 12.0, ui.FACE_REGULAR, c_muted()))
             }
-            v.row("hero_actions", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                action_button(mut v, "hero_watch", "play.fill", "Watch now", .Hug, 36.0, 0u64, .StreamOpenDetails(item.clone()))
+            v.space()
+            v.row("hero_actions", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                action_button(mut v, "hero_watch", "play.fill", if media_is_tv(item.clone()) { "Open episodes" } else { "Watch now" }, .Hug, 36.0, 0u64, .StreamOpenDetails(item.clone()))
+                action_button(mut v, "hero_wl", if in_wl { "checkmark.circle.fill" } else { "star.fill" }, if in_wl { "In Watch Later" } else { "Watch Later" }, .Hug, 34.0, if in_wl { 4u64 } else { 1u64 }, .StreamMediaWatchlist(item.clone()))
+                action_button(mut v, "hero_pl", if in_pl { "checkmark.circle.fill" } else { "plus.circle" }, if in_pl { "In Playlist" } else { "Playlist" }, .Hug, 34.0, if in_pl { 4u64 } else { 1u64 }, .StreamMediaPlaylist(item.clone()))
+            }
+            v.row("hero_carousel", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                round_action_button(mut v, "hero_prev", "arrow.left", tone, false, 28.0, "Previous slide", .StreamHeroPrev)
+                for i in 0..count {
+                    let active = i == idx
+                    let dot_col = if active { tone } else { c_border_hi() }
+                    let dot_hover = if active { ui.Color.mix_srgb(tone, c_text(), 0.25) } else { c_muted() }
+                    let dot_st = v.style(ui.Style {
+                        bg: .Some(dot_col),
+                        hover_bg: .Some(dot_hover),
+                        radius: 4.0,
+                        animate: true,
+                    })
+                    v.row("hero_dot_${i}", ui.Box { w: .Fixed { pt: if active { 20.0 } else { 8.0 } }, h: .Fixed { pt: 8.0 }, style: dot_st }) { mut v =>
+                        v.on_click(Msg.StreamHeroGo(i))
+                        v.describe_click_label("Go to slide ${i + 1u64}")
+                    }
+                }
+                round_action_button(mut v, "hero_next", "arrow.right", tone, false, 28.0, "Next slide", .StreamHeroNext)
+                v.text("hero_count", "${idx + 1u64} / ${count}", ts(mut v, 10.5, ui.FACE_SEMIBOLD, ui.Color.mix_srgb(tone, c_text(), 0.25)))
+                v.space()
+                v.text("hero_auto", "Auto-slides every 6s".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
             }
         }
     }
@@ -215,7 +418,7 @@ fn draw_stream_row(s: AppState, title: str, sub: str, symbol: str, items: Vec<St
     if items.len() == 0u64 { return }
     v.col("row_${prefix}", ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
         stream_section_title(mut v, "row_head_${prefix}", symbol, title, sub)
-        stream_grid(s, items, prefix, 6u64, mut v)
+        stream_grid(s, items, prefix, 40u64, mut v)
     }
 }
 
@@ -247,9 +450,9 @@ fn draw_stream_home(s: AppState, mut v: ui.View<Msg>) {
         } else {
             v.scroll("sh_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
                 if s.stream_trending_movies.len() > 0u64 {
-                    draw_stream_hero(s, s.stream_trending_movies[0u64].clone(), mut v)
+                    draw_stream_hero(s, mut v)
                 }
-                draw_stream_row(s, "Recommended for you".clone(), "Based on your watch history".clone(), "sparkles", s.stream_recommended.clone(), "rec", mut v)
+                draw_stream_row(s, "Recommended for you".clone(), "Popular picks and your watch history".clone(), "sparkles", s.stream_recommended.clone(), "rec", mut v)
                 draw_stream_row(s, "Trending Movies".clone(), "This week".clone(), "video.fill", s.stream_trending_movies.clone(), "trm", mut v)
                 draw_stream_row(s, "Trending TV Shows".clone(), "This week".clone(), "display", s.stream_trending_tv.clone(), "trt", mut v)
                 draw_stream_row(s, "Top Rated".clone(), "All-time favourites".clone(), "star.fill", s.stream_top_rated.clone(), "top", mut v)
@@ -302,7 +505,7 @@ fn draw_stream_browse(s: AppState, mut v: ui.View<Msg>) {
                 if s.stream_browse.is_empty() {
                     v.text("sb_empty", "No titles in this category yet. Press Refresh to load them.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
                 } else {
-                    stream_grid(s, s.stream_browse.clone(), "browse", 24u64, mut v)
+                    stream_grid(s, s.stream_browse.clone(), "browse", 40u64, mut v)
                 }
                 v.spacer("sb_bottom", .Fill, .Fixed { pt: 10.0 })
             }
@@ -381,7 +584,7 @@ fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
             }
         } else {
             v.scroll("ss_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
-                stream_grid(s, s.stream_results.clone(), "search", 30u64, mut v)
+                stream_grid(s, s.stream_results.clone(), "search", 40u64, mut v)
                 v.spacer("ss_bottom", .Fill, .Fixed { pt: 10.0 })
             }
         }
@@ -392,7 +595,7 @@ fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
 
 fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
-    let sub = "${s.stream_data.history.len()} in history  ·  ${s.stream_data.watchlist.len()} in watchlist  ·  ${s.stream_data.watched.len()} watched".clone()
+    let sub = "${s.stream_data.history.len()} in history  ·  ${s.stream_data.watchlist.len()} in watch later  ·  ${s.stream_data.playlist.len()} in playlist  ·  ${s.stream_data.watched.len()} watched".clone()
     v.col("stream_library", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
         v.row("sl_head", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
             icon_tile(mut v, "sl_ic", "clock.arrow.circlepath", c_accent().scale_alpha(0.13), c_accent2(), 38.0, 10.0)
@@ -406,13 +609,13 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         v.scroll("sl_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
-            if s.stream_data.history.len() == 0u64 && s.stream_data.watchlist.len() == 0u64 {
+            if s.stream_data.history.len() == 0u64 && s.stream_data.watchlist.len() == 0u64 && s.stream_data.playlist.len() == 0u64 {
                 let ec = card_style(mut v)
                 v.col("sl_empty", ui.Box { h: .Hug, gap: 10.0, align: .Center, style: ec }) { mut v =>
                     v.spacer("sp", .Fill, .Fixed { pt: 8.0 })
                     icon_tile(mut v, "sl_empty_ic", "star.fill", c_accent().scale_alpha(0.13), c_accent2(), 48.0, 13.0)
                     v.text("sl_empty_t", "Your library is empty", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
-                    v.text("sl_empty_m", "Open any movie or series and press Add to watchlist, or press Watch now to start something.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
+                    v.text("sl_empty_m", "Open any movie or series and add it to Watch Later or Playlist, or press Watch now to start something.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
                     v.spacer("sp2", .Fill, .Fixed { pt: 8.0 })
                 }
             }
@@ -460,8 +663,12 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
             if s.stream_data.watchlist.len() > 0u64 {
-                stream_section_title(mut v, "sl_wl_title", "star.fill", "Watchlist".clone(), "${s.stream_data.watchlist.len()} saved".clone())
-                stream_grid(s, s.stream_data.watchlist.clone(), "watchlist", 18u64, mut v)
+                stream_section_title(mut v, "sl_wl_title", "star.fill", "Watch Later".clone(), "${s.stream_data.watchlist.len()} saved".clone())
+                stream_grid(s, s.stream_data.watchlist.clone(), "watchlist", 32u64, mut v)
+            }
+            if s.stream_data.playlist.len() > 0u64 {
+                stream_section_title(mut v, "sl_pl_title", "play.circle", "Playlist".clone(), "${s.stream_data.playlist.len()} titles".clone())
+                stream_grid(s, s.stream_data.playlist.clone(), "playlist", 32u64, mut v)
             }
             v.spacer("sl_bottom", .Fill, .Fixed { pt: 10.0 })
         }
@@ -522,7 +729,7 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                 let genres = stream_genres_text(d.clone())
                 let overview = truncate(clean_text(d.overview.clone()), 520u64)
                 let in_wl = stream_in_watchlist(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
-                let wl_label = if in_wl { "In watchlist" } else { "Add to watchlist" }
+                let wl_label = if in_wl { "In Watch Later" } else { "Add to Watch Later" }
                 let movie_watched = !tv && stream_is_watched(s.stream_data.clone(), watch_key("movie".clone(), media.id, 0u64, 0u64))
                 let score = format_score(d.vote_average)
                 let tagline = clean_text(d.tagline.clone())
@@ -695,16 +902,16 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                 if d.collection_items.len() > 0u64 {
                     let cname = if d.collection_name.is_empty() { "Collection".clone() } else { d.collection_name.clone() }
                     stream_section_title(mut v, "sd_col_title", "doc.on.doc", "Part of ${cname}", "".clone())
-                    stream_grid(s, d.collection_items.clone(), "sd_col", 12u64, mut v)
+                    stream_grid(s, d.collection_items.clone(), "sd_col", 24u64, mut v)
                 }
                 // Recommendations / similar
                 if d.recommendations.results.len() > 0u64 {
                     stream_section_title(mut v, "sd_rec_title", "sparkles", "Recommended for you".clone(), "".clone())
-                    stream_grid(s, d.recommendations.results.clone(), "sd_rec", 12u64, mut v)
+                    stream_grid(s, d.recommendations.results.clone(), "sd_rec", 24u64, mut v)
                 }
                 if d.similar.results.len() > 0u64 {
                     stream_section_title(mut v, "sd_sim_title", "video.fill", "More like this".clone(), "".clone())
-                    stream_grid(s, d.similar.results.clone(), "sd_sim", 12u64, mut v)
+                    stream_grid(s, d.similar.results.clone(), "sd_sim", 24u64, mut v)
                 }
                 v.spacer("sd_bottom", .Fill, .Fixed { pt: 10.0 })
             }
@@ -866,4 +1073,108 @@ pub fn draw_stream_settings_card(s: AppState, mut v: ui.View<Msg>) {
         }
         v.text("cs2_note", "Playback uses an embedded WebView2 player inside the Torlink window (falls back to the default browser if the WebView2 Runtime is missing). Portable downloads stay in the Torrents workspace via Find torrents on any title.", desc_st)
     }
+}
+
+// ---------------- context menu overlay ----------------
+
+fn ctx_item(mut v: ui.View<Msg>, key: str, symbol: str, tone: ui.Color, label: str, hint: str, move msg: Msg) {
+    let hover_bg = ui.Color.over_srgb(c_panel(), tone, 0.20)
+    let press_bg = ui.Color.over_srgb(c_panel(), tone, 0.30)
+    let st = v.style(ui.Style {
+        bg: .None,
+        hover_bg: .Some(hover_bg),
+        pressed_bg: .Some(press_bg),
+        radius: 9.0,
+        pad: ui.Insets.xy(7.0, 5.0),
+        animate: true,
+    })
+    let tile_st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(c_panel(), tone, 0.22)),
+        border_w: 1.0,
+        border: .Some(tone.scale_alpha(0.38)),
+        radius: 7.0,
+    })
+    let fg = ui.Color.mix_srgb(tone, c_text(), 0.22)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(msg)
+        v.row("ic", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: tile_st }) { mut v =>
+            v.system_symbol("s", symbol, 15.0, 11.5, 1u8, ui.IconTint.Color { color: fg })
+        }
+        v.text("lbl", label, ts(mut v, 12.0, ui.FACE_MEDIUM, c_text()))
+        v.space()
+        if !hint.is_empty() {
+            v.text("hint", hint, ts(mut v, 9.5, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+/// Right-click context menu rendered above the whole window at cursor coordinates.
+pub fn draw_stream_overlay(s: AppState, mut v: ui.View<Msg>) {
+    if !s.stream_ctx_open { return }
+    let media = s.stream_ctx_media.clone()
+    if media.id == 0u64 { return }
+    let tone = media_accent(media.clone())
+    let title = media_title(media.clone())
+    let yr = media_year(media.clone())
+    let typ = media_type_label(media.clone())
+    let in_wl = stream_in_watchlist(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
+    let in_pl = stream_in_playlist(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
+    let vp = v.vp()
+    let menu_w = 268.0
+    let est_h = 292.0
+    let max_x = if vp.w - menu_w - 10.0 > 10.0 { vp.w - menu_w - 10.0 } else { 10.0 }
+    let max_y = if vp.h - est_h - 10.0 > 10.0 { vp.h - est_h - 10.0 } else { 10.0 }
+    let mx = s.stream_ctx_x.clamp(10.0, max_x)
+    let my = s.stream_ctx_y.clamp(10.0, max_y)
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("stream_ctx_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.StreamContextClose)
+        let bd_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(5u8, 4u8, 10u8, 0.30)) })
+        v.col("ctx_backdrop", ui.Box { w: .Fill, h: .Fill, style: bd_st }) { mut v =>
+            v.on_click(Msg.StreamContextClose)
+        }
+        v.col("ctx_pos", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("ctx_top", .Fill, .Fixed { pt: my })
+            v.row("ctx_mid", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.spacer("ctx_left", .Fixed { pt: mx }, .Fixed { pt: 1.0 })
+                let top = ui.Color.over_srgb(c_panel(), tone, 0.16)
+                let menu_st = v.style(ui.Style {
+                    overlay: true,
+                    blocks_input: true,
+                    bg: .Some(c_panel()),
+                    gradient: .Some(ui.Gradient { from: top, to: c_panel(), vertical: true, rim_alpha: 0.40 }),
+                    border_w: 1.0,
+                    border: .Some(tone.scale_alpha(0.58)),
+                    radius: 14.0,
+                    pad: ui.Insets.all(7.0),
+                    shadow_blur: 28.0,
+                    shadow_dy: 10.0,
+                    shadow_alpha: 0.55,
+                    animate: true,
+                })
+                v.col("ctx_menu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+                    v.row("ctx_head", ui.Box { h: .Hug, align: .Center, gap: 9.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
+                        stream_poster_box(s, media.poster_path.clone(), 38.0, 57.0, 6.0, "ctx_poster", mut v)
+                        v.col("ctx_head_info", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("ctx_title", truncate(title, 30u64), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                            let meta = if yr.is_empty() { typ.clone() } else { "${typ}  /  ${yr}".clone() }
+                            v.text("ctx_meta", meta, ts(mut v, 10.0, ui.FACE_MEDIUM, tmdb_meta_color(tone)))
+                        }
+                    }
+                    let sep_st = v.style(ui.Style { bg: .Some(c_border()) })
+                    v.rect("ctx_sep1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                    ctx_item(mut v, "ctx_open", "play.circle", c_accent2(), "View details", "".clone(), .StreamOpenDetails(media.clone()))
+                    ctx_item(mut v, "ctx_wl", if in_wl { "checkmark.circle.fill" } else { "star.fill" }, ui.Color.srgb(251u8, 191u8, 36u8, 1.0), if in_wl { "Remove from Watch Later" } else { "Add to Watch Later" }, if in_wl { "Saved" } else { "".clone() }, .StreamMediaWatchlist(media.clone()))
+                    ctx_item(mut v, "ctx_pl", if in_pl { "checkmark.circle.fill" } else { "plus.circle" }, ui.Color.srgb(56u8, 189u8, 248u8, 1.0), if in_pl { "Remove from Playlist" } else { "Add to Playlist" }, if in_pl { "Saved" } else { "".clone() }, .StreamMediaPlaylist(media.clone()))
+                    v.rect("ctx_sep2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                    ctx_item(mut v, "ctx_torrent", "arrow.down.circle", ui.Color.srgb(74u8, 222u8, 128u8, 1.0), "Download torrent", "Torrents".clone(), .StreamMediaTorrents(media.clone()))
+                    ctx_item(mut v, "ctx_copy", "doc.on.doc", ui.Color.srgb(196u8, 181u8, 253u8, 1.0), "Copy title", "".clone(), .StreamCopyTitle(media.clone()))
+                }
+            }
+        }
+    }
+}
+
+fn tmdb_meta_color(tone: ui.Color) -> ui.Color {
+    ui.Color.mix_srgb(tone, c_text(), 0.25)
 }

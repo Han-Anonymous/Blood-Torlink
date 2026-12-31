@@ -37,6 +37,15 @@ The optional Stream workspace is a native Blood reimplementation of StreamBERT's
 
 The Stream workspace uses the public TMDB API with a user-supplied API key, poster/backdrop images from image.tmdb.org, and Wikidata SPARQL (for KinoHub's Kinopoisk ID lookup). Stream playback URLs point to third-party providers and open in the user's default browser. Torlink Desktop does not host or proxy any media and is not affiliated with TMDB or any provider.
 
+## QR Code generator (Nayuki)
+
+- Project: https://github.com/nayuki/QR-Code-generator
+- Author: Project Nayuki
+- License: MIT
+- Vendored files: `native/qrcodegen.c`, `native/qrcodegen.h`
+
+Used to generate the transient QR-pairing image shown in the Streamyfin server card in Settings.
+
 ## Blood
 
 - Project: https://github.com/anomalyco/blood

@@ -1413,6 +1413,12 @@ fn draw_app_system_card(s: AppState, mut v: ui.View<Msg>) {
             action_button(mut v, "cas_prefetch", "arrow.down.circle", "Prefetch now", .Hug, 32.0, 1u64, .PrefetchCacheNow)
             action_button(mut v, "cas_clear", "trash", "Clear cache", .Hug, 32.0, 2u64, .ClearCacheNow)
         }
+        v.row("cas_tray", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_pill(mut v, "cas_tray_pill", if s.config.close_to_tray { "checkmark.circle.fill" } else { "minus.circle" }, if s.config.close_to_tray { "Close to tray enabled" } else { "Close to tray off" }, if s.config.close_to_tray { c_good() } else { c_faint() }, 10.5)
+            v.text("cas_tray_txt", "Tray icon stays in the notification area; right-click it to Open or Quit. When close-to-tray is on, closing the window keeps downloads, seeding and the Streamyfin server running in the background.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+            v.space()
+            action_button(mut v, "cas_tray_btn", if s.config.close_to_tray { "xmark" } else { "checkmark" }, if s.config.close_to_tray { "Disable" } else { "Enable" }, .Hug, 32.0, 1u64, .ToggleCloseToTray)
+        }
     }
 }
 
@@ -1474,6 +1480,17 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
             v.space()
             action_button(mut v, "sy_refresh", "arrow.clockwise", "Refresh", .Hug, 32.0, 1u64, .ServeRefresh)
         }
+        v.row("sy_net_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if s.serve_cfg.allow_lan {
+                icon_pill(mut v, "sy_net_pill", "exclamationmark.triangle.fill", "LAN access allowed", c_warn(), 10.5)
+                v.text("sy_net_txt", "Clients on any local network interface can reach the login page. Use only on trusted networks.".clone(), small_st)
+            } else {
+                icon_pill(mut v, "sy_net_pill", "checkmark.circle.fill", "Tailscale + localhost only", c_good(), 10.5)
+                v.text("sy_net_txt", "Non-Tailscale LAN clients are refused with 403 (hardening). Enable LAN only if you need it.".clone(), small_st)
+            }
+            v.space()
+            action_button(mut v, "sy_net_btn", if s.serve_cfg.allow_lan { "checkmark" } else { "globe" }, if s.serve_cfg.allow_lan { "Tailscale only" } else { "Allow LAN" }, .Hug, 32.0, 1u64, .ServeToggleLan)
+        }
         v.row("sy_url_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             v.text("sy_url_lbl", "Streamyfin server URL", lbl_st)
             let url_st = v.style(ui.Style {
@@ -1492,6 +1509,31 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
         if ts_ok && !magic.is_empty() && magic != url {
             let alt = "MagicDNS address: ${magic}".clone()
             v.text("sy_magic", alt, small_st)
+        }
+        v.row("sy_pair_row", ui.Box { h: .Hug, align: .Start, gap: 14.0 }) { mut v =>
+            if !s.serve_qr_image.is_none() {
+                poster_card(mut v, "sy_qr_card", s.serve_qr_image, 150.0, 150.0, 10.0)
+            } else {
+                let qr_ph = v.style(ui.Style {
+                    bg: .Some(c_field()),
+                    border_w: 1.0,
+                    border: .Some(c_border_hi()),
+                    radius: 10.0,
+                })
+                v.col("sy_qr_placeholder", ui.Box { w: .Fixed { pt: 150.0 }, h: .Fixed { pt: 150.0 }, align: .Center, justify: .Center, style: qr_ph }) { mut v =>
+                    v.text("sy_qr_ph_txt", "Generating QR...".clone(), small_st)
+                }
+            }
+            v.col("sy_pair_info", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                v.text("sy_pair_title", "Scan to pair Streamyfin", ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                v.text("sy_pair_desc", "This QR code contains the current server URL, username and password. Scan it with your phone camera or a QR reader, then add the server in Streamyfin (or use Copy login above).".clone(), desc_st)
+                let qr_hint = "The QR updates automatically when the URL or credentials change; no plaintext credential file is kept on disk.".clone()
+                v.text("sy_pair_path", qr_hint, small_st)
+                v.row("sy_pair_hint_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.system_symbol("sy_pair_ic", "info.circle", 13.0, 11.0, 1u8, ui.IconTint.Color { color: c_faint() })
+                    v.text("sy_pair_hint", "Credentials are DPAPI-protected on disk and password hashes are PBKDF2-HMAC-SHA256 (120k iterations).".clone(), small_st)
+                }
+            }
         }
         v.row("sy_cred_row", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
             v.text("sy_u_lbl", "Username", lbl_st)
@@ -1528,7 +1570,10 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
             icon_pill(mut v, "sy_clients_pill", "play.circle", "${c_good_txt}  ·  ${s.serve_status.known_clients} known", if s.serve_status.active_clients > 0u64 { c_good() } else { c_faint() }, 10.5)
             v.space()
             let hint = if ts_ok && running { "Add the server URL in Streamyfin, then sign in with the credentials above.".clone() } else if running { "Connect this PC to Tailscale to reach the server from your phone.".clone() } else { "Enable the server to accept Streamyfin connections.".clone() }
-            v.text("sy_clients_hint", truncate(hint, 74u64), small_st)
+            v.text("sy_clients_hint", truncate(hint, 62u64), small_st)
+            if s.serve_status.known_clients > 0u64 {
+                action_button(mut v, "sy_revoke_all", "xmark.circle", "Sign out all", .Hug, 28.0, 1u64, .ServeRevokeAll)
+            }
         }
         let client_count = s.serve_status.clients.len()
         if client_count == 0u64 {
@@ -1564,6 +1609,8 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
                     if c.ws { icon_pill(mut v, "sy_client_ws", "bolt.fill", "Live socket", c_accent2(), 9.0) }
                     if c.active { icon_pill(mut v, "sy_client_active", "checkmark.circle.fill", "Active", c_good(), 9.0) }
                     v.text("sy_client_state", state_txt, ts(mut v, 11.0, ui.FACE_MEDIUM, if c.playing { c_accent2() } else { c_col }))
+                    let revoke_key = if c.device_id.is_empty() { c.client.clone() } else { c.device_id.clone() }
+                    action_button(mut v, "sy_client_rev_${i}", "xmark.circle", "Revoke", .Hug, 26.0, 1u64, .ServeRevokeClient(revoke_key))
                 }
             }
             if client_count > shown {

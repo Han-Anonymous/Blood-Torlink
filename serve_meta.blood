@@ -1,0 +1,260 @@
+/// Background metadata + artwork enrichment for the Streamyfin/Jellyfin library.
+/// Reads the server's catalog TSV, matches movies/series on TMDB, downloads poster
+/// and backdrop JPEGs, and writes serve-metadata.tsv that the native server applies.
+namespace torlink
+
+pub struct ServeMetaRow {
+    pub id: str = "",
+    pub title: str = "",
+    pub overview: str = "",
+    pub year: str = "",
+    pub runtime_ticks: str = "",
+    pub rating: str = "",
+    pub genres: str = "",
+    pub poster: str = "",
+    pub backdrop: str = "",
+    pub media_type: str = "",
+    pub tmdb_id: str = "",
+}
+
+fn serve_meta_art_dir(data_dir_path: str) -> str {
+    "${data_dir_path}\\serve-art".clone()
+}
+
+fn serve_meta_tsv_path(data_dir_path: str) -> str {
+    "${data_dir_path}\\serve-metadata.tsv".clone()
+}
+
+fn serve_catalog_tsv_path(data_dir_path: str) -> str {
+    "${data_dir_path}\\serve-catalog.tsv".clone()
+}
+
+fn serve_clean_field(s: str) -> str {
+    s.replace("\r", " ").replace("\n", " ").replace("\t", " ").trim().clone()
+}
+
+fn serve_field_or_empty(s: str, max_bytes: u64) -> str {
+    let c = serve_clean_field(s.clone())
+    if c == "Untitled" { return "".clone() }
+    truncate(c, max_bytes)
+}
+
+fn serve_row_to_line(r: ServeMetaRow) -> str {
+    "${r.id}\t${r.title}\t${r.overview}\t${r.year}\t${r.runtime_ticks}\t${r.rating}\t${r.genres}\t${r.poster}\t${r.backdrop}\t${r.media_type}\t${r.tmdb_id}\n"
+}
+
+fn serve_write_meta_rows(rows: Vec<ServeMetaRow>, data_dir_path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir_path.clone())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let text = ""
+    for r in rows { text.push(serve_row_to_line(r)) }
+    match (try std.sys.write_text(serve_meta_tsv_path(data_dir_path), text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn serve_load_meta_rows(data_dir_path: str) -> Vec<ServeMetaRow> needs { std.sys.Fs } {
+    let rows: Vec<ServeMetaRow> = []
+    let text = match serve_read_text(serve_meta_tsv_path(data_dir_path.clone())) {
+        .Some(t) => t,
+        .None => return rows,
+    }
+    for line in text.lines() {
+        if line.len() < 32u64 { continue }
+        let f = line.split("\t")
+        if f.len() < 9u64 { continue }
+        if f[0u64].len() != 32u64 { continue }
+        let mut_row = ServeMetaRow {}
+        mut_row.id = f[0u64].clone()
+        if f.len() > 1u64 { mut_row.title = f[1u64].clone() }
+        if f.len() > 2u64 { mut_row.overview = f[2u64].clone() }
+        if f.len() > 3u64 { mut_row.year = f[3u64].clone() }
+        if f.len() > 4u64 { mut_row.runtime_ticks = f[4u64].clone() }
+        if f.len() > 5u64 { mut_row.rating = f[5u64].clone() }
+        if f.len() > 6u64 { mut_row.genres = f[6u64].clone() }
+        if f.len() > 7u64 { mut_row.poster = f[7u64].clone() }
+        if f.len() > 8u64 { mut_row.backdrop = f[8u64].clone() }
+        if f.len() > 9u64 { mut_row.media_type = f[9u64].clone() }
+        if f.len() > 10u64 { mut_row.tmdb_id = f[10u64].clone() }
+        rows.push(mut_row)
+    }
+    rows
+}
+
+fn serve_meta_has(rows: Vec<ServeMetaRow>, id: str) -> bool {
+    for r in rows {
+        if r.id == id { return true }
+    }
+    false
+}
+
+fn serve_http_bytes(url: str) -> Result<Vec<u8>, str> needs { http.Client } {
+    let raw_req = http.ClientRequest.get(url)
+    let h1 = match (try raw_req.with_header("User-Agent", USER_AGENT.clone())) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad image request header".clone()),
+    }
+    let req = h1
+        .with_timeout(http.ClientTimeout { total_ms: 20_000u64, connect_ms: 8_000u64, headers_ms: 12_000u64, idle_ms: 15_000u64 })
+        .with_max_response_bytes(8u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 { return .Err("HTTP ${resp.status}") }
+    .Ok(resp.bytes().to_vec())
+}
+
+fn serve_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn serve_download_art(url: str, path: str, art_dir: str) -> bool needs { http.Client, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(art_dir)) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    if serve_file_exists(path.clone()) { return true }
+    match serve_http_bytes(url) {
+        .Ok(bytes) => {
+            if bytes.is_empty() { return false }
+            match (try std.sys.Fs.write(path, bytes)) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+fn serve_tmdb_search_one(media_type: str, name: str, year: u64, key: str, lang: str, meta_dir: str) -> Option<StreamMedia> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let q = url_encode(name.clone())
+    let base = if media_type == "tv" {
+        "/search/tv?query=${q}&include_adult=false".clone()
+    } else {
+        "/search/movie?query=${q}&include_adult=false".clone()
+    }
+    let with_year = if year > 0u64 {
+        if media_type == "tv" { "${base}&first_air_date_year=${year}".clone() } else { "${base}&year=${year}".clone() }
+    } else { base.clone() }
+    let paths: Vec<str> = [with_year.clone()]
+    if year > 0u64 && with_year != base { paths.push(base.clone()) }
+    for path in paths {
+        match tmdb_get<TmdbPage>(path, key.clone(), lang.clone(), meta_dir.clone()) {
+            .Ok(page) => {
+                for it in page.results {
+                    if it.id > 0u64 {
+                        let m = it.clone()
+                        if m.media_type.is_empty() { m.media_type = media_type.clone() }
+                        return .Some(m)
+                    }
+                }
+            }
+            .Err(_) => (),
+        }
+    }
+    .None
+}
+
+fn serve_year_of(date: str, fallback: str) -> str {
+    if date.len() >= 4u64 {
+        let y = date[0u64..4u64].clone()
+        if parse_u64_loose(y.clone()) >= 1800u64 { return y }
+    }
+    fallback.clone()
+}
+
+fn serve_details_for(media: StreamMedia, key: str, lang: str, meta_dir: str) -> Result<StreamDetails, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let kind = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+    let d: StreamDetails = tmdb_get<StreamDetails>("/${kind}/${media.id}", key, lang, meta_dir)?
+    .Ok(d)
+}
+
+pub fn serve_enrich_metadata(key: str, lang: str, meta_dir: str, data_dir_path: str) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if key.is_empty() { return 0u64 }
+    let catalog = match serve_read_text(serve_catalog_tsv_path(data_dir_path.clone())) {
+        .Some(t) => t,
+        .None => return 0u64,
+    }
+    let rows = serve_load_meta_rows(data_dir_path.clone())
+    let art_dir = serve_meta_art_dir(data_dir_path.clone())
+    let max_new = 12u64
+    let added = 0u64
+    for line in catalog.lines() {
+        if added >= max_new { break }
+        let f = line.split("\t")
+        if f.len() < 4u64 { continue }
+        let kind = f[0u64].clone()
+        let id = f[1u64].clone()
+        let name = serve_clean_field(f[2u64].clone())
+        let cat_year = parse_u64_loose(f[3u64].clone())
+        if id.len() != 32u64 || name.is_empty() { continue }
+        let media_type = if kind == "series" { "tv".clone() } else { "movie".clone() }
+        if serve_meta_has(rows, id.clone()) { continue }
+        let row = ServeMetaRow {}
+        row.id = id.clone()
+        row.title = serve_clean_field(name.clone())
+        row.media_type = media_type.clone()
+        row.year = if cat_year > 0u64 { "${cat_year}" } else { "".clone() }
+        match serve_tmdb_search_one(media_type.clone(), name.clone(), cat_year, key.clone(), lang.clone(), meta_dir.clone()) {
+            .Some(found) => {
+                let tmdb_id = found.id
+                row.tmdb_id = "${tmdb_id}"
+                match serve_details_for(found, key.clone(), lang.clone(), meta_dir.clone()) {
+                    .Ok(d) => {
+                        let t = if !d.title.is_empty() { d.title.clone() } else if !d.name.is_empty() { d.name.clone() } else { name.clone() }
+                        let ts = serve_clean_field(t.clone())
+                        if !ts.is_empty() { row.title = truncate(ts, 120u64) }
+                        let ov = serve_field_or_empty(d.overview.clone(), 480u64)
+                        row.overview = ov
+                        let date = if !d.release_date.is_empty() { d.release_date.clone() } else { d.first_air_date.clone() }
+                        row.year = serve_year_of(date, row.year.clone())
+                        let mins = if d.runtime > 0u64 { d.runtime } else if d.episode_run_time.len() > 0u64 { d.episode_run_time[0u64] } else { 0u64 }
+                        if mins > 0u64 {
+                            let ticks = mins * 60u64 * 10_000_000u64
+                            row.runtime_ticks = "${ticks}"
+                        }
+                        if d.vote_average > 0.0 { row.rating = format_score(d.vote_average) }
+                        let genres = ""
+                        for i in 0..d.genres.len() {
+                            if i >= 6u64 { break }
+                            let gn = serve_clean_field(d.genres[i].name.clone()).replace("|", " ")
+                            if gn.is_empty() { continue }
+                            if !genres.is_empty() { genres.push("|") }
+                            genres.push(gn)
+                        }
+                        row.genres = genres
+                        if !d.poster_path.is_empty() {
+                            let pp = "${art_dir}\\${id}_p.jpg".clone()
+                            let url = "${TMDB_IMG_BASE}/w500${d.poster_path}".clone()
+                            if serve_download_art(url, pp.clone(), art_dir.clone()) { row.poster = pp }
+                        }
+                        if !d.backdrop_path.is_empty() {
+                            let bp = "${art_dir}\\${id}_b.jpg".clone()
+                            let url = "${TMDB_IMG_BASE}/w780${d.backdrop_path}".clone()
+                            if serve_download_art(url, bp.clone(), art_dir.clone()) { row.backdrop = bp }
+                        }
+                    }
+                    .Err(_) => (),
+                }
+            }
+            .None => (),
+        }
+        rows.push(row)
+        let _ = serve_write_meta_rows(rows.clone(), data_dir_path.clone())
+        added += 1u64
+    }
+    added
+}
+
+test "serve metadata row line round-trip splitting" {
+    let r = ServeMetaRow { id: "0123456789abcdef0123456789abcdef".clone(), title: "Movie".clone(), media_type: "movie".clone() }
+    let line = serve_row_to_line(r)
+    let f = line.trim().split("\t")
+    assert f.len() >= 9u64 && f[0u64].len() == 32u64 && f[1u64] == "Movie"
+}

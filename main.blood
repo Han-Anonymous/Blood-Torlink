@@ -131,7 +131,7 @@ fn queue_download(mut s: AppState, id: str, name: str, magnet: str, source: str,
     true
 }
 
-fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys } {
     match ev {
         AppEvent.SourceDone { generation, idx, source_id: _, label: _, tag: _, groups: _, reports_health: _, results, error } => {
             if generation != s.search_gen { return }
@@ -183,7 +183,18 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
             if !message.is_empty() { s.engine_message = message.clone() }
             if updates.len() > 0u64 {
                 for u in updates {
+                    let was_done = u.kind == 0u64 && (u.phase == 3u64 || u.phase == 6u64)
+                    let done_name = ""
+                    if was_done {
+                        match find_download_index(s, u.id.clone()) {
+                            .Some(i) => { done_name = s.downloads[i].name.clone() },
+                            .None => (),
+                        }
+                    }
                     apply_update(mut s, u)
+                    if was_done && !done_name.is_empty() {
+                        let _ = notify_user("Download complete", truncate(clean_text(done_name.clone()), 90u64))
+                    }
                 }
                 recompute_seed_totals(mut s)
                 persist_state(s)
@@ -360,6 +371,7 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 s.update_stage_dir = stage_dir
                 s.update_download_error = "".clone()
                 set_notice(mut s, "Update v${version} ready - installs automatically when Torlink closes.", 2u64)
+                let _ = notify_user("Update ready", "Torlink v${version} will install automatically the next time it closes.")
             } else {
                 s.update_ready = false
                 s.update_ready_version = "".clone()
@@ -481,6 +493,10 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 s.stream_episode_error = if error.is_empty() { "Could not load episodes".clone() } else { error.clone() }
             }
         }
+        AppEvent.ServeMetaDone { ok: _, count: _ } => {
+            s.serve_meta_busy = false
+            s.serve_last_tick = 0u64
+        }
     }
 }
 
@@ -514,15 +530,29 @@ fn schedule_thumbs(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
 }
 
 fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
-    if s.retired_images.is_empty() && s.thumb_uploads.is_empty() && s.retired_stream_imgs.is_empty() && s.stream_img_uploads.is_empty() { return }
+    if s.retired_images.is_empty() && s.thumb_uploads.is_empty() && s.retired_stream_imgs.is_empty() && s.stream_img_uploads.is_empty() && !s.serve_qr_pending { return }
     let retired: Vec<ui.ImageId> = std.mem.replace<Vec<ui.ImageId>>(mut s.retired_images, [])
     let uploads: Vec<ThumbUpload> = std.mem.replace<Vec<ThumbUpload>>(mut s.thumb_uploads, [])
     let retired_stream: Vec<ui.ImageId> = std.mem.replace<Vec<ui.ImageId>>(mut s.retired_stream_imgs, [])
     let stream_uploads: Vec<StreamImageUpload> = std.mem.replace<Vec<StreamImageUpload>>(mut s.stream_img_uploads, [])
+    let qr_pending = s.serve_qr_pending
+    let qr_pixels: Vec<u8> = if qr_pending { std.mem.replace<Vec<u8>>(mut s.serve_qr_pixels, []) } else { [] }
+    let qr_w = s.serve_qr_w
+    let qr_h = s.serve_qr_h
+    if qr_pending { s.serve_qr_pending = false }
     let changed = false
     let _ = r.with_window(ui.app.MAIN, |mut sh| {
         for id in retired { sh.release_image(id) }
         for id in retired_stream { sh.release_image(id) }
+        if qr_pending && !qr_pixels.is_empty() {
+            let qr_id = sh.upload_image(qr_pixels.view_of(), qr_w, qr_h)
+            if !qr_id.is_none() {
+                let old_qr = s.serve_qr_image
+                if !old_qr.is_none() { sh.release_image(old_qr) }
+                s.serve_qr_image = qr_id
+                changed = true
+            }
+        }
         for up in uploads {
             let img_id = sh.upload_image(up.pixels.view_of(), up.w, up.h)
             if !img_id.is_none() {
@@ -634,7 +664,7 @@ fn keep_history_without(list: Vec<HistoryItem>, id: str) -> Vec<HistoryItem> {
     kept
 }
 
-fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys } {
     loop {
         match evt_ch.try_recv() {
             .Ok(ev) => apply_event(mut s, ev),
@@ -680,7 +710,7 @@ fn begin_stream_browse(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, k
     }
 }
 
-fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs, WebPlayer } {
+fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs, WebPlayer, SecretSys } {
     stop_stream_player(mut s)
     s.stream_ctx_open = false
     let q = raw.trim().clone()
@@ -789,11 +819,63 @@ fn serve_display_url(s: AppState) -> str {
     serve_local_url(s.serve_cfg.port)
 }
 
-fn serve_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys } {
+fn serve_qr_payload(s: AppState) -> str {
+    let url = serve_display_url(s)
+    "Streamyfin server\nURL: ${url}\nUsername: ${s.serve_cfg.username}\nPassword: ${s.serve_cfg.password}".clone()
+}
+
+fn serve_sync_qr(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    let content = serve_qr_payload(s)
+    if content == s.serve_qr_content && !s.serve_qr_image.is_none() { return }
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    let path = serve_qr_path()
+    let tb: Vec<u8> = std.bytes.of_str(content.clone())
+    let pb: Vec<u8> = std.bytes.of_str(path.clone())
+    if ServeSys.qr_png(tb.view_of(), pb.view_of()) != 1 { return }
+    match serve_read_bytes(path.clone()) {
+        .Some(bytes) => {
+            match (try std.sys.Fs.remove(path)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            match (try image.decode(bytes.view_of(), image.Caps.default())) {
+                .Ok(img) => {
+                    s.serve_qr_pixels = img.pixels.clone()
+                    s.serve_qr_w = img.w.to_u64()
+                    s.serve_qr_h = img.h.to_u64()
+                    s.serve_qr_pending = true
+                    s.serve_qr_content = content
+                },
+                .Err(_) => (),
+            }
+        }
+        .None => {
+            match (try std.sys.Fs.remove(path)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        },
+    }
+}
+
+fn serve_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys, AppSys } {
     if s.serve_last_tick == 0u64 || s.ticks - s.serve_last_tick >= 10u64 {
         s.serve_last_tick = s.ticks
         s.serve_status = load_serve_status()
         s.serve_autostart = serve_autostart_enabled()
+    }
+    if !s.tray_ready && (s.tray_tick == 0u64 || s.ticks - s.tray_tick >= 20u64) {
+        s.tray_tick = s.ticks
+        let on: i32 = if s.config.close_to_tray { 1i32 } else { 0i32 }
+        if AppSys.tray_configure(on) == 1 { s.tray_ready = true }
+    }
+    if s.serve_notify_pending && s.serve_status.running {
+        s.serve_notify_pending = false
+        let url = serve_display_url(s)
+        let _ = notify_user("Streamyfin server running", "Connect Streamyfin to ${url} using the credentials in Torlink Settings.")
     }
     if s.serve_relaunch_at > 0u64 && s.ticks >= s.serve_relaunch_at {
         if !s.serve_status.running {
@@ -807,9 +889,12 @@ fn serve_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys } {
         s.serve_ts_tick = s.ticks
         s.tailscale = refresh_tailscale()
     }
+    if s.screen == CAT_SETTINGS || s.serve_qr_content.is_empty() {
+        serve_sync_qr(mut s)
+    }
 }
 
-fn serve_save_inputs(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys } {
+fn serve_save_inputs(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys, SecretSys } {
     let u = s.serve_user_input.trim().clone()
     let p = s.serve_pass_input.trim().clone()
     let port = parse_u64_loose(s.serve_port_input.trim().clone())
@@ -831,7 +916,11 @@ fn serve_save_inputs(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys 
     let old_port = s.serve_cfg.port
     let creds_changed = s.serve_cfg.username != u || s.serve_cfg.password != p
     s.serve_cfg.username = u
-    s.serve_cfg.password = p
+    if creds_changed || s.serve_cfg.password_hash.is_empty() || s.serve_cfg.password_salt.is_empty() || s.serve_cfg.password_protected.is_empty() {
+        serve_set_password(mut s.serve_cfg, p.clone())
+    } else {
+        s.serve_cfg.password = p.clone()
+    }
     s.serve_cfg.port = port
     s.serve_cfg.media_dir = s.config.download_dir.clone()
     let _ = save_serve_cfg(s.serve_cfg.clone())
@@ -863,7 +952,7 @@ fn handle_msg(
     upd_sink: std.sync.Sink<UpdateReq>,
     stream_sink: std.sync.Sink<StreamReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, AppSys, ServeSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, AppSys, ServeSys, SecretSys } {
     match move msg {
         Msg.Tick => {
             s.ticks += 1u64
@@ -871,6 +960,17 @@ fn handle_msg(
             drain_events(mut s, evt_ch)
             schedule_thumbs(mut s, thumb_sink)
             serve_tick(mut s)
+            if s.serve_cfg.enabled && !s.stream_data.api_key.is_empty() && !s.serve_meta_busy
+                && (s.serve_meta_tick == 0u64 || s.ticks - s.serve_meta_tick >= 150u64) {
+                let sent_meta = stream_sink.try_send(StreamReq.EnrichServe {
+                    key: s.stream_data.api_key.clone(),
+                    lang: s.stream_data.lang.clone(),
+                })
+                if sent_meta is .Ok(_) {
+                    s.serve_meta_busy = true
+                    s.serve_meta_tick = s.ticks
+                }
+            }
             if s.stream_home_pending && !s.stream_loading && !s.stream_data.api_key.is_empty() {
                 s.stream_home_pending = false
                 begin_stream_home(mut s, stream_sink)
@@ -1792,12 +1892,14 @@ fn handle_msg(
                 set_notice(mut s, "Streamyfin server disabled.", 0u64)
             } else {
                 s.serve_cfg.enabled = true
+                s.serve_meta_tick = 0u64
                 s.serve_cfg.media_dir = s.config.download_dir.clone()
                 let _ = save_serve_cfg(s.serve_cfg.clone())
                 let _ = serve_set_autostart(true)
                 s.serve_autostart = true
                 s.serve_relaunch_at = 0u64
                 if ServeSys.launch_serve() == 1 {
+                    s.serve_notify_pending = true
                     s.serve_msg = "Streamyfin server started - connect from Streamyfin with the URL below.".clone()
                     s.serve_msg_ok = true
                     set_notice(mut s, "Streamyfin server starting in the background...", 2u64)
@@ -1839,7 +1941,7 @@ fn handle_msg(
             serve_save_inputs(mut s)
         }
         Msg.ServeGeneratePassword => {
-            let p = serve_random_hex(12u64)
+            let p = secret_random_hex(12u64)
             s.serve_pass_input = p
             serve_save_inputs(mut s)
             if s.serve_msg_ok { s.serve_msg = "New password generated and saved.".clone() }
@@ -1868,6 +1970,53 @@ fn handle_msg(
             s.serve_msg = "Status refreshed.".clone()
             s.serve_msg_ok = true
         }
+        Msg.ServeToggleLan => {
+            s.serve_cfg.allow_lan = !s.serve_cfg.allow_lan
+            let _ = save_serve_cfg(s.serve_cfg.clone())
+            if s.serve_cfg.allow_lan {
+                s.serve_msg = "LAN access enabled - any device on your network can reach the login page.".clone()
+            } else {
+                s.serve_msg = "Tailscale-only access: only localhost and Tailscale 100.x clients are accepted.".clone()
+            }
+            s.serve_msg_ok = true
+        }
+        Msg.ServeRevokeClient(key) => {
+            if serve_revoke_client(key.clone()) {
+                s.serve_msg = "Client revoked - its session will be signed out now.".clone()
+                s.serve_msg_ok = true
+                s.serve_last_tick = 0u64
+                set_notice(mut s, "Revoked Streamyfin client session.", 1u64)
+            } else {
+                s.serve_msg = "Could not revoke that client.".clone()
+                s.serve_msg_ok = false
+            }
+        }
+        Msg.ServeRevokeAll => {
+            if serve_revoke_all() {
+                s.serve_msg = "All Streamyfin clients have been signed out.".clone()
+                s.serve_msg_ok = true
+                s.serve_last_tick = 0u64
+                set_notice(mut s, "Signed out all Streamyfin clients.", 1u64)
+            } else {
+                s.serve_msg = "Could not sign out clients.".clone()
+                s.serve_msg_ok = false
+            }
+        }
+        Msg.ToggleCloseToTray => {
+            s.config.close_to_tray = !s.config.close_to_tray
+            let saved = save_config(s.config.clone())
+            let on: i32 = if s.config.close_to_tray { 1i32 } else { 0i32 }
+            let _ = AppSys.tray_configure(on)
+            if saved {
+                if s.config.close_to_tray {
+                    set_notice(mut s, "Close to tray enabled - closing hides Torlink; right-click the tray icon to Quit.", 1u64)
+                } else {
+                    set_notice(mut s, "Close to tray disabled - closing Torlink exits the app.", 1u64)
+                }
+            } else {
+                set_notice(mut s, "Could not save close-to-tray setting.", 3u64)
+            }
+        }
     }
 }
 
@@ -1882,6 +2031,7 @@ pub fn main() -> u8 {
         WebPlayer,
         AppSys,
         ServeSys,
+        SecretSys,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
@@ -1895,6 +2045,7 @@ pub fn main() -> u8 {
             let force = args.len() >= 2u64 && (args[1u64] == "--force" || args[1u64] == "-f")
             return prefetch_mode(force)
         }
+        if AppSys.claim_single_instance() == 0 { return 0 }
         let exe_path = if args.len() > 0u64 { args[0u64].clone() } else { "".clone() }
         let exe_dir = exe_dir_of(exe_path)
         let state = new_state()
@@ -1915,10 +2066,13 @@ pub fn main() -> u8 {
         state.serve_status = load_serve_status()
         state.serve_autostart = serve_autostart_enabled()
         state.tailscale = refresh_tailscale()
+        let tray_on: i32 = if state.config.close_to_tray { 1i32 } else { 0i32 }
+        state.tray_ready = AppSys.tray_configure(tray_on) == 1
         if state.serve_cfg.enabled { let _ = ServeSys.launch_serve() }
         let dl_dir = state.config.download_dir.clone()
         let image_cache_dir_path = image_cache_dir()
         let meta_cache_dir_path = meta_cache_dir()
+        let data_dir_path = data_dir()
         match (try std.sys.Fs.make_dir_all(dl_dir.clone())) {
             .Ok(_) => (),
             .Err(_) => (),
@@ -1960,7 +2114,7 @@ pub fn main() -> u8 {
             }
             let stream_task = fork {
                 let ws = evt_sink.share()
-                stream_worker(str_ch, ws, meta_cache_dir_path.clone())
+                stream_worker(str_ch, ws, meta_cache_dir_path.clone(), data_dir_path.clone())
                 0u8
             }
 

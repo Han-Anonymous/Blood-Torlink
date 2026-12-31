@@ -13,6 +13,7 @@ pub struct Config {
     pub download_dir: str = "",
     pub trackers: Vec<str> = [],
     pub indexers: Vec<IndexerCfg> = [],
+    pub close_to_tray: bool = false,
 }
 
 pub fn local_app_data() -> str needs { std.sys.Env } {
@@ -134,6 +135,13 @@ fn cfg_read_indexers(c: std.json.Cursor) -> Vec<IndexerCfg> {
     out
 }
 
+fn cfg_read_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    match (try c.bool_or(key, fallback)) {
+        .Ok(v) => v,
+        .Err(_) => fallback,
+    }
+}
+
 fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
         .Some(std.sys.Fs.read_text(path)?)
@@ -161,6 +169,7 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
         download_dir,
         trackers: cfg_read_str_array(root, "trackers"),
         indexers: cfg_read_indexers(root),
+        close_to_tray: cfg_read_bool(root, "closeToTray", false),
     }
 }
 
@@ -182,6 +191,7 @@ pub fn config_to_json(cfg: Config) -> str {
         out.push("]}")
     }
     out.push("]}")
+    out.push(",\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }}}")
     out
 }
 
@@ -252,6 +262,15 @@ pub extern service AppSys {
     fn launch_prefetch(force: i32) -> i32 = "torlink_launch_prefetch"
     fn clear_cache() -> i32 = "torlink_clear_cache"
     fn clear_tmdb_cache() -> i32 = "torlink_clear_tmdb_cache"
+    fn claim_single_instance() -> i32 = "torlink_claim_single_instance"
+    fn tray_configure(on: i32) -> i32 = "torlink_tray_configure"
+    fn notify(title: [u8], body: [u8]) -> i32 = "torlink_notify"
+}
+
+pub fn notify_user(title: str, body: str) -> bool needs { AppSys } {
+    let tb: Vec<u8> = std.bytes.of_str(title)
+    let bb: Vec<u8> = std.bytes.of_str(body)
+    AppSys.notify(tb.view_of(), bb.view_of()) == 1
 }
 
 pub fn cache_dir() -> str needs { std.sys.Env } {

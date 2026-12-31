@@ -109,6 +109,10 @@ pub enum Msg {
     ServeCopyUrl,
     ServeCopyLogin,
     ServeRefresh,
+    ServeToggleLan,
+    ServeRevokeClient(str),
+    ServeRevokeAll,
+    ToggleCloseToTray,
 }
 
 pub struct ThumbEntry {
@@ -259,6 +263,17 @@ pub struct AppState {
     pub serve_ts_tick: u64 = 0u64,
     pub serve_last_launch_tick: u64 = 0u64,
     pub serve_relaunch_at: u64 = 0u64,
+    pub serve_qr_image: ui.ImageId = ui.ImageId.none(),
+    pub serve_qr_content: str = "",
+    pub serve_qr_pixels: Vec<u8> = [],
+    pub serve_qr_w: u64 = 0u64,
+    pub serve_qr_h: u64 = 0u64,
+    pub serve_qr_pending: bool = false,
+    pub serve_meta_busy: bool = false,
+    pub serve_meta_tick: u64 = 0u64,
+    pub serve_notify_pending: bool = false,
+    pub tray_ready: bool = false,
+    pub tray_tick: u64 = 0u64,
     pub webview_ready: bool = false,
     pub player_active: bool = false,
     pub player_embedded: bool = false,
@@ -342,7 +357,7 @@ pub fn parse_trackers(raw: str) -> Vec<str> {
     out
 }
 
-pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
+pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs, SecretSys } {
     let cfg = load_config()
     let downloads = load_downloads()
     let history = load_history()

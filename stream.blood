@@ -213,6 +213,7 @@ pub struct StreamHistory {
 @derive(std.Json)
 pub struct StreamData {
     pub api_key: str = "",
+    pub api_key_protected: str = "",
     pub lang: str = "en-US",
     pub source: str = "vidrift",
     pub watchlist: Vec<StreamMedia> = [],
@@ -550,23 +551,52 @@ fn stream_write_result(path: str, text: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-pub fn load_stream_data() -> StreamData needs { std.sys.Env, std.sys.Fs } {
+pub fn load_stream_data() -> StreamData needs { std.sys.Env, std.sys.Fs, SecretSys } {
     let text = match stream_read_opt(stream_store_path()) {
         .Some(t) => t,
         .None => return StreamData {},
     }
-    match (try std.json.decode<StreamData>(text)) {
-        .Ok(d) => d,
-        .Err(_) => StreamData {},
+    let d = match (try std.json.decode<StreamData>(text)) {
+        .Ok(v) => v,
+        .Err(_) => return StreamData {},
     }
+    if d.api_key.is_empty() && !d.api_key_protected.is_empty() {
+        d.api_key = secret_unprotect_hex(d.api_key_protected.clone())
+    } else if !d.api_key.is_empty() && d.api_key_protected.is_empty() {
+        // Migrate legacy plaintext TMDB keys to DPAPI-protected storage.
+        let prot = secret_protect_hex(d.api_key.clone())
+        if !prot.is_empty() {
+            let copy = d.clone()
+            copy.api_key = "".clone()
+            copy.api_key_protected = prot
+            match (try std.sys.Fs.make_dir_all(data_dir())) {
+                .Ok(_) => {
+                    let enc = std.json.encode<StreamData>(copy)
+                    let _ = stream_write_result(stream_store_path(), enc)
+                }
+                .Err(_) => (),
+            }
+        }
+    }
+    d
 }
 
-pub fn save_stream_data(data: StreamData) -> bool needs { std.sys.Env, std.sys.Fs } {
+pub fn save_stream_data(data: StreamData) -> bool needs { std.sys.Env, std.sys.Fs, SecretSys } {
     match (try std.sys.Fs.make_dir_all(data_dir())) {
         .Ok(_) => (),
         .Err(_) => return false,
     }
-    let text = std.json.encode<StreamData>(data)
+    let copy = data.clone()
+    if !data.api_key.is_empty() {
+        let prot = secret_protect_hex(data.api_key.clone())
+        if !prot.is_empty() {
+            copy.api_key = "".clone()
+            copy.api_key_protected = prot
+        }
+    } else {
+        copy.api_key_protected = "".clone()
+    }
+    let text = std.json.encode<StreamData>(copy)
     stream_write_result(stream_store_path(), text)
 }
 
@@ -1068,10 +1098,11 @@ pub enum StreamReq {
     Search { key: str, lang: str, query: str },
     LoadDetails { key: str, lang: str, media: StreamMedia },
     LoadSeason { key: str, lang: str, tv_id: u64, season: u64 },
+    EnrichServe { key: str, lang: str },
     Shutdown,
 }
 
-pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink<AppEvent>, meta_dir: str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink<AppEvent>, meta_dir: str, data_dir_path: str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
     defer std.sync.Sink.release(move evts)
     let running = true
     while running {
@@ -1137,6 +1168,10 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
                     .Ok(episodes) => { let _ = evts.send(AppEvent.StreamSeasonLoaded { ok: true, tv_id, season, episodes, error: "".clone() }) }
                     .Err(error) => { let _ = evts.send(AppEvent.StreamSeasonLoaded { ok: false, tv_id, season, episodes: [], error }) }
                 }
+            }
+            StreamReq.EnrichServe { key, lang } => {
+                let count = serve_enrich_metadata(key, lang, meta_dir.clone(), data_dir_path.clone())
+                let _ = evts.send(AppEvent.ServeMetaDone { ok: true, count })
             }
         }
     }

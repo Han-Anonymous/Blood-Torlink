@@ -41,3 +41,48 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified baseline on isolated profile: DPAPI migration, PBKDF2 login, TMDB metadata + artwork, subtitle streams, QR UI, allow-LAN toggle, revoke UI, rate limit, tray/single-instance.
 - Verification baseline after final changes: `blood check`, `blood test` (26/26), `blood lint` (0 findings), `scripts/build.ps1` -> v0.8.0.
 - Release version: **0.8.0**.
+
+---
+
+# v0.9.0 - Personal Media Center upgrade (new 5 milestones)
+
+### 1. Local Library + Theater Player
+- [x] Native `torlink_local_library_scan` export writing `serve-library.tsv` + `serve-library-subs.tsv` (full metadata, path, container, subtitles)
+- [x] Local Library view in Stream workspace with TMDB metadata, real/generated artwork, rating/year/genres, progress bar/resume, watched state, filter/search
+- [x] WebView2 local HTML player (`torlink_wv_open_html`) using virtual-host mapped folder + `<video>` controls, autoplay, resume seek, sidecar subtitle tracks (SRT->VTT data URLs)
+- [x] Local playback progress saved to shared `serve-state.tsv` (and server control file `state` command when server running), marks played at 90%, periodic autosave
+- [x] Local library auto-refresh (streaming workspace) + Rescan button + Organize button
+- [x] `--library-scan` / `--library-organize` headless CLI modes for verification
+
+### 2. Unified search + shared metadata/progress
+- [x] Stream search shows matching local library items ("In your library") alongside TMDB results; local-only search works without a TMDB key; clicking plays local file
+- [x] Local library uses same TMDB metadata/artwork/subtitles/progress as Streamyfin server (enrichment now runs whenever TMDB key exists)
+- [x] Settings search filter (searchable settings) + quick "Local Library" shortcut in Settings header and sidebar
+
+### 3. Download organizer + auto-subtitles + streaming optimizations
+- [x] Native hardlink organizer: scan download folder, hardlink video files + sidecars into `%LOCALAPPDATA%\torlink\library\Movies|TV Shows/...` preserving seeding; C server scans library dir first and dedupes by NTFS file ID (verified hardlinks + dedupe)
+- [x] Organizer triggered on download completion and via Local Library Rescan / Organize / Settings button; parses Movie (Year) and Show SxxEyy names
+- [x] Automatic skip of sample/trailer/extras/featurettes/bonus in organizer and scanner
+- [x] Sequential/preferred piece download option: Settings toggle `sequentialDownload`; aria2 addUri passes `bt-prioritize-piece: "head,tail"` when enabled (default on)
+- [x] Auto-subtitles: optional OpenSubtitles REST API key setting (DPAPI-protected in stream.json) + best-effort English SRT fetch on Local Library scan into organized sidecar path (worker POST /download, rescan exposes it to server + player)
+
+### 4. Subtitles/audio tracks + optional FFmpeg remux/transcode
+- [x] Local player exposes all discovered sidecar SRT/VTT subtitle tracks in `<video>` controls (ASS/SSA skipped with fallback note)
+- [x] Native FFmpeg detection (tools\ffmpeg.exe / exe dir / PATH) + Settings status
+- [x] Async FFmpeg remux (`-c:v copy -c:a aac -movflags +faststart` -> cache MP4) for MKV/AVI/TS/MOV/WMV/FLV local playback; progress notice; auto-play when ready; fallback message when FFmpeg missing; failure marker/timeout handling
+- [x] Streamyfin MediaStreams continue to expose sidecar subtitles; remuxed path used by desktop local player
+
+### 5. UI polish
+- [x] Searchable Settings field filtering cards/rows
+- [x] Shared-element-style transitions: fade/spring cards in Local Library and search (fade_enter + enter_dy on cards)
+- [x] Command palette / quick actions overlay (navigation + local library quick play + rescan + settings)
+- [x] Keyboard shortcuts: Ctrl+K palette, Esc closes palette/context overlays
+- [x] Design consistent with existing colorful icon tiles/pills
+
+## v0.9.0 implementation notes
+- New Blood file: `local_library.blood` (TSV model, shared progress writer, SRT->VTT, local player HTML, sidecar target, filter helpers, tests).
+- New native exports: `torlink_local_library_scan`, `torlink_organize_library` in `native/torlink_serve.c`; `torlink_wv_open_html` (+ virtual host mapping) in `native/torlink_webview.c`; `torlink_ffmpeg_available`, `torlink_ffmpeg_remux` in `native/torlink_win_ext.c`.
+- New config fields: `stream.json` (`os_api_key_protected`), `config.json` (`sequentialDownload`), `serve.json` (`library_dir` default `%LOCALAPPDATA%\torlink\library`).
+- Verified organizer/scan on isolated profile: hardlinks created with expected Movies/TV Shows paths, sample/trailer skipped, sidecar hardlinked, library TSV/subs TSV point to organized library paths, dedupe prefers library copy, original download remains hardlinked for seeding.
+- Verification baseline after final changes: `blood check`, `blood test` (27/27), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.9.0**.

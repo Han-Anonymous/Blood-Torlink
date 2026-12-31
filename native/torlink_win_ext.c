@@ -287,3 +287,88 @@ __declspec(dllexport) int32_t torlink_notify(const uint8_t *title, size_t title_
     }
     return Shell_NotifyIconW(NIM_MODIFY, &nid) ? 1 : 0;
 }
+
+/* ---------------- optional FFmpeg remux helper ---------------- */
+
+static int find_ffmpeg_w(wchar_t *out, size_t cap) {
+    wchar_t exe[4096];
+    DWORD n = GetModuleFileNameW(NULL, exe, 4096);
+    if (n > 0 && n < 4096) {
+        wchar_t *slash = wcsrchr(exe, L'\\');
+        if (slash) *slash = 0;
+        wchar_t cand[4200];
+        swprintf(cand, 4200, L"%ls\\tools\\ffmpeg.exe", exe);
+        if (GetFileAttributesW(cand) != INVALID_FILE_ATTRIBUTES) { wcsncpy(out, cand, cap - 1); out[cap - 1] = 0; return 1; }
+        swprintf(cand, 4200, L"%ls\\ffmpeg.exe", exe);
+        if (GetFileAttributesW(cand) != INVALID_FILE_ATTRIBUTES) { wcsncpy(out, cand, cap - 1); out[cap - 1] = 0; return 1; }
+    }
+    if (SearchPathW(NULL, L"ffmpeg.exe", NULL, (DWORD)cap, out, NULL) > 0) return 1;
+    return 0;
+}
+
+__declspec(dllexport) int32_t torlink_ffmpeg_available(void) {
+    wchar_t f[4096];
+    return find_ffmpeg_w(f, 4096) ? 1 : 0;
+}
+
+typedef struct RemuxJob {
+    wchar_t ffmpeg[4096];
+    wchar_t input[2048];
+    wchar_t output[2048];
+} RemuxJob;
+
+static DWORD WINAPI remux_thread_proc(LPVOID arg) {
+    RemuxJob *job = (RemuxJob *)arg;
+    wchar_t temp[2200], failed[2200], cmd[9000];
+    swprintf(temp, 2200, L"%ls.part.mp4", job->output);
+    swprintf(failed, 2200, L"%ls.failed", job->output);
+    DeleteFileW(failed);
+    DeleteFileW(temp);
+    swprintf(cmd, 9000,
+             L"\"%ls\" -y -hide_banner -loglevel error -i \"%ls\" -map 0:v:0? -map 0:a:0? -c:v copy -c:a aac -b:a 192k -movflags +faststart \"%ls\"",
+             job->ffmpeg, job->input, temp);
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    int ok = 0;
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (code == 0 && GetFileAttributesW(temp) != INVALID_FILE_ATTRIBUTES) {
+            if (MoveFileExW(temp, job->output, MOVEFILE_REPLACE_EXISTING)) ok = 1;
+        }
+        if (!ok) DeleteFileW(temp);
+    }
+    if (!ok) {
+        HANDLE h = CreateFileW(failed, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    free(job);
+    return 0;
+}
+
+__declspec(dllexport) int32_t torlink_ffmpeg_remux(const uint8_t *input, size_t input_len,
+                                                    const uint8_t *output, size_t output_len) {
+    if (!input || input_len == 0 || !output || output_len == 0) return 0;
+    if (input_len > 1800 || output_len > 1800) return 0;
+    wchar_t win[2048], wout[2048];
+    int n1 = MultiByteToWideChar(CP_UTF8, 0, (const char *)input, (int)input_len, win, 2047);
+    int n2 = MultiByteToWideChar(CP_UTF8, 0, (const char *)output, (int)output_len, wout, 2047);
+    if (n1 <= 0 || n2 <= 0) return 0;
+    win[n1] = 0; wout[n2] = 0;
+    if (GetFileAttributesW(wout) != INVALID_FILE_ATTRIBUTES) return 2;
+    RemuxJob *job = (RemuxJob *)calloc(1, sizeof(RemuxJob));
+    if (!job) return 0;
+    if (!find_ffmpeg_w(job->ffmpeg, 4096)) { free(job); return 0; }
+    wcsncpy(job->input, win, 2047);
+    wcsncpy(job->output, wout, 2047);
+    HANDLE th = CreateThread(NULL, 0, remux_thread_proc, job, 0, NULL);
+    if (!th) { free(job); return 0; }
+    CloseHandle(th);
+    return 1;
+}

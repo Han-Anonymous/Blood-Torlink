@@ -11,6 +11,8 @@ pub extern service ServeSys {
     fn tailscale_refresh() -> i32 = "torlink_tailscale_refresh"
     fn random_u64() -> u64 = "torlink_random_u64"
     fn qr_png(text: [u8], path: [u8]) -> i32 = "torlink_qr_png"
+    fn local_library_scan(media: [u8], library: [u8]) -> i32 = "torlink_local_library_scan"
+    fn organize_library(media: [u8], library: [u8]) -> i32 = "torlink_organize_library"
 }
 
 @derive(Eq, Show)
@@ -27,6 +29,7 @@ pub struct ServeCfg {
     pub server_id: str = "",
     pub server_name: str = "Torlink Stream",
     pub media_dir: str = "",
+    pub library_dir: str = "",
 }
 
 @derive(std.Json, Eq, Show)
@@ -83,6 +86,10 @@ pub fn serve_status_path() -> str needs { std.sys.Env } {
 
 pub fn tailscale_status_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\tailscale-status.json"
+}
+
+pub fn serve_library_dir() -> str needs { std.sys.Env } {
+    "${local_app_data()}\\torlink\\library".clone()
 }
 
 fn serve_hex_u64(v: u64) -> str {
@@ -148,7 +155,8 @@ fn serve_cfg_to_json(cfg: ServeCfg) -> str {
     out.push(",\"allow_lan\":${if cfg.allow_lan { "true" } else { "false" }}")
     out.push(",\"server_id\":${jstr(cfg.server_id)}")
     out.push(",\"server_name\":${jstr(cfg.server_name)}")
-    out.push(",\"media_dir\":${jstr(cfg.media_dir)}}")
+    out.push(",\"media_dir\":${jstr(cfg.media_dir)}")
+    out.push(",\"library_dir\":${jstr(cfg.library_dir)}}")
     out
 }
 
@@ -206,6 +214,7 @@ pub fn load_serve_cfg() -> ServeCfg needs { std.sys.Env, std.sys.Fs, SecretSys }
                 cfg.server_id = ts_str(root, "server_id")
                 cfg.server_name = ts_str(root, "server_name")
                 cfg.media_dir = ts_str(root, "media_dir")
+                cfg.library_dir = ts_str(root, "library_dir")
                 if cfg.password_hash.is_empty() && cfg.password_salt.is_empty() && !old_plain.is_empty() {
                     cfg.password = old_plain.clone()
                     dirty = true
@@ -224,6 +233,7 @@ pub fn load_serve_cfg() -> ServeCfg needs { std.sys.Env, std.sys.Fs, SecretSys }
     if cfg.username.trim().is_empty() { cfg.username = "torlink".clone() }
     if cfg.server_name.trim().is_empty() { cfg.server_name = "Torlink Stream".clone() }
     if cfg.media_dir.trim().is_empty() { cfg.media_dir = dl }
+    if cfg.library_dir.trim().is_empty() { cfg.library_dir = serve_library_dir(); dirty = true }
     if cfg.password_hash.is_empty() || cfg.password_salt.is_empty() || cfg.password_protected.is_empty() {
         if cfg.password.is_empty() && cfg.password_protected.is_empty() && cfg.password_hash.is_empty() {
             cfg.password = secret_random_hex(12u64)

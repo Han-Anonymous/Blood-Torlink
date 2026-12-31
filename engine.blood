@@ -76,12 +76,12 @@ pub struct TransferUpdate {
 
 pub enum EngineReq {
     Poll,
-    Add { id: str, magnet: str, dir: str },
+    Add { id: str, magnet: str, dir: str, sequential: bool },
     AddSeed { id: str, magnet: str, dir: str },
     Pause { id: str },
     Resume { id: str },
     Cancel { id: str },
-    Retry { id: str, magnet: str, dir: str },
+    Retry { id: str, magnet: str, dir: str, sequential: bool },
     SeedPause { id: str },
     SeedResume { id: str },
     ForgetSeed { id: str },
@@ -129,6 +129,7 @@ pub enum AppEvent {
     },
     StreamSeasonLoaded { ok: bool, tv_id: u64, season: u64, episodes: Vec<TmdbEpisode>, error: str },
 ServeMetaDone { ok: bool, count: u64 },
+SubtitleFetched { ok: bool, item_id: str, path: str, error: str },
 }
 
 // ---------------- aria2 JSON-RPC ----------------
@@ -416,12 +417,13 @@ fn tracked_drop(mut tracked: Vec<Tracked>, id: str) {
     tracked = kept
 }
 
-fn engine_do_add(move id: str, magnet: str, dir: str, kind: u64, mut tracked: Vec<Tracked>, evts: std.sync.Sink<AppEvent>, ready: bool, why: str) needs { http.Client } {
+priv fn engine_do_add(move id: str, magnet: str, dir: str, sequential: bool, kind: u64, mut tracked: Vec<Tracked>, evts: std.sync.Sink<AppEvent>, ready: bool, why: str) needs { http.Client } {
     if !ready {
         let _ = evts.send(AppEvent.EngineAdded { id, ok: false, gid: "".clone(), message: why.clone() })
         return
     }
-    let params = "[${jstr(magnet)}],{\"dir\":${jstr(dir)}}"
+    let opts = if sequential { "{\"dir\":${jstr(dir)},\"bt-prioritize-piece\":\"head,tail\"}" } else { "{\"dir\":${jstr(dir)}}" }
+    let params = "[${jstr(magnet)}],${opts}"
     match rpc_simple("aria2.addUri", params) {
         .Ok(gid) => {
             tracked_set_gid(mut tracked, id.clone(), gid.clone(), kind)
@@ -531,14 +533,14 @@ fn engine_run(move child: std.sys.IoChild, reqs: std.sync.Channel<EngineReq>, mo
                     let _ = evts.send(AppEvent.EngineStatus { updates, ready: true, message: "".clone() })
                 }
             }
-            EngineReq.Add { id, magnet, dir } => {
-                engine_do_add(move id, magnet, dir, 0u64, mut tracked, evts, ready, why.clone())
+            EngineReq.Add { id, magnet, dir, sequential } => {
+                engine_do_add(move id, magnet, dir, sequential, 0u64, mut tracked, evts, ready, why.clone())
             }
-            EngineReq.Retry { id, magnet, dir } => {
-                engine_do_add(move id, magnet, dir, 0u64, mut tracked, evts, ready, why.clone())
+            EngineReq.Retry { id, magnet, dir, sequential } => {
+                engine_do_add(move id, magnet, dir, sequential, 0u64, mut tracked, evts, ready, why.clone())
             }
             EngineReq.AddSeed { id, magnet, dir } => {
-                engine_do_add(move id, magnet, dir, 1u64, mut tracked, evts, ready, why.clone())
+                engine_do_add(move id, magnet, dir, false, 1u64, mut tracked, evts, ready, why.clone())
             }
             EngineReq.Pause { id } => {
                 let gid = tracked_gid(tracked, id.clone())

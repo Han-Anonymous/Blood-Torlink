@@ -1,0 +1,411 @@
+/// Local media library model: reads the native scanner's TSV exports
+/// (serve-library.tsv / serve-library-subs.tsv), shares TMDB metadata and
+/// artwork with the Streamyfin server, tracks shared progress in serve-state.tsv,
+/// and builds the local theater player HTML (with VTT sidecar tracks).
+namespace torlink
+
+pub struct LocalSub {
+    pub lang: str = "",
+    pub codec: str = "",
+    pub title: str = "",
+    pub path: str = "",
+}
+
+pub struct LocalItem {
+    pub id: str = "",
+    pub kind: str = "", // movie / episode
+    pub name: str = "",
+    pub base_name: str = "",
+    pub year: u64 = 0u64,
+    pub series_id: str = "",
+    pub series_name: str = "",
+    pub season: u64 = 0u64,
+    pub episode: u64 = 0u64,
+    pub path: str = "",
+    pub container: str = "",
+    pub size: u64 = 0u64,
+    pub title: str = "",
+    pub overview: str = "",
+    pub genres: str = "",
+    pub rating_text: str = "",
+    pub runtime_text: str = "",
+    pub runtime_ticks: u64 = 0u64,
+    pub poster: str = "",
+    pub backdrop: str = "",
+    pub progress_ticks: u64 = 0u64,
+    pub played: bool = false,
+    pub favorite: bool = false,
+    pub subs: Vec<LocalSub> = [],
+}
+
+struct LocalStateRow {
+    id: str = "",
+    pos: u64 = 0u64,
+    played: bool = false,
+    fav: bool = false,
+    last_played: u64 = 0u64,
+}
+
+struct LocalSubRow {
+    item_id: str = "",
+    lang: str = "",
+    codec: str = "",
+    title: str = "",
+    path: str = "",
+}
+
+pub fn local_library_tsv_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\serve-library.tsv".clone()
+}
+
+pub fn local_library_subs_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\serve-library-subs.tsv".clone()
+}
+
+pub fn local_state_tsv_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\serve-state.tsv".clone()
+}
+
+pub fn local_remux_path(id: str) -> str needs { std.sys.Env } {
+    "${local_app_data()}\\torlink\\cache\\remux\\${id}.mp4".clone()
+}
+
+fn local_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn local_parse_bool(s: str) -> bool {
+    s == "1" || s == "true"
+}
+
+fn local_find_state(rows: Vec<LocalStateRow>, id: str) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn load_local_library() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } {
+    let items: Vec<LocalItem> = []
+    let text = match local_read_text(local_library_tsv_path()) {
+        .Some(t) => t,
+        .None => return items,
+    }
+    let meta_rows = serve_load_meta_rows(data_dir())
+    let states: Vec<LocalStateRow> = []
+    if local_read_text(local_state_tsv_path()) is .Some(st) {
+        for line in st.lines() {
+            let f = line.split("\t")
+            if f.len() < 4u64 || f[0u64].len() != 32u64 { continue }
+            let r = LocalStateRow {}
+            r.id = f[0u64].clone()
+            r.pos = parse_u64_loose(f[1u64].clone())
+            r.played = local_parse_bool(f[2u64].clone())
+            r.fav = local_parse_bool(f[3u64].clone())
+            if f.len() > 4u64 { r.last_played = parse_u64_loose(f[4u64].clone()) }
+            states.push(r)
+        }
+    }
+    let sub_rows: Vec<LocalSubRow> = []
+    if local_read_text(local_library_subs_path()) is .Some(st) {
+        for line in st.lines() {
+            let f = line.split("\t")
+            if f.len() < 5u64 { continue }
+            let r = LocalSubRow {}
+            r.item_id = f[0u64].clone()
+            r.lang = f[1u64].clone()
+            r.codec = f[2u64].clone()
+            r.title = f[3u64].clone()
+            r.path = f[4u64].clone()
+            sub_rows.push(r)
+        }
+    }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 11u64 { continue }
+        let kind = f[0u64].clone()
+        if kind != "movie" && kind != "episode" { continue }
+        let it = LocalItem {}
+        it.kind = kind.clone()
+        it.id = f[1u64].clone()
+        it.base_name = f[2u64].clone()
+        it.name = it.base_name.clone()
+        it.year = parse_u64_loose(f[3u64].clone())
+        it.series_id = f[4u64].clone()
+        it.series_name = f[5u64].clone()
+        it.season = parse_u64_loose(f[6u64].clone())
+        it.episode = parse_u64_loose(f[7u64].clone())
+        it.path = f[8u64].clone()
+        it.container = f[9u64].clone()
+        it.size = parse_u64_loose(f[10u64].clone())
+        let meta_key = if kind == "episode" { it.series_id.clone() } else { it.id.clone() }
+        for m in meta_rows {
+            if m.id != meta_key { continue }
+            if !m.title.is_empty() {
+                if kind == "episode" { it.series_name = m.title.clone() }
+                else { it.title = m.title.clone() }
+            }
+            it.overview = m.overview.clone()
+            let my = parse_u64_loose(m.year.clone())
+            if my > 0u64 { it.year = my }
+            if !m.genres.is_empty() { it.genres = m.genres.clone() }
+            if !m.rating.is_empty() && m.rating != "NR" { it.rating_text = m.rating.clone() }
+            let ticks = parse_u64_loose(m.runtime_ticks.clone())
+            if ticks > 0u64 {
+                it.runtime_ticks = ticks
+                let mins = ticks / 600_000_000u64
+                it.runtime_text = format_runtime(mins)
+            }
+            if !m.poster.is_empty() { it.poster = m.poster.clone() }
+            if !m.backdrop.is_empty() { it.backdrop = m.backdrop.clone() }
+            break
+        }
+        if it.title.is_empty() { it.title = it.base_name.clone() }
+        if kind == "episode" && it.series_name.is_empty() { it.series_name = "Unknown Series".clone() }
+        match local_find_state(states.clone(), it.id.clone()) {
+            .Some(si) => {
+                it.progress_ticks = states[si].pos
+                it.played = states[si].played
+                it.favorite = states[si].fav
+            }
+            .None => (),
+        }
+        for sr in sub_rows {
+            if sr.item_id != it.id { continue }
+            it.subs.push(LocalSub { lang: sr.lang.clone(), codec: sr.codec.clone(), title: sr.title.clone(), path: sr.path.clone() })
+        }
+        items.push(it)
+    }
+    items
+}
+
+pub fn local_item_label(it: LocalItem) -> str {
+    if it.kind == "episode" {
+        let ep = if it.episode < 10u64 { "0${it.episode}" } else { "${it.episode}" }
+        let sn = if it.season < 10u64 { "0${it.season}" } else { "${it.season}" }
+        "${it.series_name}  ·  S${sn}E${ep}  ·  ${it.name}".clone()
+    } else {
+        it.title.clone()
+    }
+}
+
+pub fn local_item_subtitle(it: LocalItem) -> str {
+    let parts = ""
+    if it.year > 0u64 { parts.push("${it.year}") }
+    if !it.rating_text.is_empty() {
+        if !parts.is_empty() { parts.push("  ·  ") }
+        parts.push("★ ${it.rating_text}")
+    }
+    if !it.runtime_text.is_empty() {
+        if !parts.is_empty() { parts.push("  ·  ") }
+        parts.push(it.runtime_text.clone())
+    }
+    if parts.is_empty() {
+        if it.kind == "episode" { return "Episode".clone() }
+        return "Movie".clone()
+    }
+    parts
+}
+
+pub fn local_run_scan(media_dir: str, library_dir: str) -> u64 needs { ServeSys } {
+    let m: Vec<u8> = std.bytes.of_str(media_dir)
+    let l: Vec<u8> = std.bytes.of_str(library_dir)
+    let n = ServeSys.local_library_scan(m.view_of(), l.view_of())
+    if n < 0 { 0u64 } else { n.to_u64() }
+}
+
+pub fn local_organize_downloads(media_dir: str, library_dir: str) -> u64 needs { ServeSys } {
+    let m: Vec<u8> = std.bytes.of_str(media_dir)
+    let l: Vec<u8> = std.bytes.of_str(library_dir)
+    let n = ServeSys.organize_library(m.view_of(), l.view_of())
+    if n < 0 { 0u64 } else { n.to_u64() }
+}
+
+/// Writes progress to the shared Streamyfin state. When the server process is
+/// running it consumes a control-file command (so its in-memory cache updates);
+/// otherwise serve-state.tsv is edited directly for the next server start.
+priv fn local_state_apply(item_id: str, pos_ticks: u64, played: bool, fav: bool, now: u64, server_running: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if item_id.is_empty() { return false }
+    if server_running {
+        let path = serve_control_path()
+        let prev = match local_read_text(path.clone()) { .Some(v) => v, .None => "".clone() }
+        let line = "state\t${item_id}\t${pos_ticks}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${now}\n".clone()
+        return match (try std.sys.write_text(path, "${prev}${line}".clone())) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let old = match local_read_text(local_state_tsv_path()) { .Some(v) => v, .None => "".clone() }
+    let out = ""
+    let found = false
+    for line in old.lines() {
+        let f = line.split("\t")
+        if f.len() < 1u64 { continue }
+        if f[0u64] == item_id {
+            out.push("${item_id}\t${pos_ticks}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${now}\n")
+            found = true
+        } else if !line.trim().is_empty() {
+            out.push("${line}\n")
+        }
+    }
+    if !found {
+        out.push("${item_id}\t${pos_ticks}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${now}\n")
+    }
+    match (try std.sys.write_text(local_state_tsv_path(), out)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn local_split_path(path: str) -> (str, str) {
+    let at = 0u64
+    let found = false
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '\\' || c == '/' { at = i; found = true }
+    }
+    if !found { return (".".clone(), path.clone()) }
+    (path[0u64..at].clone(), path[at + 1u64..path.len()].clone())
+}
+
+fn local_html_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+fn local_srt_to_vtt(text: str) -> str {
+    let out = "WEBVTT\n\n"
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").lines() {
+        if line.contains("-->") {
+            out.push("${line.replace(",", ".").trim().clone()}\n")
+        } else {
+            out.push("${line}\n")
+        }
+    }
+    out
+}
+
+fn local_sub_data_url(path: str, codec: str) -> str needs { std.sys.Fs } {
+    let text = match local_read_text(path) { .Some(t) => t, .None => return "".clone() }
+    if text.is_empty() { return "".clone() }
+    let vtt = if codec == "vtt" { text } else if codec == "srt" { local_srt_to_vtt(text) } else { return "".clone() }
+    "data:text/vtt;charset=utf-8,${url_encode(vtt)}".clone()
+}
+
+pub fn local_player_html(it: LocalItem, folder: str, video_file: str, start_ms: u64) -> str needs { std.sys.Fs } {
+    let url = "https://torlink.media/${url_encode(video_file)}"
+    let tracks = ""
+    for sub in it.subs {
+        if sub.codec != "srt" && sub.codec != "vtt" { continue }
+        let data = local_sub_data_url(sub.path.clone(), sub.codec.clone())
+        if data.is_empty() { continue }
+        let lang = if sub.lang.len() >= 2u64 { sub.lang.clone() } else { "en".clone() }
+        let label = if sub.title.is_empty() { sub.lang.clone() } else { sub.title.clone() }
+        tracks.push("<track kind=\"subtitles\" label=\"${local_html_escape(label)}\" srclang=\"${local_html_escape(lang)}\" src=\"${data}\">")
+    }
+    let html = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    html.push("<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#08070d;overflow:hidden}video{width:100vw;height:100vh;object-fit:contain;background:#000;outline:none}video::cue{font-size:85%;background:rgba(8,7,13,.72)}</style>")
+    html.push("</head><body><video id=\"torlink_local_video\" controls autoplay playsinline preload=\"auto\" src=\"${url}\">${tracks}</video>")
+    let seek_ms = if start_ms > 5000u64 { start_ms } else { 0u64 }
+    html.push("<script>(function(){var v=document.getElementById('torlink_local_video');if(!v)return;var startMs=${seek_ms};if(startMs>5000){v.addEventListener('loadedmetadata',function(){try{if(v.duration&&startMs/1000<v.duration-5){v.currentTime=startMs/1000;}}catch(e){}},{once:true});}v.addEventListener('click',function(){if(v.paused)v.play();else v.pause();});document.addEventListener('keydown',function(e){if(e.key===' '||e.key==='k'){e.preventDefault();if(v.paused)v.play();else v.pause();}else if(e.key==='ArrowRight'){v.currentTime=Math.min((v.duration||0),v.currentTime+10);}else if(e.key==='ArrowLeft'){v.currentTime=Math.max(0,v.currentTime-10);}else if(e.key==='m'||e.key==='M'){v.muted=!v.muted;}},true);})();</script>")
+    html.push("</body></html>")
+    let _ = folder
+    html
+}
+
+
+pub fn local_item_by_id(items: Vec<LocalItem>, id: str) -> Option<LocalItem> {
+    for it in items {
+        if it.id == id { return .Some(it.clone()) }
+    }
+    .None
+}
+
+fn local_ci_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b + 32u8 }
+    b
+}
+
+fn local_contains_ci(hay: str, needle: str) -> bool {
+    let n = needle.trim()
+    if n.is_empty() { return true }
+    let hb = std.bytes.of_str(hay.clone())
+    let nb = std.bytes.of_str(n.clone())
+    if nb.len() > hb.len() { return false }
+    for i in 0..(hb.len() - nb.len() + 1u64) {
+        let hit = true
+        for j in 0..nb.len() {
+            if local_ci_byte(hb[i + j]) != local_ci_byte(nb[j]) {
+                hit = false
+                break
+            }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+pub fn local_matches(it: LocalItem, q: str) -> bool {
+    let needle = q.trim()
+    if needle.is_empty() { return true }
+    let hay = "${it.title} ${it.base_name} ${it.series_name} ${it.genres} ${it.year}"
+    local_contains_ci(hay.clone(), needle.clone())
+}
+
+pub fn local_matches_count(items: Vec<LocalItem>, q: str) -> u64 {
+    let n = 0u64
+    for it in items {
+        if local_matches(it.clone(), q.clone()) { n += 1u64 }
+    }
+    n
+}
+
+pub fn local_filter_items(items: Vec<LocalItem>, q: str) -> Vec<LocalItem> {
+    let out: Vec<LocalItem> = []
+    for it in items {
+        if local_matches(it.clone(), q.clone()) { out.push(it.clone()) }
+    }
+    out
+}
+
+pub fn local_sidecar_target(it: LocalItem, lang: str) -> str {
+    let p = it.path.clone()
+    let last_sep = 0u64
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c == '\\' || c == '/' { last_sep = i }
+    }
+    let cut = p.len()
+    let pb = std.bytes.of_str(p.clone())
+    for i in 0..pb.len() {
+        if pb[i] == 46u8 && i > last_sep { cut = i }
+    }
+    "${p[0u64..cut]}.${lang}.srt".clone()
+}
+
+pub fn local_subtitle_prompt(it: LocalItem) -> str {
+    if it.kind == "episode" { return it.series_name.clone() }
+    if !it.title.is_empty() { return it.title.clone() }
+    it.base_name.clone()
+}
+
+pub fn local_ext_playable(container: str) -> bool {
+    local_contains_ci("mp4".clone(), container.clone()) && container.len() == 3u64
+        || local_contains_ci("m4v".clone(), container.clone()) && container.len() == 3u64
+        || local_contains_ci("webm".clone(), container.clone()) && container.len() == 4u64
+}
+
+test "local SRT to VTT conversion and path split" {
+    let vtt = local_srt_to_vtt("1\r\n00:00:01,000 --> 00:00:03,500\r\nHello\r\n".clone())
+    assert vtt.starts_with("WEBVTT\n\n")
+    assert vtt.contains("00:00:01.000 --> 00:00:03.500")
+    let (folder, file) = local_split_path("C:\\Movies\\Test (2020).mp4".clone())
+    assert folder == "C:\\Movies" && file == "Test (2020).mp4"
+    assert local_ext_playable("mp4".clone()) && !local_ext_playable("mkv".clone())
+}

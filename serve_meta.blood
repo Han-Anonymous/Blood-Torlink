@@ -56,7 +56,7 @@ fn serve_write_meta_rows(rows: Vec<ServeMetaRow>, data_dir_path: str) -> bool ne
     }
 }
 
-fn serve_load_meta_rows(data_dir_path: str) -> Vec<ServeMetaRow> needs { std.sys.Fs } {
+pub fn serve_load_meta_rows(data_dir_path: str) -> Vec<ServeMetaRow> needs { std.sys.Fs } {
     let rows: Vec<ServeMetaRow> = []
     let text = match serve_read_text(serve_meta_tsv_path(data_dir_path.clone())) {
         .Some(t) => t,

@@ -10,6 +10,7 @@ pub const STREAM_VIEW_SEARCH: u64 = 4u64
 pub const STREAM_VIEW_LIBRARY: u64 = 5u64
 pub const STREAM_VIEW_DETAILS: u64 = 6u64
 pub const STREAM_VIEW_PLAYER: u64 = 7u64
+pub const STREAM_VIEW_LOCAL: u64 = 8u64
 pub const STREAM_HERO_MAX: u64 = 8u64
 
 /// Number of trending movies rotated by the Discover hero carousel.
@@ -20,6 +21,7 @@ pub fn stream_hero_count(total: u64) -> u64 {
 pub extern service WebPlayer {
     fn available() -> i32 = "torlink_wv_available"
     fn open(url: [u8]) -> i32 = "torlink_wv_open"
+    fn open_html(html: [u8], folder: [u8]) -> i32 = "torlink_wv_open_html"
     fn close() -> () = "torlink_wv_close"
     fn set_bounds(left: i32, top: i32, right: i32, bottom: i32) -> () = "torlink_wv_set_bounds"
     fn set_fullscreen(on: i32) -> () = "torlink_wv_set_fullscreen"
@@ -214,6 +216,8 @@ pub struct StreamHistory {
 pub struct StreamData {
     pub api_key: str = "",
     pub api_key_protected: str = "",
+    pub os_api_key: str = "",
+    pub os_api_key_protected: str = "",
     pub lang: str = "en-US",
     pub source: str = "vidrift",
     pub watchlist: Vec<StreamMedia> = [],
@@ -578,6 +582,9 @@ pub fn load_stream_data() -> StreamData needs { std.sys.Env, std.sys.Fs, SecretS
             }
         }
     }
+    if d.os_api_key.is_empty() && !d.os_api_key_protected.is_empty() {
+        d.os_api_key = secret_unprotect_hex(d.os_api_key_protected.clone())
+    }
     d
 }
 
@@ -595,6 +602,15 @@ pub fn save_stream_data(data: StreamData) -> bool needs { std.sys.Env, std.sys.F
         }
     } else {
         copy.api_key_protected = "".clone()
+    }
+    if !data.os_api_key.is_empty() {
+        let prot_os = secret_protect_hex(data.os_api_key.clone())
+        if !prot_os.is_empty() {
+            copy.os_api_key = "".clone()
+            copy.os_api_key_protected = prot_os
+        }
+    } else {
+        copy.os_api_key_protected = "".clone()
     }
     let text = std.json.encode<StreamData>(copy)
     stream_write_result(stream_store_path(), text)
@@ -1091,6 +1107,91 @@ pub fn fetch_stream_season(tv_id: u64, season: u64, key: str, lang: str, meta_di
 
 // ---------------- worker ----------------
 
+
+// ---------------- optional OpenSubtitles auto-fetch ----------------
+
+fn os_http_get(url: str, api_key: str) -> Result<Vec<u8>, str> needs { http.Client } {
+    let raw = http.ClientRequest.get(url)
+    let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) { .Ok(r) => r, .Err(_) => return .Err("bad request header".clone()) }
+    let h2 = match (try h1.with_header("Accept", "application/json")) { .Ok(r) => r, .Err(_) => return .Err("bad request header".clone()) }
+    let h3 = match (try h2.with_header("Api-Key", api_key)) { .Ok(r) => r, .Err(_) => return .Err("bad request header".clone()) }
+    let req = h3
+        .with_timeout(http.ClientTimeout { total_ms: 20_000u64, connect_ms: 8_000u64, headers_ms: 12_000u64, idle_ms: 15_000u64 })
+        .with_max_response_bytes(8u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status == 401u16 || resp.status == 403u16 { return .Err("OpenSubtitles rejected the API key".clone()) }
+    if resp.status == 429u16 { return .Err("OpenSubtitles rate limit reached".clone()) }
+    if resp.status != 200u16 { return .Err("OpenSubtitles HTTP ${resp.status}".clone()) }
+    .Ok(resp.bytes().to_vec())
+}
+
+fn os_http_download(url: str, api_key: str) -> Result<Vec<u8>, str> needs { http.Client } {
+    let raw = http.ClientRequest.get(url)
+    let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) { .Ok(r) => r, .Err(_) => return .Err("bad request header".clone()) }
+    let h2 = match (try h1.with_header("Api-Key", api_key)) { .Ok(r) => r, .Err(_) => return .Err("bad request header".clone()) }
+    let req = h2
+        .with_timeout(http.ClientTimeout { total_ms: 30_000u64, connect_ms: 8_000u64, headers_ms: 12_000u64, idle_ms: 20_000u64 })
+        .with_max_response_bytes(16u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status != 200u16 { return .Err("subtitle download HTTP ${resp.status}".clone()) }
+    .Ok(resp.bytes().to_vec())
+}
+
+fn os_http_post_json(url: str, api_key: str, body: str) -> Result<Vec<u8>, str> needs { http.Client } {
+    let raw = http.ClientRequest.post(url)
+    let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) { .Ok(r) => r, .Err(_) => return .Err("bad request header".clone()) }
+    let h2 = match (try h1.with_header("Accept", "application/json")) { .Ok(r) => r, .Err(_) => return .Err("bad request header".clone()) }
+    let h3 = match (try h2.with_header("Api-Key", api_key)) { .Ok(r) => r, .Err(_) => return .Err("bad request header".clone()) }
+    let h4 = match (try h3.with_header("Content-Type", "application/json")) { .Ok(r) => r, .Err(_) => return .Err("bad request header".clone()) }
+    let req = h4
+        .with_text_body(body)
+        .with_timeout(http.ClientTimeout { total_ms: 20_000u64, connect_ms: 8_000u64, headers_ms: 12_000u64, idle_ms: 15_000u64 })
+        .with_max_response_bytes(4u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status == 401u16 || resp.status == 403u16 { return .Err("OpenSubtitles rejected the API key".clone()) }
+    if resp.status != 200u16 && resp.status != 201u16 { return .Err("OpenSubtitles HTTP ${resp.status}".clone()) }
+    .Ok(resp.bytes().to_vec())
+}
+
+fn fetch_open_subtitle(api_key: str, query: str, year: str, season: u64, episode: u64, out_path: str) -> Result<str, str> needs { http.Client, std.sys.Fs } {
+    let q = url_encode(query.trim().clone())
+    let kind = if season > 0u64 { "episode".clone() } else { "movie".clone() }
+    let url = "https://api.opensubtitles.com/api/v1/subtitles?query=${q}&languages=en&type=${kind}"
+    if !year.is_empty() { url.push("&year=${url_encode(year.clone())}") }
+    if season > 0u64 {
+        url.push("&season_number=${season}&episode_number=${episode}")
+    }
+    let bytes = os_http_get(url, api_key.clone())?
+    let raw = std.json.Cursor.new(bytes)
+    let data = match (try raw.get_field("data")) { .Ok(.Some(v)) => v, _ => return .Err("no subtitles found".clone()) }
+    let first = match (try data.next_elem()) { .Ok(.Some(v)) => v, _ => return .Err("no subtitles found".clone()) }
+    let attrs = match (try first.get_field("attributes")) { .Ok(.Some(v)) => v, _ => return .Err("no subtitle attributes".clone()) }
+    let files = match (try attrs.get_field("files")) { .Ok(.Some(v)) => v, _ => return .Err("no subtitle files".clone()) }
+    let file0 = match (try files.next_elem()) { .Ok(.Some(v)) => v, _ => return .Err("no subtitle files".clone()) }
+    let fid_cur = match (try file0.get_field("file_id")) { .Ok(.Some(v)) => v, _ => return .Err("no subtitle file id".clone()) }
+    let fid = match (try fid_cur.as_u64()) { .Ok(v) => v, .Err(_) => return .Err("no subtitle file id".clone()) }
+    let dl_body = "{\"file_id\":${fid}}".clone()
+    let dl_bytes = os_http_post_json("https://api.opensubtitles.com/api/v1/download".clone(), api_key.clone(), dl_body)?
+    let dl_raw = std.json.Cursor.new(dl_bytes)
+    let link = match (try dl_raw.opt_str("link")) { .Ok(.Some(v)) => v, _ => return .Err("no subtitle download link".clone()) }
+    if link.is_empty() { return .Err("no subtitle download link".clone()) }
+    let sub_bytes = os_http_download(link, api_key)?
+    if sub_bytes.is_empty() { return .Err("empty subtitle file".clone()) }
+    match (try std.sys.Fs.write(out_path.clone(), sub_bytes)) {
+        .Ok(_) => .Ok(out_path.clone()),
+        .Err(_) => .Err("could not write subtitle file".clone()),
+    }
+}
+
 pub enum StreamReq {
     ValidateKey { key: str, context: u64 },
     LoadHome { key: str, lang: str, history: Vec<StreamHistory> },
@@ -1099,6 +1200,7 @@ pub enum StreamReq {
     LoadDetails { key: str, lang: str, media: StreamMedia },
     LoadSeason { key: str, lang: str, tv_id: u64, season: u64 },
     EnrichServe { key: str, lang: str },
+    FetchSubtitle { key: str, query: str, year: str, season: u64, episode: u64, out_path: str, item_id: str },
     Shutdown,
 }
 
@@ -1172,6 +1274,12 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
             StreamReq.EnrichServe { key, lang } => {
                 let count = serve_enrich_metadata(key, lang, meta_dir.clone(), data_dir_path.clone())
                 let _ = evts.send(AppEvent.ServeMetaDone { ok: true, count })
+            }
+            StreamReq.FetchSubtitle { key, query, year, season, episode, out_path, item_id } => {
+                match fetch_open_subtitle(key, query, year, season, episode, out_path) {
+                    .Ok(path) => { let _ = evts.send(AppEvent.SubtitleFetched { ok: true, item_id, path, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.SubtitleFetched { ok: false, item_id, path: "".clone(), error }) }
+                }
             }
         }
     }

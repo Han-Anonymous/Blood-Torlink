@@ -56,6 +56,7 @@ typedef struct {
     char server_id[64];
     char server_name[96];
     char media_dir[1024];
+    char library_dir[1024];
 } ServeCfg;
 
 typedef struct {
@@ -182,6 +183,8 @@ static int g_sub_cap = 0;
 static char g_data_dir[1024] = "";
 static char g_cfg_path[1200] = "";
 static char g_catalog_path[1200] = "";
+static char g_library_tsv_path[1200] = "";
+static char g_library_subs_path[1200] = "";
 static char g_meta_path[1200] = "";
 static char g_art_dir[1200] = "";
 static char g_status_path[1200] = "";
@@ -544,6 +547,8 @@ static void init_paths(void) {
     snprintf(g_state_path, sizeof(g_state_path), "%s\\serve-state.tsv", g_data_dir);
     snprintf(g_control_path, sizeof(g_control_path), "%s\\serve-control.txt", g_data_dir);
     snprintf(g_catalog_path, sizeof(g_catalog_path), "%s\\serve-catalog.tsv", g_data_dir);
+    snprintf(g_library_tsv_path, sizeof(g_library_tsv_path), "%s\\serve-library.tsv", g_data_dir);
+    snprintf(g_library_subs_path, sizeof(g_library_subs_path), "%s\\serve-library-subs.tsv", g_data_dir);
     snprintf(g_meta_path, sizeof(g_meta_path), "%s\\serve-metadata.tsv", g_data_dir);
     snprintf(g_art_dir, sizeof(g_art_dir), "%s\\serve-art", g_data_dir);
     wchar_t wpath[1400];
@@ -588,6 +593,7 @@ static int load_cfg_file(ServeCfg *out) {
     json_str_value(txt, "server_id", out->server_id, sizeof(out->server_id));
     json_str_value(txt, "server_name", out->server_name, sizeof(out->server_name));
     json_str_value(txt, "media_dir", out->media_dir, sizeof(out->media_dir));
+    json_str_value(txt, "library_dir", out->library_dir, sizeof(out->library_dir));
     free(txt);
     if (out->username[0] == 0) copy_str(out->username, sizeof(out->username), "torlink");
     if (out->server_name[0] == 0) copy_str(out->server_name, sizeof(out->server_name), "Torlink Stream");
@@ -613,7 +619,8 @@ static int cfg_equal(const ServeCfg *a, const ServeCfg *b) {
            a->allow_lan == b->allow_lan &&
            strcmp(a->server_id, b->server_id) == 0 &&
            strcmp(a->server_name, b->server_name) == 0 &&
-           strcmp(a->media_dir, b->media_dir) == 0;
+           strcmp(a->media_dir, b->media_dir) == 0 &&
+           strcmp(a->library_dir, b->library_dir) == 0;
 }
 
 /* ---------------- user state (played / progress / favorite) ---------------- */
@@ -797,9 +804,15 @@ static int session_active(const Session *s, int64_t now) {
 /* ---------------- library scan ---------------- */
 
 typedef struct {
-    char *paths[TSERVER_MAX_FILES];
-    int64_t mtime[TSERVER_MAX_FILES];
-    int64_t size[TSERVER_MAX_FILES];
+    char *path;
+    int64_t mtime;
+    int64_t size;
+    uint64_t id;
+    int prio;
+} PathItem;
+
+typedef struct {
+    PathItem items[TSERVER_MAX_FILES];
     int count;
 } PathList;
 
@@ -812,7 +825,46 @@ static int is_video_ext(const char *ext) {
     return 0;
 }
 
-static void scan_dir_w(const wchar_t *dir, int depth, PathList *pl) {
+static uint64_t file_id_of_w(const wchar_t *path) {
+    HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION fi;
+    uint64_t id = 0;
+    if (GetFileInformationByHandle(h, &fi)) {
+        uint64_t idx = ((uint64_t)fi.nFileIndexHigh << 32) | fi.nFileIndexLow;
+        id = (idx * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)fi.dwVolumeSerialNumber * 0xbf58476d1ce4e5b9ULL);
+        if (id == 0) id = 1;
+    }
+    CloseHandle(h);
+    return id;
+}
+
+static int wide_has_token_i(const wchar_t *s, const wchar_t *tok) {
+    size_t tl = wcslen(tok);
+    for (const wchar_t *p = s; *p; p++) {
+        int ok = 1;
+        for (size_t i = 0; i < tl; i++) {
+            wchar_t a = p[i], b = tok[i];
+            if (a >= L'A' && a <= L'Z') a = a - L'A' + L'a';
+            if (b >= L'A' && b <= L'Z') b = b - L'A' + L'a';
+            if (a != b) { ok = 0; break; }
+        }
+        if (!ok) continue;
+        int before = (p == s) || !(iswalnum(p[-1]) || p[-1] == L'_');
+        int after = (p[tl] == 0) || !(iswalnum(p[tl]) || p[tl] == L'_');
+        if (before && after) return 1;
+    }
+    return 0;
+}
+
+static int wide_is_junk_media(const wchar_t *name) {
+    return wide_has_token_i(name, L"sample") || wide_has_token_i(name, L"trailer") ||
+           wide_has_token_i(name, L"extras") || wide_has_token_i(name, L"featurette") ||
+           wide_has_token_i(name, L"featurettes") || wide_has_token_i(name, L"bonus");
+}
+
+static void scan_dir_w(const wchar_t *dir, int depth, PathList *pl, int prio) {
     if (depth > 8 || pl->count >= TSERVER_MAX_FILES) return;
     wchar_t pat[2048];
     if (swprintf(pat, 2048, L"%ls\\*", dir) <= 0) return;
@@ -829,8 +881,10 @@ static void scan_dir_w(const wchar_t *dir, int depth, PathList *pl) {
         if (swprintf(child, 2048, L"%ls\\%ls", dir, fd.cFileName) <= 0) continue;
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
-            scan_dir_w(child, depth + 1, pl);
+            if (wide_is_junk_media(fd.cFileName)) continue;
+            scan_dir_w(child, depth + 1, pl, prio);
         } else {
+            if (wide_is_junk_media(fd.cFileName)) continue;
             const wchar_t *dot = wcsrchr(fd.cFileName, L'.');
             if (!dot || dot[1] == 0) continue;
             char ext[32];
@@ -841,25 +895,27 @@ static void scan_dir_w(const wchar_t *dir, int depth, PathList *pl) {
             char *u = (char *)malloc((size_t)need);
             if (!u) continue;
             WideCharToMultiByte(CP_UTF8, 0, child, -1, u, need, NULL, NULL);
-            pl->paths[pl->count] = u;
+            PathItem *pi = &pl->items[pl->count++];
+            pi->path = u;
             ULARGE_INTEGER sz;
             sz.LowPart = fd.nFileSizeLow;
             sz.HighPart = fd.nFileSizeHigh;
-            pl->size[pl->count] = (int64_t)sz.QuadPart;
+            pi->size = (int64_t)sz.QuadPart;
             ULARGE_INTEGER ft;
             ft.LowPart = fd.ftLastWriteTime.dwLowDateTime;
             ft.HighPart = fd.ftLastWriteTime.dwHighDateTime;
-            pl->mtime[pl->count] = (int64_t)((ft.QuadPart / 10000000ULL) - 11644473600ULL);
-            pl->count++;
+            pi->mtime = (int64_t)((ft.QuadPart / 10000000ULL) - 11644473600ULL);
+            pi->id = file_id_of_w(child);
+            pi->prio = prio;
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
 
 static int path_cmp(const void *a, const void *b) {
-    const char *sa = *(const char * const *)a;
-    const char *sb = *(const char * const *)b;
-    return _stricmp(sa, sb);
+    const PathItem *pa = (const PathItem *)a;
+    const PathItem *pb = (const PathItem *)b;
+    return _stricmp(pa->path, pb->path);
 }
 
 static void clean_title(char *s) {
@@ -1010,23 +1066,58 @@ static void items_push(Item **arr, int *n, int *cap, const Item *it) {
 static void load_metadata_locked(void);
 static void apply_metadata_locked(void);
 static void write_catalog_locked(void);
+static void write_library_files_locked(void);
 static void collect_all_sidecars_locked(void);
 
 static int scan_library_locked(const char *media_dir) {
     PathList *pl = (PathList *)calloc(1, sizeof(PathList));
     if (!pl) return 0;
+    const char *lib_dir = g_cfg.library_dir[0] ? g_cfg.library_dir : "";
+    if (lib_dir[0] && _stricmp(lib_dir, media_dir) != 0) {
+        wchar_t *wlib = NULL;
+        if (utf8_to_wide_alloc(lib_dir, &wlib)) {
+            scan_dir_w(wlib, 0, pl, 0);
+            free(wlib);
+        }
+    }
     wchar_t *wdir = NULL;
     if (utf8_to_wide_alloc(media_dir, &wdir)) {
-        scan_dir_w(wdir, 0, pl);
+        scan_dir_w(wdir, 0, pl, 1);
         free(wdir);
     }
-    qsort(pl->paths, (size_t)pl->count, sizeof(char *), path_cmp);
+    /* De-duplicate hardlinked copies: the organized library copy (prio 0) wins. */
+    if (pl->count > 1) {
+        int w = 0;
+        for (int i = 0; i < pl->count; i++) {
+            int dup = 0;
+            if (pl->items[i].id != 0) {
+                for (int j = 0; j < w; j++) {
+                    if (pl->items[j].id == pl->items[i].id) {
+                        if (pl->items[i].prio < pl->items[j].prio) {
+                            free(pl->items[j].path);
+                            pl->items[j] = pl->items[i];
+                        } else {
+                            free(pl->items[i].path);
+                        }
+                        dup = 1;
+                        break;
+                    }
+                }
+            }
+            if (!dup) {
+                if (w != i) pl->items[w] = pl->items[i];
+                w++;
+            }
+        }
+        pl->count = w;
+    }
+    qsort(pl->items, (size_t)pl->count, sizeof(PathItem), path_cmp);
 
     Item *arr = NULL;
     int n = 0, cap = 0;
     int ok = 1;
     for (int i = 0; i < pl->count; i++) {
-        const char *path = pl->paths[i];
+        const char *path = pl->items[i].path;
         const char *base = base_name_of(path);
         char stem[512];
         copy_str(stem, sizeof(stem), base);
@@ -1117,8 +1208,8 @@ static int scan_library_locked(const char *media_dir) {
             copy_str(e.container, sizeof(e.container), ext);
             for (char *p = e.container; *p; p++) *p = (char)tolower((unsigned char)*p);
             copy_str(e.path_utf8, sizeof(e.path_utf8), path);
-            e.mtime = pl->mtime[i];
-            e.file_size = pl->size[i];
+            e.mtime = pl->items[i].mtime;
+            e.file_size = pl->items[i].size;
             copy_str(e.overview, sizeof(e.overview), "Episode from your Torlink library.");
             items_push(&arr, &n, &cap, &e);
         } else {
@@ -1158,12 +1249,12 @@ static int scan_library_locked(const char *media_dir) {
             copy_str(m.container, sizeof(m.container), ext);
             for (char *p = m.container; *p; p++) *p = (char)tolower((unsigned char)*p);
             copy_str(m.path_utf8, sizeof(m.path_utf8), path);
-            m.mtime = pl->mtime[i];
-            m.file_size = pl->size[i];
+            m.mtime = pl->items[i].mtime;
+            m.file_size = pl->items[i].size;
             copy_str(m.overview, sizeof(m.overview), "Movie served from your Torlink library.");
             items_push(&arr, &n, &cap, &m);
         }
-        free(pl->paths[i]);
+        free(pl->items[i].path);
     }
     free(pl);
 
@@ -1197,6 +1288,7 @@ static int scan_library_locked(const char *media_dir) {
     apply_metadata_locked();
     collect_all_sidecars_locked();
     write_catalog_locked();
+    write_library_files_locked();
     return n;
 }
 
@@ -1352,6 +1444,39 @@ static void write_catalog_locked(void) {
     sb_free(&b);
 }
 
+static void write_library_files_locked(void) {
+    SB b;
+    sb_init(&b);
+    SB subs;
+    sb_init(&subs);
+    for (int i = 0; i < g_item_count; i++) {
+        Item *it = &g_items[i];
+        if (it->type != 0 && it->type != 3) continue;
+        char name[256], series_name[256], path[2048];
+        sanitize_field(name, sizeof(name), it->name);
+        sanitize_field(series_name, sizeof(series_name), it->series_name);
+        sanitize_field(path, sizeof(path), it->path_utf8);
+        const char *kind = it->type == 0 ? "movie" : "episode";
+        char line[3600];
+        snprintf(line, sizeof(line), "%s\t%s\t%s\t%d\t%s\t%s\t%d\t%d\t%s\t%s\t%lld\n",
+                 kind, it->id, name, it->year, it->series_id, series_name,
+                 it->season_num, it->ep_num, path, it->container, (long long)it->file_size);
+        sb_add(&b, line);
+    }
+    for (int i = 0; i < g_sub_count; i++) {
+        SubEntry *se = &g_subs[i];
+        char path[2048];
+        sanitize_field(path, sizeof(path), se->path);
+        char line[2600];
+        snprintf(line, sizeof(line), "%s\t%s\t%s\t%s\t%s\n", se->item_id, se->lang, se->codec, se->title, path);
+        sb_add(&subs, line);
+    }
+    write_file_atomic_utf8(g_library_tsv_path, b.p ? b.p : "", b.n);
+    write_file_atomic_utf8(g_library_subs_path, subs.p ? subs.p : "", subs.n);
+    sb_free(&b);
+    sb_free(&subs);
+}
+
 static int wcs_prefix_i(const wchar_t *s, const wchar_t *prefix) {
     while (*prefix) {
         wchar_t a = *s, b = *prefix;
@@ -1460,6 +1585,258 @@ static void collect_all_sidecars_locked(void) {
             collect_sidecars_locked(it->path_utf8, it->id);
         }
     }
+}
+
+static void create_dirs_for_w(const wchar_t *path) {
+    wchar_t buf[2048];
+    wcsncpy(buf, path, 2047);
+    buf[2047] = 0;
+    wchar_t *last = wcsrchr(buf, L'\\');
+    if (last == NULL) { last = wcsrchr(buf, L'/'); }
+    if (last == NULL) return;
+    *last = 0;
+    for (wchar_t *p = buf + 3; *p; p++) {
+        if (*p == L'\\' || *p == L'/') {
+            wchar_t save = *p;
+            *p = 0;
+            CreateDirectoryW(buf, NULL);
+            *p = save;
+        }
+    }
+    CreateDirectoryW(buf, NULL);
+}
+
+static void sanitize_filename(char *s) {
+    size_t o = 0;
+    int last_space = 0;
+    for (size_t i = 0; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 32 || strchr("<>:\"/\\|?*", c) != NULL) c = ' ';
+        if (c == ' ') {
+            if (last_space) continue;
+            last_space = 1;
+        } else last_space = 0;
+        s[o++] = (char)c;
+    }
+    while (o > 0 && (s[o - 1] == ' ' || s[o - 1] == '.')) o--;
+    s[o] = 0;
+}
+
+static int name_has_token(const char *s, const char *tok) {
+    size_t tl = strlen(tok);
+    for (const char *p = s; *p; p++) {
+        int ok = 1;
+        for (size_t i = 0; i < tl; i++) {
+            if (tolower((unsigned char)p[i]) != tolower((unsigned char)tok[i])) { ok = 0; break; }
+        }
+        if (!ok) continue;
+        int before = (p == s) || !isalnum((unsigned char)p[-1]);
+        int after = (p[tl] == 0) || !isalnum((unsigned char)p[tl]);
+        if (before && after) return 1;
+    }
+    return 0;
+}
+
+static int path_is_under(const char *path, const char *dir) {
+    size_t n = strlen(dir);
+    if (n == 0) return 0;
+    if (_strnicmp(path, dir, n) != 0) return 0;
+    return path[n] == 0 || path[n] == '\\' || path[n] == '/';
+}
+
+__declspec(dllexport) int32_t torlink_local_library_scan(const uint8_t *media, size_t media_len,
+                                                          const uint8_t *lib, size_t lib_len) {
+    init_paths();
+    ensure_dir_for_data();
+    if (!g_lock_init) {
+        InitializeCriticalSection(&g_lock);
+        g_lock_init = 1;
+    }
+    char m[1024] = "", l[1024] = "";
+    if (media && media_len > 0) {
+        size_t n = media_len < sizeof(m) - 1 ? media_len : sizeof(m) - 1;
+        memcpy(m, media, n);
+        m[n] = 0;
+    }
+    if (lib && lib_len > 0) {
+        size_t n = lib_len < sizeof(l) - 1 ? lib_len : sizeof(l) - 1;
+        memcpy(l, lib, n);
+        l[n] = 0;
+    }
+    EnterCriticalSection(&g_lock);
+    copy_str(g_cfg.media_dir, sizeof(g_cfg.media_dir), m);
+    copy_str(g_cfg.library_dir, sizeof(g_cfg.library_dir), l);
+    load_metadata_locked();
+    int n = scan_library_locked(g_cfg.media_dir);
+    LeaveCriticalSection(&g_lock);
+    return n;
+}
+
+__declspec(dllexport) int32_t torlink_organize_library(const uint8_t *media, size_t media_len,
+                                                        const uint8_t *lib, size_t lib_len) {
+    if (!media || media_len == 0 || !lib || lib_len == 0) return 0;
+    char media_dir[1024] = "", lib_dir[1024] = "";
+    size_t mn = media_len < sizeof(media_dir) - 1 ? media_len : sizeof(media_dir) - 1;
+    size_t ln = lib_len < sizeof(lib_dir) - 1 ? lib_len : sizeof(lib_dir) - 1;
+    memcpy(media_dir, media, mn); media_dir[mn] = 0;
+    memcpy(lib_dir, lib, ln); lib_dir[ln] = 0;
+    PathList *pl = (PathList *)calloc(1, sizeof(PathList));
+    if (!pl) return 0;
+    wchar_t *wmedia = NULL;
+    if (utf8_to_wide_alloc(media_dir, &wmedia)) {
+        scan_dir_w(wmedia, 0, pl, 1);
+        free(wmedia);
+    }
+    int linked = 0;
+    for (int i = 0; i < pl->count; i++) {
+        const char *path = pl->items[i].path;
+        if (!path_is_under(path, lib_dir)) {
+            int is_sample = name_has_token(path, "sample") || name_has_token(path, "trailer") || name_has_token(path, "extras") || name_has_token(path, "featurette") || name_has_token(path, "featurettes") || name_has_token(path, "bonus");
+            if (!is_sample) {
+                const char *base = base_name_of(path);
+                char stem[512];
+                copy_str(stem, sizeof(stem), base);
+                char *dot = strrchr(stem, '.');
+                char ext[32] = "";
+                if (dot) { copy_str(ext, sizeof(ext), dot + 1); *dot = 0; }
+                if (!dot) { free(pl->items[i].path); continue; }
+                char parent[256];
+                parent_dir_name(path, parent, sizeof(parent));
+                size_t se_pos = 0, se_len = 0;
+                int season = 0, ep = 0;
+                int is_ep = find_se_pattern(stem, &se_pos, &se_len, &season, &ep);
+                char dest_rel[1600] = "";
+                char dest_stem[1600] = "";
+                if (is_ep) {
+                    char show[256];
+                    size_t sl = se_pos;
+                    while (sl > 0 && (stem[sl - 1] == '.' || stem[sl - 1] == ' ' || stem[sl - 1] == '-' || stem[sl - 1] == '_')) sl--;
+                    if (sl == 0) copy_str(show, sizeof(show), parent);
+                    else {
+                        size_t cpy = sl < sizeof(show) - 1 ? sl : sizeof(show) - 1;
+                        memcpy(show, stem, cpy); show[cpy] = 0;
+                    }
+                    clean_title(show);
+                    if (show[0] == 0) copy_str(show, sizeof(show), "Unknown Series");
+                    size_t yp = 0; int year = 0;
+                    if (parse_year_token(show, &yp, &year)) {
+                        // keep year in folder separately, strip from show name if trailing "(YYYY)"
+                        if (yp > 0 && (show[yp - 1] == ' ' || show[yp - 1] == '(')) show[yp - 1] = 0;
+                        else show[yp] = 0;
+                        clean_title(show);
+                    } else {
+                        year = 0;
+                        parse_year_token(parent, &yp, &year);
+                    }
+                    if (show[0] == 0) copy_str(show, sizeof(show), "Unknown Series");
+                    char ename[256];
+                    size_t es = se_pos + se_len;
+                    while (stem[es] == '.' || stem[es] == ' ' || stem[es] == '-' || stem[es] == '_') es++;
+                    copy_str(ename, sizeof(ename), stem + es);
+                    clean_title(ename);
+                    cut_quality_tokens(ename);
+                    if (ename[0] == 0) snprintf(ename, sizeof(ename), "Episode %d", ep);
+                    sanitize_filename(show);
+                    sanitize_filename(ename);
+                    char show_year[320];
+                    if (year > 0) snprintf(show_year, sizeof(show_year), "%s (%d)", show, year);
+                    else copy_str(show_year, sizeof(show_year), show);
+                    char season_dir[64];
+                    if (season == 0) copy_str(season_dir, sizeof(season_dir), "Specials");
+                    else snprintf(season_dir, sizeof(season_dir), "Season %02d", season);
+                    snprintf(dest_rel, sizeof(dest_rel), "%s\\TV Shows\\%s\\%s\\%s - S%02dE%02d - %s.%s",
+                             lib_dir, show_year, season_dir, show, season, ep, ename, ext);
+                    snprintf(dest_stem, sizeof(dest_stem), "%s\\TV Shows\\%s\\%s\\%s - S%02dE%02d - %s",
+                             lib_dir, show_year, season_dir, show, season, ep, ename);
+                } else {
+                    char title[512];
+                    copy_str(title, sizeof(title), stem);
+                    size_t yp = 0; int year = 0;
+                    int has_year = parse_year_token(title, &yp, &year);
+                    if (has_year) title[yp] = 0;
+                    else {
+                        size_t pp = 0; int py = 0;
+                        if (parse_year_token(parent, &pp, &py)) {
+                            copy_str(title, sizeof(title), parent);
+                            title[pp] = 0;
+                            year = py; has_year = 1;
+                        }
+                    }
+                    clean_title(title);
+                    if (!has_year) cut_quality_tokens(title);
+                    if (title[0] == 0) copy_str(title, sizeof(title), "Untitled");
+                    sanitize_filename(title);
+                    if (title[0] == 0) copy_str(title, sizeof(title), "Untitled");
+                    char dir_name[600];
+                    if (has_year) snprintf(dir_name, sizeof(dir_name), "%s (%d)", title, year);
+                    else copy_str(dir_name, sizeof(dir_name), title);
+                    snprintf(dest_rel, sizeof(dest_rel), "%s\\Movies\\%s\\%s.%s", lib_dir, dir_name, dir_name, ext);
+                    snprintf(dest_stem, sizeof(dest_stem), "%s\\Movies\\%s\\%s", lib_dir, dir_name, dir_name);
+                }
+                wchar_t *wsrc = NULL, *wdst = NULL;
+                if (utf8_to_wide_alloc(path, &wsrc)) {
+                    if (utf8_to_wide_alloc(dest_rel, &wdst)) {
+                        if (GetFileAttributesW(wdst) == INVALID_FILE_ATTRIBUTES) {
+                            create_dirs_for_w(wdst);
+                            if (CreateHardLinkW(wdst, wsrc, NULL)) linked++;
+                        }
+                        free(wdst);
+                    }
+                    free(wsrc);
+                }
+                /* sidecar subtitles: hardlink matching <stem>.<suffix> files */
+                char dir_utf8[1024] = "";
+                const char *basep = base_name_of(path);
+                size_t dl = (size_t)(basep - path);
+                if (dl < sizeof(dir_utf8)) {
+                    memcpy(dir_utf8, path, dl);
+                    dir_utf8[dl] = 0;
+                    while (dl > 0 && (dir_utf8[dl - 1] == '\\' || dir_utf8[dl - 1] == '/')) dir_utf8[--dl] = 0;
+                    wchar_t *wdir = NULL;
+                    if (utf8_to_wide_alloc(dir_utf8, &wdir)) {
+                        wchar_t pat[2048];
+                        if (swprintf(pat, 2048, L"%ls\\*", wdir) > 0) {
+                            WIN32_FIND_DATAW sfd;
+                            HANDLE sh = FindFirstFileW(pat, &sfd);
+                            if (sh != INVALID_HANDLE_VALUE) {
+                                do {
+                                    if (sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                                    char fname[512];
+                                    wide_to_utf8(sfd.cFileName, fname, sizeof(fname));
+                                    if (_strnicmp(fname, stem, strlen(stem)) != 0) continue;
+                                    const char *rest = fname + strlen(stem);
+                                    if (*rest != '.') continue;
+                                    const char *sdot = strrchr(rest + 1, '.');
+                                    if (!sdot) continue;
+                                    char sext[16];
+                                    copy_str(sext, sizeof(sext), sdot + 1);
+                                    if (!is_sub_ext(sext)) continue;
+                                    char sdest[1800];
+                                    snprintf(sdest, sizeof(sdest), "%s%s", dest_stem, rest);
+                                    char ssrc[2048];
+                                    snprintf(ssrc, sizeof(ssrc), "%s\\%s", dir_utf8, fname);
+                                    wchar_t *ws = NULL, *wd = NULL;
+                                    if (utf8_to_wide_alloc(ssrc, &ws) && utf8_to_wide_alloc(sdest, &wd)) {
+                                        if (GetFileAttributesW(wd) == INVALID_FILE_ATTRIBUTES) {
+                                            create_dirs_for_w(wd);
+                                            CreateHardLinkW(wd, ws, NULL);
+                                        }
+                                        free(wd);
+                                    }
+                                    if (ws) free(ws);
+                                } while (FindNextFileW(sh, &sfd));
+                                FindClose(sh);
+                            }
+                        }
+                        free(wdir);
+                    }
+                }
+            }
+        }
+        free(pl->items[i].path);
+    }
+    free(pl);
+    return linked;
 }
 
 /* ---------------- status file ---------------- */
@@ -4222,6 +4599,22 @@ static void process_control_file(void) {
             clear_sessions_locked();
             LeaveCriticalSection(&g_lock);
             changed = 1;
+        } else if (strncmp(line, "state", 5) == 0 && line[5] == '\t') {
+            char *sf[6] = {0};
+            int snf = split_tabs(line, sf, 6);
+            if (snf >= 5 && strlen(sf[1]) == 32) {
+                EnterCriticalSection(&g_lock);
+                int is_new = 0;
+                UserState *st = state_find_or_add(sf[1], &is_new);
+                if (st) {
+                    st->position_ticks = (int64_t)strtoll(sf[2], NULL, 10);
+                    st->played = atoi(sf[3]);
+                    st->favorite = atoi(sf[4]);
+                    st->last_played = snf > 5 ? (int64_t)strtoll(sf[5], NULL, 10) : (int64_t)time(NULL);
+                    save_states_locked();
+                }
+                LeaveCriticalSection(&g_lock);
+            }
         } else if (strncmp(line, "revoke", 6) == 0 && (line[6] == '\t' || line[6] == ' ')) {
             const char *key = line + 7;
             while (*key == ' ' || *key == '\t') key++;

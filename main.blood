@@ -95,7 +95,7 @@ fn start_search(mut s: AppState, net_sink: std.sync.Sink<NetReq>, raw_query: str
     set_notice(mut s, "Searching ${s.progress.len()} sources...", 2u64)
 }
 
-fn queue_download(mut s: AppState, id: str, name: str, magnet: str, source: str, dir: str, eng_sink: std.sync.Sink<EngineReq>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn queue_download(mut s: AppState, id: str, name: str, magnet: str, source: str, dir: str, sequential: bool, eng_sink: std.sync.Sink<EngineReq>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let existing = find_download_index(s, id.clone())
     if existing is .Some(ei) {
         if s.downloads[ei].status != DL_FAILED {
@@ -121,7 +121,7 @@ fn queue_download(mut s: AppState, id: str, name: str, magnet: str, source: str,
         status: DL_QUEUED,
         added_at: now_secs_now(),
     })
-    let _ = eng_sink.try_send(EngineReq.Add { id: id.clone(), magnet: final_magnet, dir: target_dir })
+    let _ = eng_sink.try_send(EngineReq.Add { id: id.clone(), magnet: final_magnet, dir: target_dir, sequential })
     let _ = s.now_secs
     // Persist immediately so an unexpected exit still leaves a resumable queue.
     // (Caller has Fs/Env through the provided host; this helper only touches state.)
@@ -194,6 +194,7 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                     apply_update(mut s, u)
                     if was_done && !done_name.is_empty() {
                         let _ = notify_user("Download complete", truncate(clean_text(done_name.clone()), 90u64))
+                        s.local_organize_pending = true
                     }
                 }
                 recompute_seed_totals(mut s)
@@ -393,6 +394,16 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 .None => (),
             }
         }
+        AppEvent.SubtitleFetched { ok, item_id, path, error } => {
+            s.local_subs_busy = false
+            if ok && !path.is_empty() {
+                s.local_scan_dirty = true
+                set_notice(mut s, "Auto-subtitles: English subtitle saved for ${truncate(item_id, 12u64)}.", 1u64)
+            } else {
+                let why = if error.is_empty() { "no English subtitle found".clone() } else { error.clone() }
+                set_notice(mut s, "Auto-subtitles: ${truncate(why, 70u64)}", 2u64)
+            }
+        }
         AppEvent.StreamKeyChecked { context, ok, key, error } => {
             if context == 0u64 {
                 s.stream_setup_checking = false
@@ -493,9 +504,10 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 s.stream_episode_error = if error.is_empty() { "Could not load episodes".clone() } else { error.clone() }
             }
         }
-        AppEvent.ServeMetaDone { ok: _, count: _ } => {
+        AppEvent.ServeMetaDone { ok: _, count } => {
             s.serve_meta_busy = false
             s.serve_last_tick = 0u64
+            if count > 0u64 { s.local_scan_dirty = true }
         }
     }
 }
@@ -718,13 +730,6 @@ fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, r
         set_notice(mut s, "Type a movie, TV show or anime to search.", 0u64)
         return
     }
-    if s.stream_data.api_key.is_empty() {
-        s.workspace = 1u64
-        s.screen = CAT_STREAM
-        s.stream_view = STREAM_VIEW_HOME
-        set_notice(mut s, "Add your TMDB API key first.", 3u64)
-        return
-    }
     s.workspace = 1u64
     s.screen = CAT_STREAM
     s.stream_view = STREAM_VIEW_SEARCH
@@ -737,6 +742,16 @@ fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, r
     reset_stream_images(mut s)
     stream_recent_add(mut s.stream_data, q.clone())
     let _ = save_stream_data(s.stream_data.clone())
+    if s.stream_data.api_key.is_empty() {
+        s.stream_searching = false
+        s.stream_search_done = true
+        if local_matches_count(s.local_items.clone(), q.clone()) > 0u64 {
+            set_notice(mut s, "Showing local library matches - add a TMDB key in Settings for online results.", 0u64)
+        } else {
+            set_notice(mut s, "Add your TMDB API key in Settings to search TMDB online.", 2u64)
+        }
+        return
+    }
     let sent = stream_sink.try_send(StreamReq.Search {
         key: s.stream_data.api_key.clone(),
         lang: s.stream_data.lang.clone(),
@@ -771,7 +786,221 @@ fn begin_stream_details(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) 
     }
 }
 
-fn stop_stream_player(mut s: AppState) needs { WebPlayer } {
+priv fn local_rescan(mut s: AppState, organize: bool, announce: bool) needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    let media = s.config.download_dir.clone()
+    let lib = serve_library_dir()
+    let linked = if organize { local_organize_downloads(media.clone(), lib.clone()) } else { 0u64 }
+    let n = local_run_scan(media.clone(), lib.clone())
+    s.local_items = load_local_library()
+    s.local_loaded = true
+    s.local_scan_tick = s.ticks
+    let extra = if organize { " - ${linked} newly organized" } else { "" }
+    s.local_last_scan = "${n} items${extra}".clone()
+    s.local_scan_dirty = false
+    if announce {
+        set_notice(mut s, "Local Library rescanned: ${s.local_last_scan}", 1u64)
+    }
+}
+
+fn local_save_player_progress(mut s: AppState) needs { std.sys.Env, std.sys.Fs } {
+    if s.player_local_id.is_empty() { return }
+    let id = s.player_local_id.clone()
+    let pos_ticks = s.player_time_ms * 10000u64
+    let dur = s.player_duration_ms
+    let reached_end = s.player_ended || (dur > 0u64 && s.player_time_ms * 10u64 >= dur * 9u64)
+    let old_played = false
+    let fav = false
+    for i in 0..s.local_items.len() {
+        if s.local_items[i].id == id {
+            old_played = s.local_items[i].played
+            fav = s.local_items[i].favorite
+            break
+        }
+    }
+    let played = old_played || reached_end
+    let _ = local_state_apply(id.clone(), pos_ticks, played, fav, s.now_secs, s.serve_status.running)
+    for i in 0..s.local_items.len() {
+        if s.local_items[i].id == id {
+            s.local_items[i].progress_ticks = pos_ticks
+            s.local_items[i].played = played
+            s.local_items[i].favorite = fav
+            break
+        }
+    }
+}
+
+fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs { std.sys.Fs, WebPlayer } {
+    if WebPlayer.available() == 0 {
+        set_notice(mut s, "WebView2 Runtime not detected - install WebView2 to use the built-in theater player.", 3u64)
+        return
+    }
+    let start_ms = it.progress_ticks / 10000u64
+    let html = local_player_html(it.clone(), folder.clone(), file.clone(), start_ms)
+    let hb = std.bytes.of_str(html)
+    let fb = std.bytes.of_str(folder.clone())
+    if WebPlayer.open_html(hb.view_of(), fb.view_of()) == 1 {
+        s.player_active = true
+        s.player_embedded = true
+        s.player_title = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+        s.player_season = it.season
+        s.player_episode = it.episode
+        s.player_episode_name = if it.kind == "episode" { it.name.clone() } else { "".clone() }
+        s.player_source = "Local Library".clone()
+        s.player_url = "torlink.media".clone()
+        s.player_history_key = "".clone()
+        s.player_fullscreen = false
+        s.player_loading = true
+        s.player_failed = false
+        s.player_found = false
+        s.player_playing = false
+        s.player_paused = false
+        s.player_ended = false
+        s.player_time_ms = 0u64
+        s.player_duration_ms = 0u64
+        s.player_blocked = 0u32
+        s.player_local_id = it.id.clone()
+        s.player_local_folder = folder.clone()
+        s.player_local_file = file.clone()
+        s.workspace = 1u64
+        s.screen = CAT_STREAM
+        s.stream_view = STREAM_VIEW_PLAYER
+        s.stream_ctx_open = false
+        s.stream_play_error = "".clone()
+        reset_stream_images(mut s)
+        WebPlayer.clear_exit_fullscreen()
+        WebPlayer.set_fullscreen(0i32)
+        WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+        set_notice(mut s, "Playing from Local Library: ${truncate(local_item_label(it), 46u64)}", 1u64)
+    } else {
+        set_notice(mut s, "Could not start the built-in local theater player.", 3u64)
+    }
+}
+
+fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, ServeSys, AppSys } {
+    stop_stream_player(mut s)
+    if local_ext_playable(it.container.clone()) {
+        let (folder, file) = local_split_path(it.path.clone())
+        local_play_file(mut s, it, folder, file)
+        return
+    }
+    let out = local_remux_path(it.id.clone())
+    if std.sys.Fs.exists(out.clone()) ?? false {
+        let (folder, file) = local_split_path(out)
+        local_play_file(mut s, it, folder, file)
+        return
+    }
+    if AppSys.ffmpeg_available() == 0 {
+        let ext = it.container.clone()
+        set_notice(mut s, "FFmpeg not found - place ffmpeg.exe in tools\\ffmpeg.exe or PATH to remux ${ext} files for playback.", 3u64)
+        return
+    }
+    let (ofolder, _ofile) = local_split_path(out.clone())
+    match (try std.sys.Fs.make_dir_all(ofolder)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let sb = std.bytes.of_str(it.path.clone())
+    let ob = std.bytes.of_str(out.clone())
+    if AppSys.ffmpeg_remux(sb.view_of(), ob.view_of()) == 0 {
+        set_notice(mut s, "Could not start FFmpeg remux for this file.", 3u64)
+        return
+    }
+    s.local_pending_id = it.id.clone()
+    s.local_pending_out = out
+    s.local_pending_started = s.ticks
+    set_notice(mut s, "Remuxing ${truncate(local_item_label(it), 40u64)} to MP4 with FFmpeg - playback starts automatically when ready...", 2u64)
+}
+
+fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs, AppSys, ServeSys, WebPlayer } {
+    if !s.local_loaded {
+        s.local_items = load_local_library()
+        s.local_loaded = true
+        s.local_scan_tick = s.ticks
+    }
+    if s.local_ffmpeg_tick == 0u64 || s.ticks - s.local_ffmpeg_tick >= 300u64 {
+        s.local_ffmpeg_tick = s.ticks
+        s.local_ffmpeg = AppSys.ffmpeg_available() != 0
+    }
+    if s.local_organize_pending {
+        s.local_organize_pending = false
+        local_rescan(mut s, true, false)
+        set_notice(mut s, "Local Library updated after download: ${s.local_last_scan}", 1u64)
+    }
+    if s.local_scan_dirty {
+        local_rescan(mut s, false, false)
+    }
+    if s.workspace == 1u64 && s.screen == CAT_STREAM && s.serve_cfg.enabled
+        && (s.local_scan_tick == 0u64 || s.ticks - s.local_scan_tick >= 600u64) {
+        local_rescan(mut s, true, false)
+    }
+    if !s.local_pending_id.is_empty() {
+        let out = s.local_pending_out.clone()
+        if std.sys.Fs.exists(out.clone()) ?? false {
+            let id = s.local_pending_id.clone()
+            s.local_pending_id = "".clone()
+            s.local_pending_out = "".clone()
+            match local_item_by_id(s.local_items.clone(), id.clone()) {
+                .Some(it) => {
+                    let (folder, file) = local_split_path(out.clone())
+                    local_play_file(mut s, it, folder, file)
+                }
+                .None => (),
+            }
+            local_rescan(mut s, false, false)
+        } else {
+            let failed = std.sys.Fs.exists("${out}.failed".clone()) ?? false
+            let timed_out = s.local_pending_started > 0u64 && s.ticks - s.local_pending_started > 18000u64
+            if failed || timed_out {
+                s.local_pending_id = "".clone()
+                s.local_pending_out = "".clone()
+                set_notice(mut s, "FFmpeg remux failed or timed out for this file - try another file or install a full FFmpeg build.", 3u64)
+            }
+        }
+    }
+    if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_LOCAL
+        && !s.stream_data.os_api_key.is_empty() && !s.local_subs_busy
+        && (s.local_subs_tick == 0u64 || s.ticks - s.local_subs_tick >= 60u64) {
+        let candidate = false
+        let chosen = LocalItem {}
+        for i in 0..s.local_items.len() {
+            let it = s.local_items[i].clone()
+            let has_en = false
+            for sub in it.subs {
+                if sub.lang == "en" || sub.lang == "eng" { has_en = true }
+            }
+            if has_en { continue }
+            if s.local_subs_tried.contains(it.id.clone()) { continue }
+            chosen = it
+            candidate = true
+            break
+        }
+        if candidate {
+            s.local_subs_tried.push(chosen.id.clone())
+            let out_path = local_sidecar_target(chosen.clone(), "en".clone())
+            let year = if chosen.year > 0u64 { "${chosen.year}" } else { "".clone() }
+            let season = if chosen.kind == "episode" { chosen.season } else { 0u64 }
+            let episode = if chosen.kind == "episode" { chosen.episode } else { 0u64 }
+            let sent = stream_sink.try_send(StreamReq.FetchSubtitle {
+                key: s.stream_data.os_api_key.clone(),
+                query: local_subtitle_prompt(chosen.clone()),
+                year,
+                season,
+                episode,
+                out_path,
+                item_id: chosen.id.clone(),
+            })
+            if sent is .Ok(_) {
+                s.local_subs_busy = true
+                s.local_subs_tick = s.ticks
+            }
+        }
+    }
+}
+
+fn stop_stream_player(mut s: AppState) needs { WebPlayer, std.sys.Env, std.sys.Fs } {
+    if s.player_active && !s.player_local_id.is_empty() {
+        local_save_player_progress(mut s)
+    }
     if s.player_active {
         if s.player_fullscreen { WebPlayer.set_fullscreen(0i32) }
         WebPlayer.close()
@@ -787,6 +1016,9 @@ fn stop_stream_player(mut s: AppState) needs { WebPlayer } {
         s.player_time_ms = 0u64
         s.player_duration_ms = 0u64
     }
+    s.player_local_id = "".clone()
+    s.player_local_folder = "".clone()
+    s.player_local_file = "".clone()
 }
 
 fn current_stream_url(s: AppState, season: u64, episode: u64) -> (str, str) {
@@ -958,9 +1190,10 @@ fn handle_msg(
             s.ticks += 1u64
             s.now_secs = now_secs_now()
             drain_events(mut s, evt_ch)
+            local_tick(mut s, stream_sink)
             schedule_thumbs(mut s, thumb_sink)
             serve_tick(mut s)
-            if s.serve_cfg.enabled && !s.stream_data.api_key.is_empty() && !s.serve_meta_busy
+            if !s.stream_data.api_key.is_empty() && !s.serve_meta_busy
                 && (s.serve_meta_tick == 0u64 || s.ticks - s.serve_meta_tick >= 150u64) {
                 let sent_meta = stream_sink.try_send(StreamReq.EnrichServe {
                     key: s.stream_data.api_key.clone(),
@@ -1017,7 +1250,11 @@ fn handle_msg(
                 s.player_duration_ms = WebPlayer.duration_ms()
                 let blk = WebPlayer.blocked()
                 if blk > s.player_blocked { s.player_blocked = blk }
-                if s.player_duration_ms > 0u64 {
+                if !s.player_local_id.is_empty() {
+                    if s.ticks % 20u64 == 0u64 || s.player_ended {
+                        local_save_player_progress(mut s)
+                    }
+                } else if s.player_duration_ms > 0u64 {
                     let newly_watched = stream_history_update_progress(mut s.stream_data, s.player_history_key.clone(), s.player_time_ms, s.player_duration_ms)
                     if newly_watched {
                         set_notice(mut s, "Finished: ${truncate(s.player_title.clone(), 44u64)} - added to watched", 1u64)
@@ -1073,7 +1310,7 @@ fn handle_msg(
             match parse_input(raw.clone()) {
                 .Some(m) => {
                     let dir = s.config.download_dir.clone()
-                    if queue_download(mut s, m.info_hash.clone(), m.name.clone(), m.magnet.clone(), "".clone(), dir, eng_sink) {
+                    if queue_download(mut s, m.info_hash.clone(), m.name.clone(), m.magnet.clone(), "".clone(), dir, s.config.sequential_download, eng_sink) {
                         s.screen = CAT_DOWNLOADS
                         s.query = "".clone()
                     }
@@ -1090,6 +1327,7 @@ fn handle_msg(
         Msg.PickNav(nav) => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.palette_open = false
             if nav <= CAT_ANIME {
                 s.cat = nav
                 s.screen = nav
@@ -1122,7 +1360,7 @@ fn handle_msg(
             match selected_result(s) {
                 .Some(r) => {
                     let dir = s.config.download_dir.clone()
-                    let _ = queue_download(mut s, r.info_hash.clone(), r.name.clone(), r.magnet.clone(), r.source.clone(), dir, eng_sink)
+                    let _ = queue_download(mut s, r.info_hash.clone(), r.name.clone(), r.magnet.clone(), r.source.clone(), dir, s.config.sequential_download, eng_sink)
                 }
                 .None => (),
             }
@@ -1131,7 +1369,7 @@ fn handle_msg(
             if i < s.visible.len() {
                 let r = s.visible[i].clone()
                 let dir = s.config.download_dir.clone()
-                let _ = queue_download(mut s, r.info_hash.clone(), r.name.clone(), r.magnet.clone(), r.source.clone(), dir, eng_sink)
+                let _ = queue_download(mut s, r.info_hash.clone(), r.name.clone(), r.magnet.clone(), r.source.clone(), dir, s.config.sequential_download, eng_sink)
             }
         }
         Msg.CopyMagnet => {
@@ -1201,7 +1439,7 @@ fn handle_msg(
                     s.downloads[i].speed = 0u64
                     s.downloads[i].peers = 0u64
                     s.downloads[i].eta = 0u64
-                    let _ = eng_sink.try_send(EngineReq.Retry { id: d.id.clone(), magnet: fm, dir: d.dir.clone() })
+                    let _ = eng_sink.try_send(EngineReq.Retry { id: d.id.clone(), magnet: fm, dir: d.dir.clone(), sequential: s.config.sequential_download })
                     set_notice(mut s, "Retrying: ${truncate(clean_text(d.name.clone()), 44u64)}", 2u64)
                     persist_state(s)
                 }
@@ -1266,7 +1504,7 @@ fn handle_msg(
             if i < s.history.len() {
                 let h = s.history[i].clone()
                 let dir = s.config.download_dir.clone()
-                if queue_download(mut s, h.id.clone(), h.name.clone(), h.magnet.clone(), h.source.clone(), dir, eng_sink) {
+                if queue_download(mut s, h.id.clone(), h.name.clone(), h.magnet.clone(), h.source.clone(), dir, s.config.sequential_download, eng_sink) {
                     s.screen = CAT_DOWNLOADS
                 }
             }
@@ -1394,6 +1632,7 @@ fn handle_msg(
         Msg.SetWorkspace(w) => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.palette_open = false
             reset_stream_images(mut s)
             if w == 1u64 {
                 s.workspace = 1u64
@@ -1415,9 +1654,14 @@ fn handle_msg(
         Msg.PickStreamView(view) => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.palette_open = false
             s.workspace = 1u64
             s.screen = CAT_STREAM
-            if s.stream_data.api_key.is_empty() {
+            if view == STREAM_VIEW_LOCAL {
+                s.stream_view = STREAM_VIEW_LOCAL
+                reset_stream_images(mut s)
+                local_rescan(mut s, true, false)
+            } else if s.stream_data.api_key.is_empty() {
                 s.stream_view = STREAM_VIEW_HOME
             } else if view == STREAM_VIEW_HOME {
                 s.stream_view = STREAM_VIEW_HOME
@@ -1729,6 +1973,13 @@ fn handle_msg(
             let _ = save_stream_data(s.stream_data.clone())
             set_notice(mut s, "Watch history cleared.", 0u64)
         }
+        Msg.OpenOpenSubtitlesPage => {
+            let url = "https://www.opensubtitles.com/consumers".clone()
+            match open_url_safe(url.clone()) {
+                .Ok(_) => set_notice(mut s, "Opened OpenSubtitles API consumers page in your browser.", 0u64),
+                .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
+            }
+        }
         Msg.OpenTmdbKeyPage => {
             let url = "https://www.themoviedb.org/settings/api".clone()
             match open_url_safe(url.clone()) {
@@ -1737,12 +1988,16 @@ fn handle_msg(
             }
         }
         Msg.StreamPlayerClose => {
+            let was_local = !s.player_local_id.is_empty()
             if s.player_duration_ms > 0u64 && !s.player_history_key.is_empty() {
                 let _ = stream_history_update_progress(mut s.stream_data, s.player_history_key.clone(), s.player_time_ms, s.player_duration_ms)
                 let _ = save_stream_data(s.stream_data.clone())
             }
             stop_stream_player(mut s)
-            s.stream_view = STREAM_VIEW_DETAILS
+            s.stream_view = if was_local { STREAM_VIEW_LOCAL } else { STREAM_VIEW_DETAILS }
+            if was_local {
+                s.local_scan_dirty = true
+            }
             reset_stream_images(mut s)
         }
         Msg.StreamPlayerFullscreen => {
@@ -2002,6 +2257,74 @@ fn handle_msg(
                 s.serve_msg_ok = false
             }
         }
+        Msg.LocalRefresh => {
+            s.palette_open = false
+            local_rescan(mut s, true, true)
+        }
+        Msg.LocalOrganize => {
+            s.palette_open = false
+            local_rescan(mut s, true, true)
+        }
+        Msg.LocalPlay(it) => {
+            s.palette_open = false
+            local_play_item(mut s, it)
+        }
+        Msg.LocalFilterChanged(text) => {
+            s.local_filter = text
+        }
+        Msg.SettingsFilterChanged(text) => {
+            s.settings_filter = text
+        }
+        Msg.PaletteOpen => {
+            s.palette_open = true
+            s.palette_query = "".clone()
+        }
+        Msg.PaletteClose => {
+            s.palette_open = false
+        }
+        Msg.PaletteQueryChanged(text) => {
+            s.palette_query = text
+        }
+        Msg.StreamOsKeyChanged(text) => {
+            s.os_key_input = text
+            s.os_key_msg = "".clone()
+        }
+        Msg.StreamSaveOsKey => {
+            let key = s.os_key_input.trim().clone()
+            if key.is_empty() {
+                s.os_key_msg = "Paste an OpenSubtitles API key first.".clone()
+                s.os_key_ok = false
+            } else {
+                s.stream_data.os_api_key = key.clone()
+                s.stream_data.os_api_key_protected = "".clone()
+                let ok = save_stream_data(s.stream_data.clone())
+                s.os_key_ok = ok
+                s.os_key_msg = if ok { "OpenSubtitles key saved (DPAPI-protected). Auto-subtitles are enabled for the Local Library.".clone() } else { "Could not save the OpenSubtitles key.".clone() }
+                if ok { set_notice(mut s, "OpenSubtitles key saved - automatic English subtitles enabled.", 1u64) }
+            }
+        }
+        Msg.StreamClearOsKey => {
+            s.stream_data.os_api_key = "".clone()
+            s.stream_data.os_api_key_protected = "".clone()
+            let ok = save_stream_data(s.stream_data.clone())
+            s.os_key_input = "".clone()
+            s.os_key_ok = ok
+            s.os_key_msg = "OpenSubtitles key cleared.".clone()
+            set_notice(mut s, "OpenSubtitles auto-subtitles disabled.", 0u64)
+        }
+        Msg.ToggleSequentialDownload => {
+            s.config.sequential_download = !s.config.sequential_download
+            let saved = save_config(s.config.clone())
+            if saved {
+                if s.config.sequential_download {
+                    set_notice(mut s, "Sequential download enabled - aria2 prioritizes the head and tail of each file for fast previewing.", 1u64)
+                } else {
+                    set_notice(mut s, "Sequential download disabled - aria2 uses default piece priorities.", 0u64)
+                }
+            } else {
+                set_notice(mut s, "Could not save sequential download setting.", 3u64)
+            }
+        }
         Msg.ToggleCloseToTray => {
             s.config.close_to_tray = !s.config.close_to_tray
             let saved = save_config(s.config.clone())
@@ -2041,6 +2364,19 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if args.len() >= 1u64 && args[0u64] == "--apply-update" { return apply_update_mode(args) }
         if args.len() >= 1u64 && args[0u64] == "--serve" { return serve_mode() }
+        if args.len() >= 1u64 && (args[0u64] == "--library-scan" || args[0u64] == "--library-organize") {
+            let media = if args.len() >= 2u64 {
+                args[1u64].clone()
+            } else {
+                load_config().download_dir.clone()
+            }
+            let lib = serve_library_dir()
+            let linked = if args[0u64] == "--library-organize" { local_organize_downloads(media.clone(), lib.clone()) } else { 0u64 }
+            let n = local_run_scan(media, lib)
+            let _ = n
+            let _ = linked
+            return 0
+        }
         if args.len() >= 1u64 && args[0u64] == "--prefetch" {
             let force = args.len() >= 2u64 && (args[1u64] == "--force" || args[1u64] == "-f")
             return prefetch_mode(force)
@@ -2049,6 +2385,13 @@ pub fn main() -> u8 {
         let exe_path = if args.len() > 0u64 { args[0u64].clone() } else { "".clone() }
         let exe_dir = exe_dir_of(exe_path)
         let state = new_state()
+        if args.len() >= 1u64 && args[0u64] == "--open-local" {
+            state.workspace = 1u64
+            state.screen = CAT_STREAM
+            state.stream_view = STREAM_VIEW_LOCAL
+            state.local_items = load_local_library()
+            state.local_loaded = true
+        }
         state.webview_ready = WebPlayer.available() != 0
         state.installed_app = AppSys.is_installed() != 0
         state.autostart_enabled = AppSys.autostart_enabled() != 0
@@ -2060,6 +2403,7 @@ pub fn main() -> u8 {
             state.serve_cfg.media_dir = state.config.download_dir.clone()
             let _ = save_serve_cfg(state.serve_cfg.clone())
         }
+        state.os_key_input = state.stream_data.os_api_key.clone()
         state.serve_user_input = state.serve_cfg.username.clone()
         state.serve_pass_input = state.serve_cfg.password.clone()
         state.serve_port_input = "${state.serve_cfg.port}"
@@ -2128,7 +2472,7 @@ pub fn main() -> u8 {
                     state.downloads[i].status = DL_QUEUED
                     state.downloads[i].speed = 0u64
                     state.downloads[i].peers = 0u64
-                    let _ = eng_sink.try_send(EngineReq.Add { id, magnet: fm, dir })
+                    let _ = eng_sink.try_send(EngineReq.Add { id, magnet: fm, dir, sequential: state.config.sequential_download })
                 }
             }
             // Stream is the default workspace; the Torrents curated library loads lazily

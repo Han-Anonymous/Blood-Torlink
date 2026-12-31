@@ -209,6 +209,8 @@ fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, popup_left:
             scale: if hovered { 1.035 } else { 1.0 },
             anchor_x: 0.5,
             anchor_y: 0.5,
+            fade_enter: true,
+            enter_dy: 4.0,
             animate: true,
         })
         v.col("${key}_card", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: card_h }, gap: 4.0, style: content_st }) { mut v =>
@@ -538,14 +540,187 @@ fn draw_stream_browse(s: AppState, mut v: ui.View<Msg>) {
 
 // ---------------- search ----------------
 
+// ---------------- local library ----------------
+
+fn local_card(s: AppState, it: LocalItem, width: f32, key: str, mut v: ui.View<Msg>) {
+    let card_h = (width - 12.0) * 1.5 + 60.0
+    let card_id = v.scope_id().child(key)
+    let hovered = v.hover_within(card_id)
+    let tone = if it.kind == "episode" { ui.Color.srgb(96u8, 165u8, 250u8, 1.0) } else { ui.Color.srgb(52u8, 211u8, 153u8, 1.0) }
+    let pw = width - 12.0
+    let ph = pw * 1.5
+    let content_bg = if hovered { ui.Color.over_srgb(c_card(), tone, 0.11) } else { c_card() }
+    let content_st = v.style(ui.Style {
+        bg: .Some(content_bg),
+        hover_bg: .Some(content_bg),
+        border_w: 1.0,
+        border: .Some(if hovered { tone.scale_alpha(0.85) } else { c_border() }),
+        radius: 12.0,
+        pad: ui.Insets.xy(6.0, 6.0),
+        shadow_blur: if hovered { 18.0 } else { 0.0 },
+        shadow_dy: if hovered { 6.0 } else { 0.0 },
+        shadow_alpha: if hovered { 0.34 } else { 0.0 },
+        scale: if hovered { 1.035 } else { 1.0 },
+        anchor_x: 0.5,
+        anchor_y: 0.5,
+        fade_enter: true,
+        enter_dy: 4.0,
+        animate: true,
+    })
+    let title = if it.kind == "episode" {
+        let sn = if it.season < 10u64 { "0${it.season}" } else { "${it.season}" }
+        let ep = if it.episode < 10u64 { "0${it.episode}" } else { "${it.episode}" }
+        "${it.series_name}  S${sn}E${ep}".clone()
+    } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+    let meta = local_item_subtitle(it.clone())
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: card_h }, gap: 4.0, style: content_st }) { mut v =>
+        v.on_click(Msg.LocalPlay(it.clone()))
+        v.stack("${key}_poster_wrap", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph } }) { mut v =>
+            stream_poster_box(s, it.poster.clone(), pw, ph, 8.0, "${key}_img", mut v)
+            v.col("${key}_pbadges", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+                v.row("${key}_ptop", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    if !it.rating_text.is_empty() {
+                        poster_badge(mut v, "score", "star.fill", it.rating_text.clone(), tone)
+                    }
+                    v.space()
+                    poster_badge(mut v, "type", if it.kind == "episode" { "display" } else { "video.fill" }, if it.kind == "episode" { "Episode".clone() } else { "Movie".clone() }, tone)
+                }
+                v.space()
+                v.row("${key}_pbot", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    if it.played {
+                        poster_badge(mut v, "watched", "checkmark.circle.fill", "Played".clone(), c_good())
+                    } else if it.progress_ticks > 0u64 {
+                        let mins = it.progress_ticks / 600_000_000u64
+                        poster_badge(mut v, "resume", "play.fill", "Resume ${mins}m".clone(), c_warn())
+                    }
+                    if it.subs.len() > 0u64 {
+                        poster_badge(mut v, "subs", "captions.bubble", "${it.subs.len()}", c_accent2())
+                    }
+                }
+            }
+        }
+        v.text("${key}_title", truncate(title, 30u64), ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text()))
+        if !it.played && it.progress_ticks > 0u64 && it.runtime_ticks > 0u64 {
+            let pfrac: f32 = (it.progress_ticks.to_f32() / it.runtime_ticks.to_f32()).clamp(0.0, 1.0)
+            if pfrac > 0.01 && pfrac < 0.95 {
+                ui.kit.progress_bar(mut v, "${key}_prog", pfrac, pw, .Dark)
+            }
+        }
+        v.row("${key}_meta", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+            v.text("m", truncate(meta, 22u64), ts(mut v, 10.0, ui.FACE_MEDIUM, c_muted()))
+            v.space()
+            v.row("tone_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(tone), corners: .Circle }) }) { mut _v => }
+        }
+    }
+}
+
+fn local_grid(s: AppState, items: Vec<LocalItem>, prefix: str, mut v: ui.View<Msg>) {
+    let n = items.len()
+    if n == 0u64 { return }
+    let vp_w = v.vp().w
+    let usable = vp_w - 194.0 - 44.0
+    let min_w = 132.0
+    let gap = 10.0
+    let fit_f = (usable + gap) / (min_w + gap)
+    let fit = if fit_f < 2.0 { 2u64 } else if fit_f > 12.0 { 12u64 } else { fit_f.to_u64() }
+    let cols = if n < fit { n } else { fit }
+    let spread = (usable - (cols - 1u64).to_f32() * gap) / cols.to_f32()
+    let card_w = if spread < 118.0 { 118.0 } else if spread > 190.0 { 190.0 } else { spread }
+    let rows = (n + cols - 1u64) / cols
+    for r in 0..rows {
+        v.row("${prefix}_r${r}", ui.Box { h: .Hug, gap: gap }) { mut v =>
+            for c in 0..cols {
+                let idx = r * cols + c
+                if idx >= n { break }
+                local_card(s, items[idx].clone(), card_w, "${prefix}_${idx}", mut v)
+            }
+        }
+    }
+}
+
+fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
+    let screen_st = screen_style(mut v)
+    let filtered = local_filter_items(s.local_items.clone(), s.local_filter.clone())
+    let sub = if s.local_items.len() == 0u64 {
+        "No local media scanned yet - downloads and organized library files appear here".clone()
+    } else {
+        "${filtered.len()} of ${s.local_items.len()} items  -  ${s.local_last_scan}".clone()
+    }
+    v.col("local_library", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
+        v.row("ll_head", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
+            icon_tile(mut v, "ll_ic", "folder", c_good().scale_alpha(0.13), c_good(), 38.0, 10.0)
+            v.col("ll_titles", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("ll_t", "Local Library", ts(mut v, 20.0, ui.FACE_SEMIBOLD, c_text()))
+                v.text("ll_s", sub, ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
+            }
+            v.space()
+            action_button(mut v, "ll_organize", "folder", "Organize", .Hug, 34.0, 1u64, .LocalOrganize)
+            action_button(mut v, "ll_rescan", "arrow.clockwise", "Rescan", .Hug, 34.0, 0u64, .LocalRefresh)
+        }
+        v.row("ll_tools", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
+            let f_st = field_style(mut v)
+            let spec = ui.FieldSpec { w: .Fixed { pt: 300.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
+            v.field("local_filter", "Filter movies, shows, genres, year...", s.local_filter.clone(), spec, |move text| Msg.LocalFilterChanged(text))
+            if !s.local_filter.is_empty() {
+                action_button(mut v, "ll_clear_filter", "xmark", "Clear", .Hug, 32.0, 3u64, .LocalFilterChanged("".clone()))
+            }
+            v.space()
+            if s.local_ffmpeg {
+                icon_pill(mut v, "ll_ff_pill", "checkmark.circle.fill", "FFmpeg ready", c_good(), 10.0)
+            } else {
+                icon_pill(mut v, "ll_ff_pill", "info.circle", "FFmpeg optional (MP4/WebM direct)", c_faint(), 10.0)
+            }
+            if !s.stream_data.os_api_key.is_empty() {
+                icon_pill(mut v, "ll_os_pill", "captions.bubble", "Auto-subtitles on", c_accent2(), 10.0)
+            }
+            if s.local_subs_busy {
+                ui.kit.spinner(mut v, "ll_sub_spin", 14.0, c_accent2())
+            }
+        }
+        if !s.local_pending_id.is_empty() {
+            v.row("ll_remux_row", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
+                ui.kit.spinner(mut v, "ll_remux_spin", 15.0, c_warn())
+                v.text("ll_remux_txt", "FFmpeg is remuxing your video to a faststart MP4 - playback will start automatically when ready.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_warn()))
+            }
+        }
+        v.scroll("ll_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            if s.local_items.len() == 0u64 {
+                let ec = card_style(mut v)
+                v.col("ll_empty", ui.Box { h: .Hug, gap: 10.0, align: .Center, style: ec }) { mut v =>
+                    v.spacer("sp", .Fill, .Fixed { pt: 8.0 })
+                    icon_tile(mut v, "ll_empty_ic", "folder", c_good().scale_alpha(0.13), c_good(), 48.0, 13.0)
+                    v.text("ll_empty_t", "Your local library is empty", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
+                    let msg = "Download a movie or show, then press Rescan. Torlink hardlinks organized files into the library folder (keeping your downloads seeding) and reads metadata, artwork, sidecar subtitles and shared Streamyfin progress.".clone()
+                    v.text("ll_empty_m", msg, ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
+                    v.row("ll_empty_actions", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        action_button(mut v, "ll_empty_rescan", "arrow.clockwise", "Rescan library", .Hug, 36.0, 0u64, .LocalRefresh)
+                        action_button(mut v, "ll_empty_dl", "arrow.down.circle", "Go to downloads", .Hug, 36.0, 1u64, .PickNav(CAT_DOWNLOADS))
+                    }
+                    v.spacer("sp2", .Fill, .Fixed { pt: 8.0 })
+                }
+            } else if filtered.len() == 0u64 {
+                v.col("ll_none", ui.Box { h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 30.0), style: card_style(mut v) }) { mut v =>
+                    icon_tile(mut v, "ll_none_ic", "magnifyingglass", c_accent().scale_alpha(0.13), c_accent2(), 44.0, 12.0)
+                    v.text("ll_none_t", "No library items match this filter", ts(mut v, 16.0, ui.FACE_SEMIBOLD, c_text()))
+                    action_button(mut v, "ll_none_clear", "xmark", "Clear filter", .Hug, 34.0, 1u64, .LocalFilterChanged("".clone()))
+                }
+            } else {
+                local_grid(s, filtered, "local", mut v)
+                v.spacer("ll_bottom", .Fill, .Fixed { pt: 10.0 })
+            }
+        }
+    }
+}
+
 fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
+    let local_hits = local_filter_items(s.local_items.clone(), s.stream_submitted.clone())
     let sub = if s.stream_searching {
-        "Searching TMDB for \"${truncate(s.stream_submitted.clone(), 36u64)}\"..."
+        "Searching TMDB for \"${truncate(s.stream_submitted.clone(), 36u64)}\"...".clone()
     } else if s.stream_submitted.is_empty() {
-        "Search movies, TV shows and anime using the search box above".clone()
+        "Search movies, TV shows and anime, plus your local library".clone()
     } else {
-        "${s.stream_results.len()} results for \"${truncate(s.stream_submitted.clone(), 36u64)}\"".clone()
+        "${s.stream_results.len()} TMDB + ${local_hits.len()} local results for \"${truncate(s.stream_submitted.clone(), 30u64)}\"".clone()
     }
     v.col("stream_search", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
         v.row("ss_head", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
@@ -559,18 +734,13 @@ fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
                 action_button(mut v, "ss_retry", "arrow.clockwise", "Retry", .Hug, 34.0, 1u64, .StreamSearchSubmit)
             }
         }
-        if s.stream_searching {
-            v.col("ss_loading", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-                ui.kit.spinner(mut v, "ss_spin", 28.0, c_accent2())
-                v.text("ss_load_txt", "Searching TMDB...", ts(mut v, 13.0, ui.FACE_MEDIUM, c_muted()))
-            }
-        } else if s.stream_submitted.is_empty() {
+        if s.stream_submitted.is_empty() {
             v.scroll("ss_recent_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
                 if s.stream_data.recent_searches.len() == 0u64 {
                     v.col("ss_empty", ui.Box { h: .Hug, gap: 10.0, align: .Center, pad: ui.Insets.xy(20.0, 24.0), style: card_style(mut v) }) { mut v =>
                         icon_tile(mut v, "ss_empty_ic", "magnifyingglass", c_accent().scale_alpha(0.13), c_accent2(), 46.0, 12.0)
-                        v.text("ss_empty_t", "Search TMDB", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
-                        v.text("ss_empty_m", "Type a movie, series or anime in the search bar above and press Enter.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
+                        v.text("ss_empty_t", "Search TMDB and your Library", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
+                        v.text("ss_empty_m", "Type a movie, series or anime in the search bar above and press Enter. Matching local files appear first and play instantly.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
                     }
                 } else {
                     stream_section_title(mut v, "ss_rec_title", "clock.arrow.circlepath", "Recent searches".clone(), "Stored locally".clone())
@@ -592,22 +762,42 @@ fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
                 }
                 v.spacer("ss_recent_bottom", .Fill, .Fixed { pt: 10.0 })
             }
-        } else if !s.stream_search_error.is_empty() {
-            v.col("ss_error", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(40.0, 20.0) }) { mut v =>
-                icon_tile(mut v, "ss_err_ic", "exclamationmark.triangle.fill", c_warn().scale_alpha(0.13), c_warn(), 48.0, 13.0)
-                v.text("ss_err_t", "Search failed", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
-                v.text("ss_err_m", s.stream_search_error.clone(), ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
-                action_button(mut v, "ss_err_retry", "arrow.clockwise", "Try again", .Hug, 36.0, 0u64, .StreamSearchSubmit)
-            }
-        } else if s.stream_results.len() == 0u64 {
-            v.col("ss_none", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(40.0, 20.0) }) { mut v =>
-                icon_tile(mut v, "ss_none_ic", "magnifyingglass", c_accent().scale_alpha(0.13), c_accent2(), 48.0, 13.0)
-                v.text("ss_none_t", "No results found", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
-                v.text("ss_none_m", "Try a different spelling or another title.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
-            }
         } else {
             v.scroll("ss_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
-                stream_grid(s, s.stream_results.clone(), "search", 40u64, mut v)
+                if local_hits.len() > 0u64 {
+                    stream_section_title(mut v, "ss_local_title", "folder", "In your library".clone(), "${local_hits.len()} playable locally - click to play".clone())
+                    local_grid(s, local_hits.clone(), "search_local", mut v)
+                    v.spacer("ss_local_gap", .Fill, .Fixed { pt: 4.0 })
+                }
+                if s.stream_searching {
+                    v.col("ss_loading", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(20.0, 26.0) }) { mut v =>
+                        ui.kit.spinner(mut v, "ss_spin", 24.0, c_accent2())
+                        v.text("ss_load_txt", "Searching TMDB...", ts(mut v, 13.0, ui.FACE_MEDIUM, c_muted()))
+                    }
+                } else if !s.stream_search_error.is_empty() {
+                    v.col("ss_error", ui.Box { h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 22.0), style: card_style(mut v) }) { mut v =>
+                        icon_tile(mut v, "ss_err_ic", "exclamationmark.triangle.fill", c_warn().scale_alpha(0.13), c_warn(), 44.0, 12.0)
+                        v.text("ss_err_t", "TMDB search failed", ts(mut v, 16.0, ui.FACE_SEMIBOLD, c_text()))
+                        v.text("ss_err_m", s.stream_search_error.clone(), ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
+                        action_button(mut v, "ss_err_retry", "arrow.clockwise", "Try again", .Hug, 36.0, 0u64, .StreamSearchSubmit)
+                    }
+                } else if s.stream_results.len() == 0u64 {
+                    if local_hits.len() == 0u64 {
+                        v.col("ss_none", ui.Box { h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 24.0), style: card_style(mut v) }) { mut v =>
+                            icon_tile(mut v, "ss_none_ic", "magnifyingglass", c_accent().scale_alpha(0.13), c_accent2(), 46.0, 12.0)
+                            v.text("ss_none_t", "No results found", ts(mut v, 16.0, ui.FACE_SEMIBOLD, c_text()))
+                            let hint = if s.stream_data.api_key.is_empty() { "No local matches. Add a TMDB API key in Settings to search online.".clone() } else { "Try a different spelling or another title.".clone() }
+                            v.text("ss_none_m", hint, ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
+                        }
+                    } else if s.stream_data.api_key.is_empty() {
+                        v.text("ss_nokey_hint", "Add a TMDB API key in Settings to include online results.".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
+                    } else {
+                        v.text("ss_no_tmdb", "No additional TMDB results for this search.".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
+                    }
+                } else {
+                    stream_section_title(mut v, "ss_tmdb_title", "sparkles", "TMDB results".clone(), "${s.stream_results.len()} found online".clone())
+                    stream_grid(s, s.stream_results.clone(), "search", 40u64, mut v)
+                }
                 v.spacer("ss_bottom", .Fill, .Fixed { pt: 10.0 })
             }
         }
@@ -974,11 +1164,14 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
             v.space()
             action_button(mut v, "pl_reload", "arrow.clockwise", "Reload", .Hug, 32.0, 1u64, .StreamPlayerReload)
             action_button(mut v, "pl_fs", "arrow.up.and.down", "Fullscreen", .Hug, 32.0, 1u64, .StreamPlayerFullscreen)
-            action_button(mut v, "pl_browser", "arrow.up.right.square", "Browser", .Hug, 32.0, 1u64, .StreamPlayerOpenBrowser)
+            if s.player_local_id.is_empty() {
+                action_button(mut v, "pl_browser", "arrow.up.right.square", "Browser", .Hug, 32.0, 1u64, .StreamPlayerOpenBrowser)
+            }
         }
         v.col("pl_stage", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
             v.system_symbol("pl_stage_ic", "play.circle", 54.0, 46.0, 1u8, ui.IconTint.Color { color: c_faint().scale_alpha(0.5) })
-            v.text("pl_stage_txt", "Embedded WebView2 player", ts(mut v, 12.0, ui.FACE_MEDIUM, c_faint()))
+            let stage_txt = if !s.player_local_id.is_empty() { "Local theater player - video plays from disk".clone() } else { "Embedded WebView2 player".clone() }
+            v.text("pl_stage_txt", stage_txt, ts(mut v, 12.0, ui.FACE_MEDIUM, c_faint()))
         }
         v.col("pl_foot", ui.Box { h: .Fixed { pt: 60.0 }, gap: 5.0, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
             v.row("pl_statusrow", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -1003,7 +1196,11 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                     icon_pill(mut v, "pl_blocked", "eye.slash", "${s.player_blocked} blocked", c_accent2(), 9.5)
                 }
             }
-            let hint = "Popups and known ad/tracker hosts are blocked. Playback progress and watched status are saved automatically.".clone()
+            let hint = if !s.player_local_id.is_empty() {
+                "Local theater: hardware-decoded playback via WebView2. Sidecar VTT/SRT subtitles are available in the player's CC menu; progress syncs with Streamyfin.".clone()
+            } else {
+                "Popups and known ad/tracker hosts are blocked. Playback progress and watched status are saved automatically.".clone()
+            }
             v.text("pl_hint", hint, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
         }
     }
@@ -1012,6 +1209,10 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
 // ---------------- main dispatch ----------------
 
 pub fn draw_stream_app(s: AppState, mut v: ui.View<Msg>) {
+    if s.stream_view == STREAM_VIEW_LOCAL {
+        draw_stream_local(s, mut v)
+        return
+    }
     if s.stream_data.api_key.is_empty() {
         draw_stream_setup(s, mut v)
         return

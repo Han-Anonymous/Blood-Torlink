@@ -14,6 +14,7 @@ pub struct Config {
     pub trackers: Vec<str> = [],
     pub indexers: Vec<IndexerCfg> = [],
     pub close_to_tray: bool = false,
+    pub sequential_download: bool = true,
 }
 
 pub fn local_app_data() -> str needs { std.sys.Env } {
@@ -170,6 +171,7 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
         trackers: cfg_read_str_array(root, "trackers"),
         indexers: cfg_read_indexers(root),
         close_to_tray: cfg_read_bool(root, "closeToTray", false),
+        sequential_download: cfg_read_bool(root, "sequentialDownload", true),
     }
 }
 
@@ -191,7 +193,8 @@ pub fn config_to_json(cfg: Config) -> str {
         out.push("]}")
     }
     out.push("]}")
-    out.push(",\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }}}")
+    out.push(",\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }}")
+    out.push(",\"sequentialDownload\":${if cfg.sequential_download { "true" } else { "false" }}}")
     out
 }
 
@@ -265,6 +268,8 @@ pub extern service AppSys {
     fn claim_single_instance() -> i32 = "torlink_claim_single_instance"
     fn tray_configure(on: i32) -> i32 = "torlink_tray_configure"
     fn notify(title: [u8], body: [u8]) -> i32 = "torlink_notify"
+    fn ffmpeg_available() -> i32 = "torlink_ffmpeg_available"
+    fn ffmpeg_remux(input: [u8], output: [u8]) -> i32 = "torlink_ffmpeg_remux"
 }
 
 pub fn notify_user(title: str, body: str) -> bool needs { AppSys } {

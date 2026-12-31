@@ -49,6 +49,9 @@ static int g_ctl_pending = 0;
 static int g_session = 0;
 static wchar_t g_user_data[1024];
 static wchar_t g_url[4096];
+static wchar_t g_folder[2048];
+static wchar_t *g_html = NULL;
+static int g_use_html = 0;
 static int g_margin_l = 194;
 static int g_margin_t = 111;
 static int g_margin_r = 0;
@@ -483,6 +486,7 @@ typedef struct CtlDoneHandler {
 } CtlDoneHandler;
 
 static void configure_webview(ICoreWebView2 *wv);
+static void apply_pending_nav(void);
 
 static HRESULT STDMETHODCALLTYPE on_ctl_done(ICoreWebView2CreateCoreWebView2ControllerCompletedHandler *This, HRESULT hr, ICoreWebView2Controller *ctl) {
     CtlDoneHandler *h = (CtlDoneHandler *)This;
@@ -514,9 +518,7 @@ static HRESULT STDMETHODCALLTYPE on_ctl_done(ICoreWebView2CreateCoreWebView2Cont
     ICoreWebView2Controller_put_IsVisible(ctl, TRUE);
     ICoreWebView2Controller_NotifyParentWindowPositionChanged(ctl);
     InterlockedExchange(&g_v_ready, 1);
-    if (g_url[0] != L'\0' && g_wv != NULL) {
-        ICoreWebView2_Navigate(g_wv, g_url);
-    }
+    apply_pending_nav();
     return S_OK;
 }
 static ICoreWebView2CreateCoreWebView2ControllerCompletedHandlerVtbl ctl_done_vtbl = {
@@ -926,13 +928,24 @@ __declspec(dllexport) int32_t torlink_wv_available(void) {
     return ok ? 1 : 0;
 }
 
-__declspec(dllexport) int32_t torlink_wv_open(const char *url, size_t len) {
-    if (url == NULL || len == 0 || len > 4000) return 0;
-    ensure_com();
-    if (find_main_hwnd() == NULL) return 0;
-    if (!ensure_view_window()) return 0;
-    utf8_to_wide(url, len, g_url, 4096);
-    if (g_url[0] == L'\0') return 0;
+static void apply_pending_nav(void) {
+    if (g_wv == NULL) return;
+    if (!g_use_html) {
+        if (g_url[0] != L'\0') ICoreWebView2_Navigate(g_wv, g_url);
+        return;
+    }
+    if (g_folder[0] != L'\0') {
+        ICoreWebView2_3 *wv3 = NULL;
+        if (SUCCEEDED(ICoreWebView2_QueryInterface(g_wv, &IID_ICoreWebView2_3, (void **)&wv3)) && wv3 != NULL) {
+            ICoreWebView2_3_SetVirtualHostNameToFolderMapping(wv3, L"torlink.media", g_folder,
+                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+            ICoreWebView2_3_Release(wv3);
+        }
+    }
+    if (g_html != NULL) ICoreWebView2_NavigateToString(g_wv, g_html);
+}
+
+static int wv_begin_session(void) {
     g_want_open = 1;
     g_open = 1;
     g_session++;
@@ -945,7 +958,7 @@ __declspec(dllexport) int32_t torlink_wv_open(const char *url, size_t len) {
         InterlockedExchange(&g_v_ready, 1);
         g_have_last_rect = 0;
         apply_bounds();
-        ICoreWebView2_Navigate(g_wv, g_url);
+        apply_pending_nav();
         return 1;
     }
     if (g_env != NULL) {
@@ -965,6 +978,43 @@ __declspec(dllexport) int32_t torlink_wv_open(const char *url, size_t len) {
         }
     }
     return 1;
+}
+
+__declspec(dllexport) int32_t torlink_wv_open(const char *url, size_t len) {
+    if (url == NULL || len == 0 || len > 4000) return 0;
+    ensure_com();
+    if (find_main_hwnd() == NULL) return 0;
+    if (!ensure_view_window()) return 0;
+    utf8_to_wide(url, len, g_url, 4096);
+    if (g_url[0] == L'\0') return 0;
+    g_use_html = 0;
+    g_folder[0] = L'\0';
+    if (g_html != NULL) { free(g_html); g_html = NULL; }
+    return wv_begin_session();
+}
+
+__declspec(dllexport) int32_t torlink_wv_open_html(const char *html, size_t html_len,
+                                                    const char *folder, size_t folder_len) {
+    if (html == NULL || html_len == 0 || html_len > 1024 * 1024) return 0;
+    ensure_com();
+    if (find_main_hwnd() == NULL) return 0;
+    if (!ensure_view_window()) return 0;
+    if (folder != NULL && folder_len > 0) {
+        if (utf8_to_wide(folder, folder_len, g_folder, 2048) <= 0) return 0;
+    } else {
+        g_folder[0] = L'\0';
+    }
+    int wn = MultiByteToWideChar(CP_UTF8, 0, html, (int)html_len, NULL, 0);
+    if (wn <= 0) return 0;
+    wchar_t *wh = (wchar_t *)malloc(((size_t)wn + 1) * sizeof(wchar_t));
+    if (wh == NULL) return 0;
+    MultiByteToWideChar(CP_UTF8, 0, html, (int)html_len, wh, wn);
+    wh[wn] = L'\0';
+    if (g_html != NULL) free(g_html);
+    g_html = wh;
+    g_use_html = 1;
+    g_url[0] = L'\0';
+    return wv_begin_session();
 }
 
 __declspec(dllexport) void torlink_wv_close(void) {
@@ -990,6 +1040,9 @@ __declspec(dllexport) void torlink_wv_close(void) {
     if (g_view != NULL && IsWindow(g_view)) ShowWindow(g_view, SW_HIDE);
     g_have_last_rect = 0;
     g_url[0] = L'\0';
+    g_folder[0] = L'\0';
+    g_use_html = 0;
+    if (g_html != NULL) { free(g_html); g_html = NULL; }
 }
 
 __declspec(dllexport) void torlink_wv_set_bounds(int32_t left, int32_t top, int32_t right, int32_t bottom) {

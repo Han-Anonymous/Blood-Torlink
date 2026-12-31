@@ -667,7 +667,7 @@ fn ai_cli_help() -> str {
     h.push("  torlink library list [--query Q] [--type movie|episode] [--limit N]\n")
     h.push("  torlink library scan [--organize]\n")
     h.push("  torlink library play <id>\n")
-    h.push("  torlink library duplicates | gaps\n")
+    h.push("  torlink library duplicates | gaps | probe <file>\n")
     h.push("  torlink qr play <movie|tv> <tmdb-id> [--title T] [--source S] [--out PNG]\n")
     h.push("  torlink settings get\n")
     h.push("  torlink settings set <sequentialDownload|stream.source|stream.lang|ai.provider|ai.model|ai.hermesProvider|ai.dailySuggestions> <value>\n")
@@ -747,6 +747,9 @@ pub fn ai_cli_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             ai_library_duplicates_result()
         } else if sub == "gaps" {
             ai_library_gaps_result()
+        } else if sub == "probe" {
+            let path = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
+            if path.is_empty() { .Err("Usage: torlink library probe <file>".clone()) } else { .Ok(local_media_probe_json(path)) }
         } else {
             .Err("Unknown library subcommand. Use list, scan, organize, play, duplicates or gaps.".clone())
         }

@@ -317,23 +317,131 @@ typedef struct RemuxJob {
     wchar_t output[2048];
 } RemuxJob;
 
+static int ffmpeg_capture_info(const wchar_t *ff, const wchar_t *input, char *buf, size_t cap) {
+    if (!ff || !input || !buf || cap == 0) return 0;
+    buf[0] = 0;
+    wchar_t cmd[9000];
+    swprintf(cmd, 9000, L"\"%ls\" -hide_banner -i \"%ls\"", ff, input);
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return 0;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    BOOL ok = CreateProcessW(ff, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) { CloseHandle(rd); return 0; }
+    WaitForSingleObject(pi.hProcess, 6000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    size_t len = 0;
+    for (;;) {
+        DWORD got = 0;
+        if (len + 1 >= cap) break;
+        if (!ReadFile(rd, buf + len, (DWORD)(cap - 1 - len), &got, NULL) || got == 0) break;
+        len += got;
+    }
+    CloseHandle(rd);
+    buf[len] = 0;
+    return (int)len;
+}
+
+static int media_needs_transcode_w(const wchar_t *ff, const wchar_t *input) {
+    char buf[32768];
+    if (ffmpeg_capture_info(ff, input, buf, sizeof(buf)) <= 0) return 2;
+    const char *v = strstr(buf, "Video: ");
+    if (!v) return 2;
+    v += 7;
+    while (*v == ' ') v++;
+    char codec[32];
+    size_t cl = 0;
+    while (*v && *v != ' ' && *v != ',' && *v != '\r' && *v != '\n' && cl + 1 < sizeof(codec)) {
+        codec[cl++] = (char)tolower((unsigned char)*v++);
+    }
+    codec[cl] = 0;
+    if (cl == 0) return 2;
+    char pix[32] = "";
+    const char *line_end = strchr(v, '\n');
+    const char *comma = strchr(v, ',');
+    if (comma && (!line_end || comma < line_end)) {
+        const char *q = comma + 1;
+        while (*q == ' ') q++;
+        size_t pl = 0;
+        while (*q && *q != ',' && *q != ' ' && *q != '(' && *q != '\r' && *q != '\n' && pl + 1 < sizeof(pix)) {
+            pix[pl++] = (char)tolower((unsigned char)*q++);
+        }
+        pix[pl] = 0;
+    }
+    int compatible = 0;
+    if (strcmp(codec, "h264") == 0) {
+        compatible = (strncmp(pix, "yuv420p", 7) == 0 || strncmp(pix, "yuvj420p", 8) == 0);
+    } else if (strcmp(codec, "vp8") == 0 || strcmp(codec, "vp9") == 0 || strcmp(codec, "av1") == 0) {
+        compatible = (strncmp(pix, "yuv420p", 7) == 0 && strstr(pix, "10") == NULL && strstr(pix, "12") == NULL);
+    }
+    return compatible ? 0 : 1;
+}
+
+__declspec(dllexport) int32_t torlink_media_needs_transcode(const uint8_t *input, size_t input_len) {
+    if (!input || input_len == 0) return 2;
+    wchar_t ff[4096];
+    if (!find_ffmpeg_w(ff, 4096)) return 2;
+    wchar_t win[2048];
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)input, (int)input_len, win, 2047);
+    if (n <= 0) return 2;
+    win[n] = 0;
+    return media_needs_transcode_w(ff, win);
+}
+
 static DWORD WINAPI remux_thread_proc(LPVOID arg) {
     RemuxJob *job = (RemuxJob *)arg;
-    wchar_t temp[2200], failed[2200], cmd[9000];
+    wchar_t temp[2200], failed[2200], logp[2200], cmd[9000];
     swprintf(temp, 2200, L"%ls.part.mp4", job->output);
     swprintf(failed, 2200, L"%ls.failed", job->output);
+    swprintf(logp, 2200, L"%ls.log", job->output);
     DeleteFileW(failed);
     DeleteFileW(temp);
-    swprintf(cmd, 9000,
-             L"\"%ls\" -y -hide_banner -loglevel error -i \"%ls\" -map 0:v:0? -map 0:a:0? -c:v copy -c:a aac -b:a 192k -movflags +faststart \"%ls\"",
-             job->ffmpeg, job->input, temp);
+    DeleteFileW(logp);
+    int transcode = media_needs_transcode_w(job->ffmpeg, job->input);
+    if (transcode == 0) {
+        swprintf(cmd, 9000,
+                 L"\"%ls\" -y -hide_banner -loglevel error -i \"%ls\" -map 0:v:0? -map 0:a:0? -sn -dn -c:v copy -c:a aac -b:a 192k -ac 2 -movflags +faststart \"%ls\"",
+                 job->ffmpeg, job->input, temp);
+    } else {
+        swprintf(cmd, 9000,
+                 L"\"%ls\" -y -hide_banner -loglevel error -i \"%ls\" -map 0:v:0? -map 0:a:0? -sn -dn -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -profile:v high -c:a aac -b:a 192k -ac 2 -movflags +faststart \"%ls\"",
+                 job->ffmpeg, job->input, temp);
+    }
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE logh = CreateFileW(logp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     STARTUPINFOW si;
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
+    if (logh != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = nul;
+        si.hStdOutput = logh;
+        si.hStdError = logh;
+    }
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
     int ok = 0;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    if (CreateProcessW(NULL, cmd, NULL, NULL, logh != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 1;
         GetExitCodeProcess(pi.hProcess, &code);
@@ -344,6 +452,9 @@ static DWORD WINAPI remux_thread_proc(LPVOID arg) {
         }
         if (!ok) DeleteFileW(temp);
     }
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (logh != INVALID_HANDLE_VALUE) CloseHandle(logh);
+    if (ok) DeleteFileW(logp);
     if (!ok) {
         HANDLE h = CreateFileW(failed, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);

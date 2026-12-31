@@ -1033,7 +1033,8 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
 
 fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, ServeSys, AppSys } {
     stop_stream_player(mut s)
-    if local_ext_playable(it.container.clone()) {
+    let needs_tx = local_media_needs_transcode(it.path.clone())
+    if local_ext_playable(it.container.clone()) && !needs_tx {
         let (folder, file) = local_split_path(it.path.clone())
         local_play_file(mut s, it, folder, file)
         return
@@ -1043,6 +1044,13 @@ fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.
         let (folder, file) = local_split_path(out)
         local_play_file(mut s, it, folder, file)
         return
+    }
+    let legacy = "${local_app_data()}\\torlink\\cache\\remux\\${it.id}.mp4".clone()
+    if legacy != out && (std.sys.Fs.exists(legacy.clone()) ?? false) {
+        match (try std.sys.Fs.remove(legacy)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
     }
     if AppSys.ffmpeg_available() == 0 {
         let ext = it.container.clone()
@@ -1063,7 +1071,8 @@ fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.
     s.local_pending_id = it.id.clone()
     s.local_pending_out = out
     s.local_pending_started = s.ticks
-    set_notice(mut s, "Remuxing ${truncate(local_item_label(it), 40u64)} to MP4 with FFmpeg - playback starts automatically when ready...", 2u64)
+    let mode_txt = if needs_tx { "transcoding to H.264 MP4" } else { "remuxing to faststart MP4" }
+    set_notice(mut s, "FFmpeg ${mode_txt} for ${truncate(local_item_label(it), 36u64)} - playback starts automatically when ready...", 2u64)
 }
 
 fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs, AppSys, ServeSys, WebPlayer } {

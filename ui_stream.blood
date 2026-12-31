@@ -758,7 +758,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
         if !s.local_pending_id.is_empty() {
             v.row("ll_remux_row", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
                 ui.kit.spinner(mut v, "ll_remux_spin", 15.0, c_warn())
-                v.text("ll_remux_txt", "FFmpeg is remuxing your video to a faststart MP4 - playback will start automatically when ready.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_warn()))
+                v.text("ll_remux_txt", "FFmpeg is preparing your video (remux or H.264 transcode to MP4) - playback will start automatically when ready.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_warn()))
             }
         }
         v.scroll("ll_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>

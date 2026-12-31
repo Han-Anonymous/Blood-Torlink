@@ -162,3 +162,17 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Docs updated (`docs/AI.md` implemented feature list + further ideas, README AI section); CLI help and MCP schemas extended.
 - Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.0**.
+
+---
+
+# v0.12.1 - HEVC / 10-bit local playback fix
+
+- Root cause: "In the Lost Lands" MKV is HEVC Main 10 (yuv420p10le); the old FFmpeg remux copied the HEVC stream into MP4, which WebView2 cannot decode, so the theater reported stream failure.
+- Native `torlink_media_needs_transcode` probes video codec/pixel format via FFmpeg (`ffmpeg -i` stderr) and flags HEVC / 10-bit / non-WebView2 codecs.
+- `torlink_ffmpeg_remux` now chooses: copy video for H.264 8-bit/VP8/VP9/AV1 8-bit, otherwise transcode `-c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -profile:v high -c:a aac -b:a 192k -ac 2 -movflags +faststart`; strips subtitles/data (`-sn -dn`); captures FFmpeg stderr to `<output>.log` on failure.
+- Cache key bumped to `<id>.v2.mp4` so old HEVC remux caches are ignored; legacy `<id>.mp4` is deleted when a new preparation starts.
+- `local_play_item` now probes direct-play candidates too (HEVC MP4 is transcoded instead of played directly); UI/notice wording updated to remux or H.264 transcode.
+- Added `torlink-cli library probe <file>` diagnostic (needsTranscode + audioLangs).
+- Verified: probe returns needsTranscode=true for HEVC Main 10 MKV; end-to-end isolated GUI flow auto-transcoded a 3s HEVC clip to H.264 yuv420p + AAC stereo and stayed alive; manual ffmpeg transcode verified same output.
+- Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.1**.

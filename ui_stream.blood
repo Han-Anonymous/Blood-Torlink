@@ -447,29 +447,254 @@ fn draw_stream_row(s: AppState, title: str, sub: str, symbol: str, items: Vec<St
     }
 }
 
-fn ai_pick_card(sug: AiSuggestion, idx: u64, key_prefix: str, tone: ui.Color, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style {
-        bg: .Some(c_card()),
-        hover_bg: .Some(c_card_hover()),
+fn ai_suggestion_tone(sug: AiSuggestion) -> ui.Color {
+    let h = 0u64
+    for i in 0..sug.title.len() {
+        h = (h * 31u64 + sug.title.byte(i).to_u64()) % 6u64
+    }
+    match h {
+        0u64 => ui.Color.srgb(167u8, 139u8, 250u8, 1.0),
+        1u64 => ui.Color.srgb(244u8, 114u8, 182u8, 1.0),
+        2u64 => ui.Color.srgb(56u8, 189u8, 248u8, 1.0),
+        3u64 => ui.Color.srgb(251u8, 191u8, 36u8, 1.0),
+        4u64 => ui.Color.srgb(52u8, 211u8, 153u8, 1.0),
+        _ => ui.Color.srgb(251u8, 146u8, 60u8, 1.0),
+    }
+}
+
+fn ai_media_for(s: AppState, sug: AiSuggestion) -> Option<StreamMedia> {
+    let key = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
+    for r in s.ai_media {
+        if r.key == key && r.found && r.media.id > 0u64 {
+            return .Some(r.media.clone())
+        }
+    }
+    .None
+}
+
+fn ai_search_query(sug: AiSuggestion) -> str {
+    if sug.year > 0u64 { "${sug.title} ${sug.year}".clone() } else { sug.title.clone() }
+}
+
+fn ai_hover_preview(s: AppState, sug: AiSuggestion, media_opt: Option<StreamMedia>, key: str, mut v: ui.View<Msg>) {
+    let has_media = media_opt is .Some(_)
+    let media = match media_opt.clone() {
+        .Some(m) => m,
+        .None => StreamMedia { media_type: sug.media_type.clone(), title: sug.title.clone() },
+    }
+    let tone = if has_media { media_accent(media.clone()) } else { ai_suggestion_tone(sug.clone()) }
+    let yr = if sug.year > 0u64 { "${sug.year}".clone() } else { media_year(media.clone()) }
+    let genres = if has_media { media_genres_text(media.clone()) } else { "".clone() }
+    let reason = if sug.reason.is_empty() { "Recommended by AI".clone() } else { sug.reason.clone() }
+    let overview = if has_media { truncate(clean_text(media.overview.clone()), 190u64) } else { reason.clone() }
+    let top = ui.Color.over_srgb(c_panel(), tone, 0.17)
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        direction: .LeftToRight,
+        gradient: .Some(ui.Gradient { from: top, to: c_panel(), vertical: false, rim_alpha: 0.50 }),
         border_w: 1.0,
-        border: .Some(c_border()),
-        hover_border: .Some(tone.scale_alpha(0.55)),
-        radius: 11.0,
-        pad: ui.Insets.xy(10.0, 8.0),
+        border: .Some(tone.scale_alpha(0.72)),
+        radius: 14.0,
+        pad: ui.Insets.all(10.0),
+        shadow_blur: 26.0,
+        shadow_dy: 8.0,
+        shadow_alpha: 0.55,
+        fade_enter: true,
+        fade_exit: true,
+        enter_dy: 4.0,
+        group_opacity: true,
         animate: true,
     })
-    v.col("${key_prefix}_${idx}", ui.Box { w: .Fixed { pt: 196.0 }, h: .Hug, gap: 4.0, style: st }) { mut v =>
-        v.row("${key_prefix}_top_${idx}", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-            let yr = if sug.year > 0u64 { " (${sug.year})".clone() } else { "".clone() }
-            v.text("t", truncate("${sug.title}${yr}", 24u64), ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
-            v.space()
-            if sug.media_type == "tv" { icon_pill(mut v, "k", "display", "TV", c_accent2(), 8.5) }
-            else { icon_pill(mut v, "k", "video.fill", "Movie", c_good(), 8.5) }
+    v.row("${key}_hover", ui.Box { w: .Fixed { pt: 366.0 }, h: .Fixed { pt: 194.0 }, align: .Start, gap: 11.0, style: panel_st }) { mut v =>
+        v.decorative()
+        if has_media && !media.poster_path.is_empty() {
+            stream_poster_box(s, media.poster_path.clone(), 108.0, 162.0, 9.0, "${key}_hposter", mut v)
+        } else {
+            stream_art(mut v, "${key}_hposter", "sparkles", 108.0, 162.0, 9.0, ui.Color.over_srgb(c_card_hover(), tone, 0.20), tone)
         }
-        let reason = if sug.reason.is_empty() { "Recommended by AI".clone() } else { sug.reason.clone() }
-        v.text("r", truncate(reason, 62u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
-        v.spacer("sp", .Fill, .Fixed { pt: 2.0 })
-        action_button(mut v, "${key_prefix}_btn_${idx}", "magnifyingglass", "Find torrent", .Hug, 26.0, 3u64, .AiSuggestionTorrents(idx))
+        v.col("${key}_hinfo", ui.Box { w: .Fill, h: .Fixed { pt: 172.0 }, gap: 4.0 }) { mut v =>
+            v.row("${key}_htop", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                v.text("t", truncate(sug.title.clone(), 34u64), ts(mut v, 14.5, ui.FACE_SEMIBOLD, c_text()))
+            }
+            v.row("${key}_hmeta", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                if has_media && media.vote_average > 0.0 {
+                    v.system_symbol("star", "star.fill", 12.0, 9.5, 1u8, ui.IconTint.Color { color: c_warn() })
+                    v.text("score", format_score(media.vote_average), ts(mut v, 11.0, ui.FACE_SEMIBOLD, c_text()))
+                    v.text("sep", " / ", ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                }
+                if !yr.is_empty() {
+                    v.text("yr", yr, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                }
+                v.space()
+                icon_pill(mut v, "${key}_htype", if sug.media_type == "tv" { "display" } else { "video.fill" }, if sug.media_type == "tv" { "TV" } else { "Movie" }, tone, 9.0)
+            }
+            if !genres.is_empty() {
+                v.text("${key}_hgenres", truncate(genres, 44u64), ts(mut v, 10.5, ui.FACE_SEMIBOLD, ui.Color.mix_srgb(tone, c_text(), 0.2)))
+            }
+            if !overview.is_empty() && overview != "Untitled" {
+                v.text("${key}_hov", overview, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+            }
+            if has_media && !reason.is_empty() {
+                v.text("${key}_hreason", truncate(reason, 110u64), ts(mut v, 10.0, ui.FACE_REGULAR, ui.Color.mix_srgb(tone, c_muted(), 0.35)))
+            }
+            v.space()
+            v.row("${key}_hbadges", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                icon_pill(mut v, "${key}_hai", "sparkles", "AI pick", tone, 9.0)
+                if has_media {
+                    icon_pill(mut v, "${key}_hready", "play.fill", "Click for details", c_good(), 9.0)
+                } else {
+                    icon_pill(mut v, "${key}_hfind", "magnifyingglass", "Click to find torrent", c_accent2(), 9.0)
+                }
+            }
+            let hint = if has_media {
+                "Right-click for Watch Later, Playlist & torrents".clone()
+            } else {
+                "No TMDB match yet - set a TMDB key in Settings to load artwork".clone()
+            }
+            v.text("${key}_hhint", hint, ts(mut v, 9.0, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+fn ai_rich_card(s: AppState, sug: AiSuggestion, width: f32, key: str, popup_left: bool, mut v: ui.View<Msg>) {
+    let media_opt = ai_media_for(s, sug.clone())
+    let has_media = media_opt is .Some(_)
+    let media = match media_opt.clone() {
+        .Some(m) => m,
+        .None => StreamMedia { media_type: sug.media_type.clone(), title: sug.title.clone() },
+    }
+    let tone = if has_media { media_accent(media.clone()) } else { ai_suggestion_tone(sug.clone()) }
+    let yr = if sug.year > 0u64 { "${sug.year}".clone() } else { media_year(media.clone()) }
+    let genres = if has_media { media_genres_text(media.clone()) } else { "".clone() }
+    let reason = if sug.reason.is_empty() { "Recommended by AI".clone() } else { sug.reason.clone() }
+    let pw = width - 12.0
+    let ph = pw * 1.5
+    let card_h = ph + 92.0
+    let card_id = v.scope_id().child(key)
+    let hovered = v.hover_within(card_id)
+    let click_msg = if has_media {
+        Msg.StreamOpenDetails(media.clone())
+    } else {
+        Msg.TorrentSearchFor(ai_search_query(sug.clone()))
+    }
+    let root_style = v.style(ui.Style {
+        direction: if popup_left { .RightToLeft } else { .LeftToRight },
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: card_h }, style: root_style }) { mut v =>
+        let content_bg = if hovered { ui.Color.over_srgb(c_card(), tone, 0.11) } else { c_card() }
+        let content_st = v.style(ui.Style {
+            direction: .LeftToRight,
+            bg: .Some(content_bg),
+            hover_bg: .Some(content_bg),
+            border_w: 1.0,
+            border: .Some(if hovered { tone.scale_alpha(0.85) } else { c_border() }),
+            radius: 12.0,
+            pad: ui.Insets.xy(6.0, 6.0),
+            shadow_blur: if hovered { 18.0 } else { 0.0 },
+            shadow_dy: if hovered { 6.0 } else { 0.0 },
+            shadow_alpha: if hovered { 0.34 } else { 0.0 },
+            scale: if hovered { 1.035 } else { 1.0 },
+            anchor_x: 0.5,
+            anchor_y: 0.5,
+            fade_enter: true,
+            enter_dy: 4.0,
+            animate: true,
+        })
+        v.col("${key}_card", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: card_h }, gap: 3.0, style: content_st }) { mut v =>
+            v.stack("${key}_poster_wrap", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph } }) { mut v =>
+                if has_media && !media.poster_path.is_empty() {
+                    stream_poster_box(s, media.poster_path.clone(), pw, ph, 8.0, "${key}_img", mut v)
+                } else {
+                    stream_art(mut v, "${key}_img", "sparkles", pw, ph, 8.0, ui.Color.over_srgb(c_card_hover(), tone, 0.20), tone)
+                }
+                v.col("${key}_pbadges", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+                    v.row("${key}_ptop", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                        if has_media && media.vote_average > 0.0 {
+                            poster_badge(mut v, "score", "star.fill", format_score(media.vote_average), tone)
+                        } else {
+                            poster_badge(mut v, "ai", "sparkles", "AI pick", tone)
+                        }
+                        v.space()
+                        poster_badge(mut v, "type", if sug.media_type == "tv" { "display" } else { "video.fill" }, if sug.media_type == "tv" { "TV" } else { "Movie" }, tone)
+                    }
+                }
+                v.col("${key}_pclick", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.on_click(click_msg.clone())
+                }
+            }
+            v.col("${key}_info", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                v.on_click(click_msg.clone())
+                v.text("${key}_title", truncate(sug.title.clone(), 30u64), ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text()))
+                v.row("${key}_meta", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    if !yr.is_empty() {
+                        v.text("yr", yr, ts(mut v, 10.0, ui.FACE_MEDIUM, c_muted()))
+                    }
+                    if !genres.is_empty() {
+                        v.text("gdot", " / ", ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+                        v.text("genres", truncate(genres, 18u64), ts(mut v, 10.0, ui.FACE_MEDIUM, ui.Color.mix_srgb(tone, c_muted(), 0.35)))
+                    }
+                    v.space()
+                    v.row("tone_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(tone), corners: .Circle }) }) { mut _v => }
+                }
+                v.row("${key}_reason_row", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    v.system_symbol("r_ic", "sparkles", 11.0, 9.0, 1u8, ui.IconTint.Color { color: tone })
+                    v.text("reason", truncate(reason, 38u64), ts(mut v, 9.5, ui.FACE_REGULAR, c_faint()))
+                }
+            }
+            v.row("${key}_actions", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                action_button(mut v, "${key}_find", "magnifyingglass", "Find torrent", .Hug, 25.0, 3u64, Msg.TorrentSearchFor(ai_search_query(sug.clone())))
+                v.space()
+                if has_media {
+                    v.text("${key}_hint", "Click for details".clone(), ts(mut v, 9.0, ui.FACE_MEDIUM, c_faint()))
+                }
+            }
+        }
+        if hovered && !s.stream_ctx_open {
+            ai_hover_preview(s, sug.clone(), media_opt.clone(), key, mut v)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down), |move ev| -> ui.Reply<Msg> {
+        match ev.kind {
+            ui.InputKind.Down { button: ui.Button.Right, .. } => {
+                if has_media {
+                    ui.Reply.Send(Msg.StreamCardMenu {
+                        media: media.clone(),
+                        x: ev.rect.x + ev.x,
+                        y: ev.rect.y + ev.y,
+                    })
+                } else {
+                    ui.Reply.Send(Msg.TorrentSearchFor(ai_search_query(sug.clone())))
+                }
+            },
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+fn ai_card_grid(s: AppState, items: Vec<AiSuggestion>, prefix: str, max_items: u64, mut v: ui.View<Msg>) {
+    let n = if items.len() < max_items { items.len() } else { max_items }
+    if n == 0u64 { return }
+    let vp_w = v.vp().w
+    let usable = vp_w - 194.0 - 44.0
+    let min_w = 132.0
+    let gap = 10.0
+    let fit_f = (usable + gap) / (min_w + gap)
+    let fit = if fit_f < 2.0 { 2u64 } else if fit_f > 12.0 { 12u64 } else { fit_f.to_u64() }
+    let cols = if n < fit { n } else { fit }
+    let spread = (usable - (cols - 1u64).to_f32() * gap) / cols.to_f32()
+    let card_w = if spread < 118.0 { 118.0 } else if spread > 190.0 { 190.0 } else { spread }
+    let rows = (n + cols - 1u64) / cols
+    for r in 0..rows {
+        v.row("${prefix}_r${r}", ui.Box { h: .Hug, gap: gap }) { mut v =>
+            for c in 0..cols {
+                let idx = r * cols + c
+                if idx >= n { break }
+                let sug = items[idx].clone()
+                let popup_left = cols > 1u64 && c + 2u64 > cols
+                ai_rich_card(s, sug, card_w, "${prefix}_${idx}", popup_left, mut v)
+            }
+        }
     }
 }
 
@@ -477,11 +702,7 @@ fn draw_ai_picks(s: AppState, mut v: ui.View<Msg>) {
     if s.ai_suggestions.len() > 0u64 {
         let n = if s.ai_suggestions.len() < 4u64 { s.ai_suggestions.len() } else { 4u64 }
         stream_section_title(mut v, "ai_picks_title", "sparkles", "AI picks for you".clone(), "Daily suggestions from your AI subscription".clone())
-        v.row("ai_picks_row", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
-            for i in 0..n {
-                ai_pick_card(s.ai_suggestions[i].clone(), i, "ai_pick".clone(), c_accent2(), mut v)
-            }
-        }
+        ai_card_grid(s, s.ai_suggestions.clone(), "ai_pick", n, mut v)
         v.spacer("ai_picks_gap", .Fill, .Fixed { pt: 4.0 })
     }
     if s.ai_collections.len() > 0u64 {
@@ -491,34 +712,7 @@ fn draw_ai_picks(s: AppState, mut v: ui.View<Msg>) {
             if col.items.len() == 0u64 { continue }
             let item_n = if col.items.len() < 4u64 { col.items.len() } else { 4u64 }
             stream_section_title(mut v, "ai_col_${ci}_title", "sparkles", col.name.clone(), "AI mood collection".clone())
-            v.row("ai_col_${ci}_row", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
-                for i in 0..item_n {
-                    let sug = col.items[i].clone()
-                    let st = v.style(ui.Style {
-                        bg: .Some(c_card()),
-                        hover_bg: .Some(c_card_hover()),
-                        border_w: 1.0,
-                        border: .Some(c_border()),
-                        hover_border: .Some(c_accent2().scale_alpha(0.55)),
-                        radius: 11.0,
-                        pad: ui.Insets.xy(10.0, 8.0),
-                        animate: true,
-                    })
-                    v.col("ai_col_${ci}_${i}", ui.Box { w: .Fixed { pt: 196.0 }, h: .Hug, gap: 4.0, style: st }) { mut v =>
-                        v.row("ai_col_${ci}_top_${i}", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                            let yr = if sug.year > 0u64 { " (${sug.year})".clone() } else { "".clone() }
-                            v.text("t", truncate("${sug.title}${yr}", 24u64), ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
-                            v.space()
-                            if sug.media_type == "tv" { icon_pill(mut v, "k", "display", "TV", c_accent2(), 8.5) }
-                            else { icon_pill(mut v, "k", "video.fill", "Movie", c_good(), 8.5) }
-                        }
-                        let reason = if sug.reason.is_empty() { "Mood: ${col.name}".clone() } else { sug.reason.clone() }
-                        v.text("r", truncate(reason, 62u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
-                        v.spacer("sp", .Fill, .Fixed { pt: 2.0 })
-                        action_button(mut v, "ai_col_${ci}_btn_${i}", "magnifyingglass", "Find torrent", .Hug, 26.0, 3u64, .TorrentSearchFor(if sug.year > 0u64 { "${sug.title} ${sug.year}".clone() } else { sug.title.clone() }))
-                    }
-                }
-            }
+            ai_card_grid(s, col.items.clone(), "ai_col_${ci}", item_n, mut v)
             v.spacer("ai_col_${ci}_gap", .Fill, .Fixed { pt: 4.0 })
         }
     }

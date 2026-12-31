@@ -592,7 +592,15 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 }
             }
         }
-        AppEvent.StreamSearchDone { ok, query, items, error } => {
+        AppEvent.StreamAiResolved { ok, items, error } => {
+        s.ai_media_busy = false
+        if ok {
+            s.ai_media = items.clone()
+        } else {
+            let _ = error
+        }
+    }
+    AppEvent.StreamSearchDone { ok, query, items, error } => {
             if query != s.stream_submitted { return }
             s.stream_searching = false
             s.stream_search_done = true
@@ -791,9 +799,65 @@ fn need_local_list_posters(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>,
     }
 }
 
+fn ai_all_suggestions(s: AppState) -> Vec<AiSuggestion> {
+    let out: Vec<AiSuggestion> = []
+    let seen: Vec<str> = []
+    for sug in s.ai_suggestions {
+        let k = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
+        if !seen.contains(k.clone()) {
+            seen.push(k)
+            out.push(sug.clone())
+        }
+    }
+    for col in s.ai_collections {
+        for sug in col.items {
+            let k = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
+            if !seen.contains(k.clone()) {
+                seen.push(k)
+                out.push(sug.clone())
+            }
+        }
+    }
+    out
+}
+
+fn maybe_request_ai_media(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
+    if s.stream_data.api_key.is_empty() {
+        if !s.ai_media.is_empty() { s.ai_media = [] }
+        s.ai_media_sig = "".clone()
+        s.ai_media_busy = false
+        return
+    }
+    let list = ai_all_suggestions(s)
+    if list.is_empty() { return }
+    let sig = "${s.stream_data.lang}|".clone()
+    for sug in list {
+        sig.push(ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone()))
+        sig.push("|")
+    }
+    if s.ai_media_busy { return }
+    if sig == s.ai_media_sig && !s.ai_media.is_empty() { return }
+    if stream_sink.try_send(StreamReq.ResolveAi {
+        key: s.stream_data.api_key.clone(),
+        lang: s.stream_data.lang.clone(),
+        suggestions: ai_all_suggestions(s),
+    }) is .Ok(_) {
+        s.ai_media_sig = sig
+        s.ai_media_busy = true
+    }
+}
+
 fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
     if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_LOCAL {
         need_local_list_posters(mut s, thumb_sink, s.local_items.clone(), 60u64)
+    }
+    if s.workspace == 1u64 && s.screen == CAT_STREAM
+        && (s.stream_view == STREAM_VIEW_HOME || s.stream_view == STREAM_VIEW_LOCAL) {
+        for r in s.ai_media {
+            if r.found && !r.media.poster_path.is_empty() {
+                need_stream_poster(mut s, thumb_sink, r.media.poster_path.clone())
+            }
+        }
     }
     if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_SEARCH && !s.stream_submitted.is_empty() {
         let hits = local_filter_items(s.local_items.clone(), s.stream_submitted.clone())
@@ -1710,6 +1774,9 @@ fn handle_msg(
                 begin_stream_home(mut s, stream_sink)
             }
             schedule_stream_images(mut s, thumb_sink)
+            if s.ticks % 10u64 == 0u64 {
+                maybe_request_ai_media(mut s, stream_sink)
+            }
             if s.sys_info_tick == 0u64 || s.ticks - s.sys_info_tick >= 50u64 {
                 s.sys_info_tick = s.ticks
                 s.installed_app = AppSys.is_installed() != 0

@@ -172,7 +172,7 @@ MCP also exposes `ai_status`, `ai_ask`, `ai_daily_suggestions`, `ai_collections`
 
 ### AI-powered app features
 
-- **Daily AI picks** (`ai-suggestions.tsv`): background task (when enabled + provider configured) generates up to 5 movie/TV suggestions from library + download history. Also runs in `--prefetch` when due (once per 24h); shown on Discover and Local Library as *AI picks for you* with one-click **Find torrent**.
+- **Daily AI picks** (`ai-suggestions.tsv`): background task (when enabled + provider configured) generates up to 5 movie/TV suggestions from library + download history. Also runs in `--prefetch` when due (once per 24h); shown on Discover and Local Library as rich poster cards (TMDB metadata/posters resolved in the background when a TMDB key is configured) with hover preview, click-for-details and one-click **Find torrent**. Mood collections use the same rich cards.
 - **AI metadata fill** (`ai-metadata.tsv`): finds Local Library items missing TMDB metadata (title/year/genres/overview) and asks AI to infer canonical metadata from filenames; `load_local_library` merges these rows as fallback when no TMDB metadata exists.
 - **AI organize plan** (`ai-organize-plan.tsv`): asks AI for clean title/year/season/episode metadata and destination paths for messy/ambiguous filenames. Non-destructive preview plan; does not move or rename files.
 - **Ask AI**: natural-language queries from CLI/MCP using the configured subscription.

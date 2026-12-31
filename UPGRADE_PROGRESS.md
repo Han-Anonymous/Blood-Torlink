@@ -269,3 +269,15 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Verified: helper swap with empty digest works; spawn+swap flow works end-to-end (tested with a fixed build against the published release).
 - Verification baseline: `blood check`, `blood test` (30/30), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.9**.
+
+---
+
+# v0.12.10 - Rich AI pick cards with TMDB posters
+
+- [x] AI picks and mood collection cards now use the same rich poster-card layout as Discover/search: poster art, rating and Movie/TV badges, title, year/genres, AI reason line, hover preview panel, click-for-details and Find torrent button.
+- [x] Added background TMDB resolution for AI suggestions: `StreamReq.ResolveAi` searches TMDB for each suggestion (title + year, fallback without year), scores candidates by title/type/year, and returns `AiResolved` entries (id, poster, rating, genres, overview). `schedule_stream_images` downloads the resolved posters for Discover and Local Library.
+- [x] Resolved cards open TMDB details on click and support the right-click menu (Watch Later, Playlist, Find torrents); unresolved cards keep the rich layout with a sparkles cover, AI pick badge and click-to-search torrents.
+- [x] AI picks are re-resolved automatically when suggestions, language or TMDB key change; cleared when the TMDB key is removed.
+- Verified isolated with real AI picks/collections + TMDB key: all 14 suggestions resolved with posters; rich cards render posters, ratings, genres, reasons, hover preview and Find torrent/details actions.
+- Verification baseline: `blood check`, `blood test` (30/30), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.10**.

@@ -979,6 +979,42 @@ pub fn fetch_stream_search(key: str, lang: str, query: str, meta_dir: str) -> Re
     .Ok(out)
 }
 
+fn fetch_ai_search(key: str, lang: str, query: str, meta_dir: str) -> Result<Vec<StreamMedia>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let base = "/search/multi?query=${url_encode(query)}&include_adult=false&page=1"
+    let p: TmdbPage = tmdb_get<TmdbPage>(base, key, lang, meta_dir)?
+    let out: Vec<StreamMedia> = []
+    for it in p.results {
+        if it.media_type == "movie" || it.media_type == "tv" { out.push(it.clone()) }
+    }
+    .Ok(out)
+}
+
+fn ai_score_media(sug: AiSuggestion, m: StreamMedia) -> i64 {
+    let score = 0i64
+    let want_t = std.text.ascii_lower_str(sug.title.trim().clone())
+    let got_t = std.text.ascii_lower_str(media_title(m.clone()).trim().clone())
+    if got_t == want_t { score += 8i64 }
+    else if !want_t.is_empty() && (got_t.contains(want_t.clone()) || want_t.contains(got_t.clone())) { score += 3i64 }
+    if m.media_type == sug.media_type { score += 4i64 }
+    if sug.year > 0u64 && media_year(m) == "${sug.year}" { score += 4i64 }
+    score
+}
+
+fn ai_pick_best(sug: AiSuggestion, list: Vec<StreamMedia>, best0: i64, chosen0: StreamMedia, found0: bool) -> (i64, StreamMedia, bool) {
+    let best = best0
+    let chosen = chosen0.clone()
+    let found = found0
+    for m in list {
+        let sc = ai_score_media(sug.clone(), m.clone())
+        if sc > best {
+            best = sc
+            chosen = m.clone()
+            found = true
+        }
+    }
+    (best, chosen.clone(), found)
+}
+
 @derive(std.Json)
 struct WikiValue {
     value: str = "",
@@ -1192,6 +1228,16 @@ fn fetch_open_subtitle(api_key: str, query: str, year: str, season: u64, episode
     }
 }
 
+pub struct AiResolved {
+    pub key: str = "",
+    pub found: bool = false,
+    pub media: StreamMedia = StreamMedia {},
+}
+
+pub fn ai_media_key(title: str, year: u64, media_type: str) -> str {
+    "${std.text.ascii_lower_str(title.trim().clone())}|${year}|${media_type}".clone()
+}
+
 pub enum StreamReq {
     ValidateKey { key: str, context: u64 },
     LoadHome { key: str, lang: str, history: Vec<StreamHistory> },
@@ -1200,6 +1246,7 @@ pub enum StreamReq {
     LoadDetails { key: str, lang: str, media: StreamMedia },
     LoadSeason { key: str, lang: str, tv_id: u64, season: u64 },
     EnrichServe { key: str, lang: str },
+    ResolveAi { key: str, lang: str, suggestions: Vec<AiSuggestion> },
     FetchSubtitle { key: str, query: str, year: str, season: u64, episode: u64, out_path: str, item_id: str },
     Shutdown,
 }
@@ -1274,6 +1321,42 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
             StreamReq.EnrichServe { key, lang } => {
                 let count = serve_enrich_metadata(key, lang, meta_dir.clone(), data_dir_path.clone())
                 let _ = evts.send(AppEvent.ServeMetaDone { ok: true, count })
+            }
+            StreamReq.ResolveAi { key, lang, suggestions } => {
+                let items: Vec<AiResolved> = []
+                for sug in suggestions {
+                    let rkey = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
+                    let best = -1i64
+                    let chosen = StreamMedia {}
+                    let found = false
+                    let q1 = if sug.year > 0u64 { "${sug.title} ${sug.year}".clone() } else { sug.title.clone() }
+                    match fetch_ai_search(key.clone(), lang.clone(), q1.clone(), meta_dir.clone()) {
+                        .Ok(list) => {
+                            let res = ai_pick_best(sug.clone(), list, best, chosen, found)
+                            best = res.0
+                            chosen = res.1
+                            found = res.2
+                        }
+                        .Err(_) => (),
+                    }
+                    if sug.year > 0u64 && best < 12i64 {
+                        match fetch_ai_search(key.clone(), lang.clone(), sug.title.clone(), meta_dir.clone()) {
+                            .Ok(list) => {
+                                let res = ai_pick_best(sug.clone(), list, best, chosen, found)
+                                best = res.0
+                                chosen = res.1
+                                found = res.2
+                            }
+                            .Err(_) => (),
+                        }
+                    }
+                    if found && best < 3i64 {
+                        found = false
+                        chosen = StreamMedia {}
+                    }
+                    items.push(AiResolved { key: rkey, found, media: chosen })
+                }
+                let _ = evts.send(AppEvent.StreamAiResolved { ok: true, items, error: "".clone() })
             }
             StreamReq.FetchSubtitle { key, query, year, season, episode, out_path, item_id } => {
                 match fetch_open_subtitle(key, query, year, season, episode, out_path) {

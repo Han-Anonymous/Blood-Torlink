@@ -42,14 +42,22 @@ try {
         Pop-Location
     }
 
-    foreach ($f in @("tools\aria2c.exe", "tools\aria2c-COPYING.txt", "tools\aria2c-AUTHORS.txt")) {
+    & (Join-Path $PSScriptRoot "fetch-mpv.ps1")
+
+    foreach ($f in @(
+        "tools\aria2c.exe", "tools\aria2c-COPYING.txt", "tools\aria2c-AUTHORS.txt",
+        "tools\mpv.exe", "tools\mpv-COPYING.txt", "tools\mpv-Copyright.txt", "tools\mpv-README.txt"
+    )) {
         if (-not (Test-Path -LiteralPath $f)) { throw "missing bundled file: $f" }
     }
     $dist = Join-Path $root $OutputDir
     New-Item -ItemType Directory -Force -Path (Join-Path $dist "tools") | Out-Null
     Copy-Item -LiteralPath "torlink.exe" -Destination (Join-Path $dist "torlink.exe") -Force
     Copy-Item -LiteralPath "torlink-cli.exe" -Destination (Join-Path $dist "torlink-cli.exe") -Force
-    foreach ($f in @("aria2c.exe", "aria2c-COPYING.txt", "aria2c-AUTHORS.txt")) {
+    foreach ($f in @(
+        "aria2c.exe", "aria2c-COPYING.txt", "aria2c-AUTHORS.txt",
+        "mpv.exe", "mpv-COPYING.txt", "mpv-Copyright.txt", "mpv-README.txt"
+    )) {
         Copy-Item -LiteralPath (Join-Path "tools" $f) -Destination (Join-Path (Join-Path $dist "tools") $f) -Force
     }
     Write-Host "Built $(Join-Path $dist 'torlink.exe')"

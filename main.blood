@@ -875,7 +875,7 @@ fn begin_stream_browse(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, k
     }
 }
 
-fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs, WebPlayer, SecretSys } {
+fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, SecretSys } {
     stop_stream_player(mut s)
     s.stream_ctx_open = false
     let q = raw.trim().clone()
@@ -982,6 +982,51 @@ fn local_save_player_progress(mut s: AppState) needs { std.sys.Env, std.sys.Fs }
     }
 }
 
+fn local_play_native(mut s: AppState, it: LocalItem) -> bool needs { Mpv, AppSys } {
+    let start_ms = it.progress_ticks / 10000u64
+    let audio_langs = local_probe_audio_langs(it.path.clone())
+    let pref_lang = if audio_langs.is_empty() { "".clone() } else { audio_langs.split(",")[0u64].clone() }
+    let pb = std.bytes.of_str(it.path.clone())
+    let ab = std.bytes.of_str(pref_lang)
+    if Mpv.play(pb.view_of(), start_ms, ab.view_of()) != 1 { return false }
+    let (folder, file) = local_split_path(it.path.clone())
+    s.player_active = true
+    s.player_embedded = true
+    s.player_native = true
+    s.player_title = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+    s.player_season = it.season
+    s.player_episode = it.episode
+    s.player_episode_name = if it.kind == "episode" { it.name.clone() } else { "".clone() }
+    s.player_source = "Local Library".clone()
+    s.player_url = "".clone()
+    s.player_history_key = "".clone()
+    s.player_fullscreen = false
+    s.player_loading = true
+    s.player_failed = false
+    s.player_found = false
+    s.player_playing = false
+    s.player_paused = false
+    s.player_ended = false
+    s.player_time_ms = 0u64
+    s.player_duration_ms = 0u64
+    s.player_blocked = 0u32
+    s.player_local_id = it.id.clone()
+    s.player_local_folder = folder
+    s.player_local_file = file
+    s.workspace = 1u64
+    s.screen = CAT_STREAM
+    s.stream_view = STREAM_VIEW_PLAYER
+    s.stream_ctx_open = false
+    s.local_ctx_open = false
+    s.stream_play_error = "".clone()
+    reset_stream_images(mut s)
+    Mpv.clear_exit_fullscreen()
+    Mpv.set_fullscreen(0i32)
+    Mpv.set_bounds(194i32, 111i32, 0i32, 90i32)
+    set_notice(mut s, "Playing from Local Library (native player): ${truncate(local_item_label(it), 40u64)}", 1u64)
+    true
+}
+
 fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs { std.sys.Fs, WebPlayer, AppSys } {
     if WebPlayer.available() == 0 {
         set_notice(mut s, "WebView2 Runtime not detected - install WebView2 to use the built-in theater player.", 3u64)
@@ -996,6 +1041,7 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
     if WebPlayer.open_html(hb.view_of(), fb.view_of()) == 1 {
         s.player_active = true
         s.player_embedded = true
+        s.player_native = false
         s.player_title = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
         s.player_season = it.season
         s.player_episode = it.episode
@@ -1031,7 +1077,11 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
     }
 }
 
-fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, ServeSys, AppSys } {
+fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys } {
+    if Mpv.available() == 1 {
+        stop_stream_player(mut s)
+        if local_play_native(mut s, it.clone()) { return }
+    }
     if !s.local_pending_id.is_empty() {
         set_notice(mut s, "FFmpeg is still preparing another video - wait for it to finish.", 2u64)
         return
@@ -1105,7 +1155,7 @@ fn local_poll_ffmpeg_progress(mut s: AppState) needs { AppSys } {
     s.local_pending_mode = parse_u64_loose(f[9u64].clone())
 }
 
-fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs, AppSys, ServeSys, WebPlayer } {
+fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs, AppSys, ServeSys, WebPlayer, Mpv } {
     if !s.local_loaded {
         s.local_items = load_local_library()
         s.local_loaded = true
@@ -1114,6 +1164,16 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
     if s.local_ffmpeg_tick == 0u64 || s.ticks - s.local_ffmpeg_tick >= 300u64 {
         s.local_ffmpeg_tick = s.ticks
         s.local_ffmpeg = AppSys.ffmpeg_available() != 0
+        if s.ticks <= 2u64 {
+            s.local_mpv = Mpv.available() != 0
+        }
+    }
+    if s.ticks % 50u64 == 0u64 {
+        let now_mpv = Mpv.available() != 0
+        if now_mpv && !s.local_mpv && s.ticks > 100u64 {
+            set_notice(mut s, "Native player ready - local files now start instantly.", 1u64)
+        }
+        s.local_mpv = now_mpv
     }
     if s.local_organize_pending {
         s.local_organize_pending = false
@@ -1139,8 +1199,10 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
             s.local_pending_out = "".clone()
             match local_item_by_id(s.local_items.clone(), id.clone()) {
                 .Some(it) => {
-                    let (folder, file) = local_split_path(out.clone())
-                    local_play_file(mut s, it, folder, file)
+                    if !s.player_active {
+                        let (folder, file) = local_split_path(out.clone())
+                        local_play_file(mut s, it, folder, file)
+                    }
                 }
                 .None => (),
             }
@@ -1197,15 +1259,21 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
     }
 }
 
-fn stop_stream_player(mut s: AppState) needs { WebPlayer, std.sys.Env, std.sys.Fs } {
+fn stop_stream_player(mut s: AppState) needs { WebPlayer, Mpv, std.sys.Env, std.sys.Fs } {
     if s.player_active && !s.player_local_id.is_empty() {
         local_save_player_progress(mut s)
     }
     if s.player_active {
-        if s.player_fullscreen { WebPlayer.set_fullscreen(0i32) }
-        WebPlayer.close()
+        if s.player_native {
+            if s.player_fullscreen { Mpv.set_fullscreen(0i32) }
+            Mpv.close()
+        } else {
+            if s.player_fullscreen { WebPlayer.set_fullscreen(0i32) }
+            WebPlayer.close()
+        }
         s.player_active = false
         s.player_embedded = false
+        s.player_native = false
         s.player_fullscreen = false
         s.player_loading = false
         s.player_failed = false
@@ -1216,6 +1284,7 @@ fn stop_stream_player(mut s: AppState) needs { WebPlayer, std.sys.Env, std.sys.F
         s.player_time_ms = 0u64
         s.player_duration_ms = 0u64
     }
+    s.player_native = false
     s.player_local_id = "".clone()
     s.player_local_folder = "".clone()
     s.player_local_file = "".clone()
@@ -1448,7 +1517,7 @@ fn serve_save_inputs(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys,
     s.serve_msg_ok = true
 }
 
-fn ai_control_poll(mut s: AppState, eng_sink: std.sync.Sink<EngineReq>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, WebPlayer, SecretSys } {
+fn ai_control_poll(mut s: AppState, eng_sink: std.sync.Sink<EngineReq>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, WebPlayer, Mpv, SecretSys } {
     let path = ai_control_path()
     let text = match serve_read_text(path.clone()) {
         .Some(t) => t,
@@ -1552,7 +1621,7 @@ fn handle_msg(
     stream_sink: std.sync.Sink<StreamReq>,
     ai_sink: std.sync.Sink<AiReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, AppSys, ServeSys, SecretSys, AiSys, CliSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, AppSys, ServeSys, SecretSys, AiSys, CliSys } {
     match move msg {
         Msg.Tick => {
             s.ticks += 1u64
@@ -1620,24 +1689,42 @@ fn handle_msg(
                 }
             }
             if s.stream_view == STREAM_VIEW_PLAYER && s.player_active && s.player_embedded {
-                WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
-                WebPlayer.ensure_audio()
-                let fl = WebPlayer.flags()
-                s.player_loading = (fl & 2u32) != 0u32
-                s.player_failed = (fl & 4u32) != 0u32
-                s.player_found = (fl & 8u32) != 0u32
-                s.player_playing = (fl & 16u32) != 0u32
-                s.player_paused = (fl & 32u32) != 0u32
-                s.player_ended = (fl & 64u32) != 0u32
-                if (fl & 256u32) != 0u32 {
-                    s.player_fullscreen = false
-                    WebPlayer.set_fullscreen(0i32)
-                    WebPlayer.clear_exit_fullscreen()
+                if s.player_native {
+                    Mpv.set_bounds(194i32, 111i32, 0i32, 90i32)
+                    let fl = Mpv.flags()
+                    s.player_loading = (fl & 2u32) != 0u32
+                    s.player_failed = (fl & 4u32) != 0u32
+                    s.player_found = (fl & 8u32) != 0u32
+                    s.player_playing = (fl & 16u32) != 0u32
+                    s.player_paused = (fl & 32u32) != 0u32
+                    s.player_ended = (fl & 64u32) != 0u32
+                    if (fl & 256u32) != 0u32 {
+                        s.player_fullscreen = false
+                        Mpv.set_fullscreen(0i32)
+                        Mpv.clear_exit_fullscreen()
+                    }
+                    s.player_time_ms = Mpv.time_ms()
+                    s.player_duration_ms = Mpv.duration_ms()
+                } else {
+                    WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+                    WebPlayer.ensure_audio()
+                    let fl = WebPlayer.flags()
+                    s.player_loading = (fl & 2u32) != 0u32
+                    s.player_failed = (fl & 4u32) != 0u32
+                    s.player_found = (fl & 8u32) != 0u32
+                    s.player_playing = (fl & 16u32) != 0u32
+                    s.player_paused = (fl & 32u32) != 0u32
+                    s.player_ended = (fl & 64u32) != 0u32
+                    if (fl & 256u32) != 0u32 {
+                        s.player_fullscreen = false
+                        WebPlayer.set_fullscreen(0i32)
+                        WebPlayer.clear_exit_fullscreen()
+                    }
+                    s.player_time_ms = WebPlayer.time_ms()
+                    s.player_duration_ms = WebPlayer.duration_ms()
+                    let blk = WebPlayer.blocked()
+                    if blk > s.player_blocked { s.player_blocked = blk }
                 }
-                s.player_time_ms = WebPlayer.time_ms()
-                s.player_duration_ms = WebPlayer.duration_ms()
-                let blk = WebPlayer.blocked()
-                if blk > s.player_blocked { s.player_blocked = blk }
                 if !s.player_local_id.is_empty() {
                     if s.ticks % 20u64 == 0u64 || s.player_ended {
                         local_save_player_progress(mut s)
@@ -1666,6 +1753,13 @@ fn handle_msg(
                     s.update_checked = true
                     s.update_error = "update worker unavailable".clone()
                 }
+            }
+            // Existing installs that auto-updated only the executable may not have the
+            // bundled native player yet; fetch it in the background once.
+            if !s.mpv_fetch_started && s.ticks >= 80u64 && s.update_checked && !s.update_available
+                && !s.update_downloading && !s.update_ready && Mpv.available() == 0 {
+                s.mpv_fetch_started = true
+                let _ = upd_sink.try_send(UpdateReq.EnsureMpv { dir: mpv_tool_dir() })
             }
             // Once a newer release with a standalone exe is known, download it automatically.
             if s.update_available && !s.update_downloading && !s.update_ready && s.update_download_attempts == 0u64 && s.update_download_error.is_empty() {
@@ -2392,7 +2486,15 @@ fn handle_msg(
         }
         Msg.StreamPlayerFullscreen => {
             if s.player_active {
-                if s.player_fullscreen {
+                if s.player_native {
+                    if s.player_fullscreen {
+                        s.player_fullscreen = false
+                        Mpv.set_fullscreen(0i32)
+                    } else {
+                        s.player_fullscreen = true
+                        Mpv.set_fullscreen(1i32)
+                    }
+                } else if s.player_fullscreen {
                     s.player_fullscreen = false
                     WebPlayer.set_fullscreen(0i32)
                     WebPlayer.command(std.bytes.of_str("hide_exit".clone()).view_of())
@@ -2410,8 +2512,13 @@ fn handle_msg(
                 s.player_found = false
                 s.player_time_ms = 0u64
                 s.player_duration_ms = 0u64
-                WebPlayer.command(std.bytes.of_str("reload".clone()).view_of())
-                set_notice(mut s, "Reloading embedded player...", 2u64)
+                if s.player_native {
+                    Mpv.command(std.bytes.of_str("reload".clone()).view_of())
+                    set_notice(mut s, "Restarting native player...", 2u64)
+                } else {
+                    WebPlayer.command(std.bytes.of_str("reload".clone()).view_of())
+                    set_notice(mut s, "Reloading embedded player...", 2u64)
+                }
             }
         }
         Msg.StreamPlayerOpenBrowser => {
@@ -3186,6 +3293,8 @@ pub fn main() -> u8 {
         AiSys,
         UpdateSys,
         WebPlayer,
+        Mpv,
+        MpvSys,
         AppSys,
         ServeSys,
         SecretSys,
@@ -3242,6 +3351,7 @@ pub fn main() -> u8 {
             state.screen = CAT_SETTINGS
         }
         state.webview_ready = WebPlayer.available() != 0
+        state.local_mpv = Mpv.available() != 0
         state.installed_app = AppSys.is_installed() != 0
         state.autostart_enabled = AppSys.autostart_enabled() != 0
         state.net_cost = AppSys.net_cost()
@@ -3362,7 +3472,9 @@ pub fn main() -> u8 {
                 )
                 flush_thumb_work(mut state, mut r)
             }
-            if state.player_active { WebPlayer.close() }
+            if state.player_active {
+                if state.player_native { Mpv.close() } else { WebPlayer.close() }
+            }
             persist_state(state)
 
             let _ = eng_sink.try_send(EngineReq.Shutdown)

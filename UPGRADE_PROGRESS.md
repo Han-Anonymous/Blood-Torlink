@@ -198,3 +198,15 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified with a live running target process: staged helper replaced target exe while old process stayed alive; target hash matched new build, no update-error.log, exit code 0.
 - Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.3**.
+
+---
+
+# v0.12.4 - Instant local playback with bundled mpv, local theater fix
+
+- [x] Root cause of local theater playback failure fixed: the WebView2 `NavigationStarting` guard canceled `NavigateToString` (which uses a `data:text/html;...` URI) with `WEB_ERROR_STATUS_OPERATION_CANCELED`, so the local player page never loaded even after a valid remux. `on_nav_start` now allows `data:text/html` while `g_use_html` is set. Added `webview-player.log` diagnostics and video `error`/`loadedmetadata` bridge messages.
+- [x] Bundled native player: `tools\mpv.exe` (mpv with FFmpeg/libass/hardware decoding built in) plays Local Library files instantly with no remux/transcode pass, including MKV, HEVC Main 10, AV1 and EAC3. New `native/torlink_mpv.c` embeds mpv in an owned overlay window, drives it over JSON IPC (time/duration/pause/eof/loading/failed flags), supports play/pause/seek/reload, OSC controls, preferred audio language, resume position and OS-level fullscreen with Esc exit.
+- [x] Local Library playback flow tries native mpv first; WebView2 + FFmpeg remux/transcode (with live progress, GPU encoders and external-player context menu) remains as fallback when mpv is not available.
+- [x] Distribution: `scripts/fetch-mpv.ps1` downloads the pinned shinchiro build and verifies SHA-256; build/installer/portable zip include `tools\mpv.exe` and its license files. Releases upload `mpv.exe`; existing auto-updated installs download it once in the background (`UpdateReq.EnsureMpv`) into `%LOCALAPPDATA%\torlink\tools\mpv.exe`, and `--prefetch` also fetches it on unmetered networks.
+- [x] Local Library toolbar shows "Native player ready (instant codecs)"; player header/status/hint reflect native mpv vs WebView2 fallback.
+- Verified isolated flow: bundled `dist\tools\mpv.exe` played the real HEVC Main 10 MKV ("In the Lost Lands") instantly in the embedded mpv overlay (video frame and OSC rendered, progress saved) without remuxing; OSC play/pause click toggled mpv pause while the main Torlink window kept keyboard focus. Tiny HEVC clip auto-played and marked played. WebView2 + FFmpeg fallback verified with mpv absent (`nav_done ok=1`, `video_meta` loaded). `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1` passed.
+- Release version: **0.12.4**.

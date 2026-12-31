@@ -717,6 +717,18 @@ __declspec(dllexport) int32_t torlink_ffmpeg_remux(const uint8_t *input, size_t 
     return 1;
 }
 
+__declspec(dllexport) int32_t torlink_replace_file(const uint8_t *src, size_t src_len,
+                                                  const uint8_t *dst, size_t dst_len) {
+    if (!src || src_len == 0 || !dst || dst_len == 0) return 0;
+    if (src_len > 1800 || dst_len > 1800) return 0;
+    wchar_t sw[2048], dw[2048];
+    int n1 = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)src_len, sw, 2047);
+    int n2 = MultiByteToWideChar(CP_UTF8, 0, (const char *)dst, (int)dst_len, dw, 2047);
+    if (n1 <= 0 || n2 <= 0) return 0;
+    sw[n1] = 0; dw[n2] = 0;
+    return MoveFileExW(sw, dw, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 1 : 0;
+}
+
 __declspec(dllexport) int32_t torlink_open_external(const uint8_t *path, size_t path_len) {
     if (!path || path_len == 0) return 0;
     wchar_t wpath[2048];

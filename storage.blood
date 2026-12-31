@@ -311,6 +311,26 @@ pub extern service AppSys {
     fn open_external(path: [u8]) -> i32 = "torlink_open_external"
 }
 
+pub shareable extern service MpvSys {
+    fn available() -> i32 = "torlink_mpv_available"
+    fn replace_file(src: [u8], dst: [u8]) -> i32 = "torlink_replace_file"
+}
+
+pub extern service Mpv {
+    fn available() -> i32 = "torlink_mpv_available"
+    fn play(path: [u8], start_ms: u64, alang: [u8]) -> i32 = "torlink_mpv_play"
+    fn close() -> () = "torlink_mpv_close"
+    fn command(cmd: [u8]) -> () = "torlink_mpv_command"
+    fn flags() -> u32 = "torlink_mpv_flags"
+    fn time_ms() -> u64 = "torlink_mpv_time_ms"
+    fn duration_ms() -> u64 = "torlink_mpv_duration_ms"
+    fn blocked() -> u32 = "torlink_mpv_blocked"
+    fn clear_exit_fullscreen() -> () = "torlink_mpv_clear_exit_fullscreen"
+    fn ensure_audio() -> () = "torlink_mpv_ensure_audio"
+    fn set_bounds(left: i32, top: i32, right: i32, bottom: i32) -> () = "torlink_mpv_set_bounds"
+    fn set_fullscreen(on: i32) -> () = "torlink_mpv_set_fullscreen"
+}
+
 pub fn notify_user(title: str, body: str) -> bool needs { AppSys } {
     let tb: Vec<u8> = std.bytes.of_str(title)
     let bb: Vec<u8> = std.bytes.of_str(body)

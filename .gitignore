@@ -13,3 +13,5 @@
 !/dist/
 !/dist/**
 dist/Blood-Torlink-Setup-*.exe
+tools/mpv.exe
+dist/tools/mpv.exe

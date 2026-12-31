@@ -18,6 +18,7 @@
 #include <tlhelp32.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <string.h>
 #include <wchar.h>
 #include "WebView2.h"
@@ -52,6 +53,27 @@ static wchar_t g_url[4096];
 static wchar_t g_folder[2048];
 static wchar_t *g_html = NULL;
 static int g_use_html = 0;
+static wchar_t g_log_path[1024] = L"";
+
+static void wv_log(const wchar_t *fmt, ...) {
+    if (g_log_path[0] == L'\0') return;
+    wchar_t msg[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnwprintf(msg, 2047, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    msg[2047] = L'\0';
+    char utf8[8192];
+    int u = WideCharToMultiByte(CP_UTF8, 0, msg, -1, utf8, sizeof(utf8), NULL, NULL);
+    if (u <= 1) return;
+    HANDLE h = CreateFileW(g_log_path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SetFilePointer(h, 0, NULL, FILE_END);
+    DWORD wrote = 0;
+    WriteFile(h, utf8, (DWORD)(u - 1), &wrote, NULL);
+    CloseHandle(h);
+}
 static int g_margin_l = 194;
 static int g_margin_t = 111;
 static int g_margin_r = 0;
@@ -349,7 +371,11 @@ static HRESULT STDMETHODCALLTYPE on_nav_start(ICoreWebView2NavigationStartingEve
     (void)This; (void)sender;
     LPWSTR uri = NULL;
     if (SUCCEEDED(ICoreWebView2NavigationStartingEventArgs_get_Uri(args, &uri)) && uri != NULL) {
-        if (wcsncmp(uri, L"http://", 7) != 0 && wcsncmp(uri, L"https://", 8) != 0 && wcscmp(uri, L"about:blank") != 0) {
+        wv_log(L"nav_start uri=%.120ls\n", uri);
+        int allowed = (wcsncmp(uri, L"http://", 7) == 0) || (wcsncmp(uri, L"https://", 8) == 0) ||
+            (wcscmp(uri, L"about:blank") == 0) ||
+            (g_use_html && wcsncmp(uri, L"data:text/html", 14) == 0);
+        if (!allowed) {
             ICoreWebView2NavigationStartingEventArgs_put_Cancel(args, TRUE);
         } else if (is_blocked_url(uri)) {
             ICoreWebView2NavigationStartingEventArgs_put_Cancel(args, TRUE);
@@ -370,6 +396,9 @@ static HRESULT STDMETHODCALLTYPE on_nav_done(ICoreWebView2NavigationCompletedEve
     (void)This; (void)sender;
     BOOL ok = FALSE;
     ICoreWebView2NavigationCompletedEventArgs_get_IsSuccess(args, &ok);
+    COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+    ICoreWebView2NavigationCompletedEventArgs_get_WebErrorStatus(args, &status);
+    wv_log(L"nav_done ok=%d web_error_status=%d html=%d\n", (int)ok, (int)status, g_use_html);
     InterlockedExchange(&g_v_loading, 0);
     if (!ok) InterlockedExchange(&g_v_failed, 1);
     return S_OK;
@@ -401,6 +430,12 @@ static HRESULT STDMETHODCALLTYPE on_web_message(ICoreWebView2WebMessageReceivedE
     if (SUCCEEDED(ICoreWebView2WebMessageReceivedEventArgs_TryGetWebMessageAsString(args, &msg)) && msg != NULL) {
         if (wcscmp(msg, L"exit_fullscreen") == 0) {
             InterlockedExchange(&g_v_exit_fs, 1);
+        } else if (wcsncmp(msg, L"verr|", 5) == 0) {
+            wv_log(L"video_error %ls\n", msg);
+            InterlockedExchange(&g_v_failed, 1);
+            InterlockedExchange(&g_v_loading, 0);
+        } else if (wcsncmp(msg, L"vmeta|", 6) == 0) {
+            wv_log(L"video_meta %ls\n", msg);
         } else if (wcsncmp(msg, L"p|", 2) == 0) {
             long long t = 0, d = 0;
             int paused = 1, ended = 0, found = 0;
@@ -427,7 +462,10 @@ static ICoreWebView2WebMessageReceivedEventHandler web_msg_handler = { &web_msg_
 
 HANDLER_BASE(ICoreWebView2ProcessFailedEventHandler)
 static HRESULT STDMETHODCALLTYPE on_proc_failed(ICoreWebView2ProcessFailedEventHandler *This, ICoreWebView2 *sender, ICoreWebView2ProcessFailedEventArgs *args) {
-    (void)This; (void)sender; (void)args;
+    (void)This; (void)sender;
+    COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+    if (args != NULL) ICoreWebView2ProcessFailedEventArgs_get_ProcessFailedKind(args, &kind);
+    wv_log(L"process_failed kind=%d\n", (int)kind);
     InterlockedExchange(&g_v_failed, 1);
     InterlockedExchange(&g_v_loading, 0);
     return S_OK;
@@ -604,6 +642,7 @@ static void ensure_user_data_dir(void) {
     CreateDirectoryW(d2, NULL);
     swprintf(g_user_data, 1024, L"%ls\\torlink\\data\\webview2", local);
     CreateDirectoryW(g_user_data, NULL);
+    swprintf(g_log_path, 1024, L"%ls\\torlink\\data\\webview-player.log", local);
 }
 
 /* ---------------- WebView2 environment options ---------------- */
@@ -911,6 +950,15 @@ static void unmute_our_audio_sessions(void) {
 
 /* ---------------- exported FFI ---------------- */
 
+__declspec(dllexport) void *torlink_get_main_hwnd(void) {
+    return (void *)find_main_hwnd();
+}
+
+__declspec(dllexport) void torlink_set_os_fullscreen(int32_t on) {
+    find_main_hwnd();
+    set_os_fullscreen(on ? 1 : 0);
+}
+
 __declspec(dllexport) void torlink_wv_ensure_audio(void) {
     static ULONGLONG last = 0;
     ULONGLONG now = GetTickCount64();
@@ -936,13 +984,20 @@ static void apply_pending_nav(void) {
     }
     if (g_folder[0] != L'\0') {
         ICoreWebView2_3 *wv3 = NULL;
-        if (SUCCEEDED(ICoreWebView2_QueryInterface(g_wv, &IID_ICoreWebView2_3, (void **)&wv3)) && wv3 != NULL) {
-            ICoreWebView2_3_SetVirtualHostNameToFolderMapping(wv3, L"torlink.media", g_folder,
+        HRESULT qhr = ICoreWebView2_QueryInterface(g_wv, &IID_ICoreWebView2_3, (void **)&wv3);
+        if (SUCCEEDED(qhr) && wv3 != NULL) {
+            HRESULT mhr = ICoreWebView2_3_SetVirtualHostNameToFolderMapping(wv3, L"torlink.media", g_folder,
                 COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+            wv_log(L"virtual_host map hr=0x%08lx folder=%ls\n", (unsigned long)mhr, g_folder);
             ICoreWebView2_3_Release(wv3);
+        } else {
+            wv_log(L"virtual_host query hr=0x%08lx\n", (unsigned long)qhr);
         }
     }
-    if (g_html != NULL) ICoreWebView2_NavigateToString(g_wv, g_html);
+    if (g_html != NULL) {
+        HRESULT nhr = ICoreWebView2_NavigateToString(g_wv, g_html);
+        wv_log(L"navigate_to_string hr=0x%08lx\n", (unsigned long)nhr);
+    }
 }
 
 static int wv_begin_session(void) {
@@ -1014,6 +1069,9 @@ __declspec(dllexport) int32_t torlink_wv_open_html(const char *html, size_t html
     g_html = wh;
     g_use_html = 1;
     g_url[0] = L'\0';
+    HANDLE lh = CreateFileW(g_log_path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (lh != INVALID_HANDLE_VALUE) CloseHandle(lh);
+    wv_log(L"open_html html_len=%zu folder=%ls\n", html_len, g_folder);
     return wv_begin_session();
 }
 

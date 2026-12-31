@@ -1,10 +1,11 @@
 /// Update checking and unattended self-updates via public GitHub Releases for Torlink Desktop.
 namespace torlink
 
-pub const APP_VERSION: str = "0.12.3"
+pub const APP_VERSION: str = "0.12.4"
 pub const UPDATE_REPO: str = "Han-Anonymous/Blood-Torlink"
 pub const RELEASES_PAGE_URL: str = "https://github.com/Han-Anonymous/Blood-Torlink/releases"
 pub const LATEST_RELEASE_API: str = "https://api.github.com/repos/Han-Anonymous/Blood-Torlink/releases/latest"
+pub const MPV_LATEST_URL: str = "https://github.com/Han-Anonymous/Blood-Torlink/releases/latest/download/mpv.exe"
 
 pub extern service UpdateSys {
     fn spawn_helper(staged: [u8], stage_dir: [u8], relaunch: i32, digest: [u8]) -> i32 = "torlink_update_spawn_helper"
@@ -15,6 +16,7 @@ pub extern service UpdateSys {
 pub enum UpdateReq {
     Check { manual: bool },
     Download { version: str, url: str, size: u64 },
+    EnsureMpv { dir: str },
     Shutdown,
 }
 
@@ -382,7 +384,61 @@ pub fn prefetch_update_stage() -> u8 needs { http.Client, std.sys.Env, std.sys.F
     }
 }
 
-pub fn update_worker(reqs: std.sync.Channel<UpdateReq>, move evts: std.sync.Sink<AppEvent>) needs { http.Client } {
+pub fn mpv_tool_dir() -> str needs { std.sys.Env } {
+    "${local_app_data()}\\torlink\\tools".clone()
+}
+
+pub fn mpv_tool_path() -> str needs { std.sys.Env } {
+    "${mpv_tool_dir()}\\mpv.exe".clone()
+}
+
+/// Downloads the bundled native player (mpv.exe) for existing installs that
+/// updated their executable before mpv was shipped in tools\mpv.exe.
+pub fn ensure_mpv_tool(dir: str) -> u8 needs { http.Client, std.sys.Fs, MpvSys } {
+    if MpvSys.available() == 1 { return 1u8 }
+    let raw = http.ClientRequest.get(MPV_LATEST_URL.clone())
+    let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) {
+        .Ok(r) => r,
+        .Err(_) => return 0u8,
+    }
+    let h2 = match (try h1.with_header("Accept", "application/octet-stream")) {
+        .Ok(r) => r,
+        .Err(_) => return 0u8,
+    }
+    let req = h2
+        .with_timeout(http.ClientTimeout { total_ms: 300_000u64, connect_ms: 8_000u64, headers_ms: 15_000u64, idle_ms: 30_000u64 })
+        .with_max_response_bytes(200u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(_) => return 0u8,
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 { return 0u8 }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(resp.bytes())
+    if bytes.len() < 20_000_000u64 { return 0u8 }
+    if bytes[0u64] != 'M' || bytes[1u64] != 'Z' { return 0u8 }
+    match (try std.sys.Fs.make_dir_all(dir.clone())) {
+        .Ok(_) => (),
+        .Err(_) => return 0u8,
+    }
+    let part = "${dir}\\mpv.exe.part".clone()
+    match (try std.sys.Fs.write(part.clone(), bytes)) {
+        .Ok(_) => (),
+        .Err(_) => return 0u8,
+    }
+    let pb = std.bytes.of_str(part.clone())
+    let db = std.bytes.of_str("${dir}\\mpv.exe".clone())
+    if MpvSys.replace_file(pb.view_of(), db.view_of()) != 1 {
+        match (try std.sys.Fs.remove(part)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+        return 0u8
+    }
+    1u8
+}
+
+pub fn update_worker(reqs: std.sync.Channel<UpdateReq>, move evts: std.sync.Sink<AppEvent>) needs { http.Client, std.sys.Fs, MpvSys } {
     defer std.sync.Sink.release(move evts)
     let running = true
     while running {
@@ -411,6 +467,9 @@ pub fn update_worker(reqs: std.sync.Channel<UpdateReq>, move evts: std.sync.Sink
                         let _ = evts.send(AppEvent.UpdateDownloaded { version, ok: false, bytes: [], error })
                     }
                 }
+            }
+            UpdateReq.EnsureMpv { dir } => {
+                let _ = ensure_mpv_tool(dir)
             }
         }
     }

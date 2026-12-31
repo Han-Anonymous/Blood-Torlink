@@ -25,6 +25,17 @@ Torlink Desktop is an independent native desktop port inspired by the original t
 
 The optional Stream workspace is a native Blood reimplementation of StreamBERT's streaming discovery features: the TMDB metadata flow, stream-source URL table (VidSrc, Vidfast, Vidlove, Aether, Vidrift, Vidnest, DeVideoSrc, Frembed, KinoHub, HiAnime), watchlist/history model and settings layout are adapted from StreamBERT. No Electron/JavaScript code is bundled or executed. Provider names and third-party services belong to their respective owners; stream URLs are built at runtime and opened in the user's browser.
 
+## mpv
+
+- Project: https://github.com/mpv-player/mpv
+- Build: shinchiro mpv-winbuild-cmake `20261210` (`mpv v0.42.0-269-gafd386480`, `mpv-x86_64-20261210-git-afd386480c.7z`)
+- Bundled binary: `tools/mpv.exe` (fetched at build time by `scripts/fetch-mpv.ps1`, pinned SHA-256)
+- License: GNU General Public License v2 or later (GPLv2+)
+- License and notices: `tools/mpv-COPYING.txt`, `tools/mpv-Copyright.txt`, `tools/mpv-README.txt`
+- Source: https://github.com/mpv-player/mpv and https://github.com/shinchiro/mpv-winbuild-cmake
+
+`mpv.exe` is launched as a separate process and embedded in the Torlink theater window for instant Local Library playback (FFmpeg codecs, libass subtitles and hardware decoding are built into the mpv binary). It is not linked into `torlink.exe`. WebView2 remains the embedded player for Stream workspace web providers.
+
 ## Microsoft Edge WebView2 SDK
 
 - Project: https://learn.microsoft.com/microsoft-edge/webview2/

@@ -813,8 +813,10 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
             }
             v.text("ll_ctx_hint", "Right-click a card: external player / folder".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             v.space()
-            if s.local_ffmpeg {
-                icon_pill(mut v, "ll_ff_pill", "checkmark.circle.fill", "FFmpeg ready", c_good(), 10.0)
+            if s.local_mpv {
+                icon_pill(mut v, "ll_ff_pill", "checkmark.circle.fill", "Native player ready (instant codecs)", c_good(), 10.0)
+            } else if s.local_ffmpeg {
+                icon_pill(mut v, "ll_ff_pill", "checkmark.circle.fill", "FFmpeg remux ready", c_good(), 10.0)
             } else {
                 icon_pill(mut v, "ll_ff_pill", "info.circle", "FFmpeg optional (MP4/WebM direct)", c_faint(), 10.0)
             }
@@ -1382,6 +1384,7 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
     if s.player_fullscreen {
         // The WebView2 child HWND covers the whole client area in fullscreen.
         v.col("stream_player_fs", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.StreamPlayerFullscreen)
             v.space()
         }
         return
@@ -1396,7 +1399,8 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                 let ep_txt = if s.player_episode_name.is_empty() { "".clone() } else { "  ·  ${truncate(s.player_episode_name.clone(), 40u64)}".clone() }
                 let line = "${title}${ep_txt}".clone()
                 v.text("pl_title", truncate(line, 72u64), ts(mut v, 15.0, ui.FACE_SEMIBOLD, c_text()))
-                let sub_txt = "${s.player_source}  ·  embedded WebView2 player".clone()
+                let backend_txt = if s.player_native { "native mpv player (bundled codecs)" } else { "embedded WebView2 player" }
+                let sub_txt = "${s.player_source}  ·  ${backend_txt}".clone()
                 v.text("pl_sub", sub_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             }
             v.space()
@@ -1408,7 +1412,13 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
         }
         v.col("pl_stage", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
             v.system_symbol("pl_stage_ic", "play.circle", 54.0, 46.0, 1u8, ui.IconTint.Color { color: c_faint().scale_alpha(0.5) })
-            let stage_txt = if !s.player_local_id.is_empty() { "Local theater player - video plays from disk".clone() } else { "Embedded WebView2 player".clone() }
+            let stage_txt = if s.player_native {
+                "Native mpv player - instant playback, bundled FFmpeg codecs".clone()
+            } else if !s.player_local_id.is_empty() {
+                "Local theater player - video plays from disk".clone()
+            } else {
+                "Embedded WebView2 player".clone()
+            }
             v.text("pl_stage_txt", stage_txt, ts(mut v, 12.0, ui.FACE_MEDIUM, c_faint()))
         }
         v.col("pl_foot", ui.Box { h: .Fixed { pt: 60.0 }, gap: 5.0, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
@@ -1417,16 +1427,18 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                     ui.kit.spinner(mut v, "pl_spin", 14.0, c_warn())
                 }
                 let status = if s.player_failed {
-                    "Stream failed - try Browser or Reload".clone()
+                    "Playback failed - try Reload or open externally".clone()
                 } else if s.player_loading {
-                    "Loading stream...".clone()
+                    "Loading video...".clone()
                 } else if s.player_found {
                     if s.player_ended { "Finished".clone() }
-                    else if s.player_playing { "Playing in embedded WebView2".clone() }
+                    else if s.player_playing {
+                        if s.player_native { "Playing in native player".clone() } else { "Playing in embedded WebView2".clone() }
+                    }
                     else if s.player_paused { "Paused".clone() }
                     else { "Video detected".clone() }
                 } else {
-                    "Waiting for the embed to start a video...".clone()
+                    "Waiting for the player to start...".clone()
                 }
                 let sc = if s.player_failed { c_bad() } else if s.player_loading || !s.player_found { c_warn() } else { c_good() }
                 v.text("pl_status", status, ts(mut v, 11.5, ui.FACE_MEDIUM, sc))
@@ -1434,7 +1446,9 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                     icon_pill(mut v, "pl_blocked", "eye.slash", "${s.player_blocked} blocked", c_accent2(), 9.5)
                 }
             }
-            let hint = if !s.player_local_id.is_empty() {
+            let hint = if s.player_native {
+                "Native player: bundled FFmpeg codecs decode MKV, HEVC 10-bit, AV1 and EAC3 instantly with hardware decoding. Click the video for controls; Esc exits fullscreen. Progress syncs with Streamyfin.".clone()
+            } else if !s.player_local_id.is_empty() {
                 "Local theater: hardware-decoded playback via WebView2. Sidecar VTT/SRT subtitles are available in the player's CC menu; progress syncs with Streamyfin.".clone()
             } else {
                 "Popups and known ad/tracker hosts are blocked. Playback progress and watched status are saved automatically.".clone()
@@ -1449,6 +1463,10 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
 pub fn draw_stream_app(s: AppState, mut v: ui.View<Msg>) {
     if s.stream_view == STREAM_VIEW_LOCAL {
         draw_stream_local(s, mut v)
+        return
+    }
+    if s.stream_view == STREAM_VIEW_PLAYER {
+        draw_stream_player(s, mut v)
         return
     }
     if s.stream_data.api_key.is_empty() {

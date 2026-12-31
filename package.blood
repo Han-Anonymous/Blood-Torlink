@@ -1,6 +1,6 @@
 Package {
     name: "torlink"
-    version: "0.12.3"
+    version: "0.12.4"
     entry: "torlink.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
@@ -17,7 +17,7 @@ Package {
     ffi: Ffi {
         symbols: ["torlink_*"]
         windows: Link {
-            c_sources: ["native/torlink_win.c", "native/torlink_win_ext.c", "native/torlink_webview.c", "native/torlink_serve.c", "native/qrcodegen.c"]
+            c_sources: ["native/torlink_win.c", "native/torlink_win_ext.c", "native/torlink_webview.c", "native/torlink_mpv.c", "native/torlink_serve.c", "native/qrcodegen.c"]
             include_dirs: ["native", "native/webview2"]
             lib_dirs: ["native/webview2"]
             c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_CRT_SECURE_NO_WARNINGS"]

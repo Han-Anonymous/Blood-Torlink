@@ -24,11 +24,12 @@ fn prefetch_collect_backdrops(mut out: Vec<str>, list: Vec<StreamMedia>, max: u6
 }
 
 /// Entry point for `--prefetch` (optionally followed by `--force` to ignore metered status).
-pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys, AiSys } {
+pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, MpvSys, SecretSys, AiSys } {
     let meta_dir = meta_cache_dir()
     let image_dir = image_cache_dir()
     let cost = AppSys.net_cost()
     if !force && !net_cost_is_unmetered(cost) { return 0u8 }
+    let _ = ensure_mpv_tool(mpv_tool_dir())
     let data = load_stream_data()
     if data.api_key.is_empty() { return 0u8 }
     let key = data.api_key.clone()

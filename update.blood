@@ -1,7 +1,7 @@
 /// Update checking and unattended self-updates via public GitHub Releases for Torlink Desktop.
 namespace torlink
 
-pub const APP_VERSION: str = "0.5.0"
+pub const APP_VERSION: str = "0.6.0"
 pub const UPDATE_REPO: str = "Han-Anonymous/Blood-Torlink"
 pub const RELEASES_PAGE_URL: str = "https://github.com/Han-Anonymous/Blood-Torlink/releases"
 pub const LATEST_RELEASE_API: str = "https://api.github.com/repos/Han-Anonymous/Blood-Torlink/releases/latest"
@@ -193,6 +193,8 @@ pub fn check_latest_release() -> Result<UpdateRelease, str> needs { http.Client 
         let is_exe = low.ends_with(".exe")
         let is_archive = low.ends_with(".zip") || low.ends_with(".7z") || low.ends_with(".rar")
         if !is_exe && !is_archive { continue }
+        // The self-updater stages a standalone app executable; setup/installer packages are ignored here.
+        if low.contains("setup") || low.contains("installer") { continue }
         let win = low.contains("win") || low.contains("windows") || low.contains("torlink")
         // Prefer a standalone Windows .exe (used for unattended self-update), then a Windows archive.
         let better = asset_name.is_empty()
@@ -305,6 +307,79 @@ pub fn launch_update_helper(s: AppState) needs { UpdateSys } {
     let digest = std.bytes.of_str(s.update_release.asset_digest.clone())
     let relaunch: i32 = if s.update_restart_requested { 1i32 } else { 0i32 }
     let _ = UpdateSys.spawn_helper(staged.view_of(), stage.view_of(), relaunch, digest.view_of())
+}
+
+@derive(std.Json)
+struct StagedUpdateInfo {
+    version: str = "",
+    size: u64 = 0u64,
+    digest: str = "",
+}
+
+fn staged_info_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn update_stage_info_path() -> str needs { std.sys.Env } {
+    "${update_stage_dir()}\\stage.json"
+}
+
+/// True when the staged update file already matches a release (prepared by `--prefetch` or an earlier run).
+pub fn staged_update_matches(version: str, size: u64, digest: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let stage = update_stage_path()
+    if !(std.sys.Fs.exists(stage.clone()) ?? false) { return false }
+    let info_path = update_stage_info_path()
+    if !(std.sys.Fs.exists(info_path.clone()) ?? false) { return false }
+    let text = match staged_info_read(info_path) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let info: StagedUpdateInfo = match (try std.json.decode<StagedUpdateInfo>(text)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if info.version != version { return false }
+    if size > 0u64 && info.size != size { return false }
+    if !digest.is_empty() && info.digest != digest { return false }
+    true
+}
+
+/// Background-service helper: checks GitHub Releases and silently pre-stages the standalone
+/// update executable and its metadata so the next app exit installs it without re-downloading.
+pub fn prefetch_update_stage() -> u8 needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let release = match check_latest_release() {
+        .Ok(r) => r,
+        .Err(_) => return 0u8,
+    }
+    if release.version.is_empty() || !version_newer(release.version.clone(), APP_VERSION.clone()) { return 0u8 }
+    if !release.asset_is_exe || release.asset_url.is_empty() { return 0u8 }
+    if staged_update_matches(release.version.clone(), release.asset_size, release.asset_digest.clone()) { return 1u8 }
+    let downloaded = match update_download_exe(release.version.clone(), release.asset_url.clone(), release.asset_size) {
+        .Ok(d) => d,
+        .Err(_) => return 0u8,
+    }
+    let stage_dir = update_stage_dir()
+    match (try std.sys.Fs.make_dir_all(stage_dir.clone())) {
+        .Ok(_) => (),
+        .Err(_) => return 0u8,
+    }
+    match (try std.sys.Fs.write(update_stage_path(), downloaded.bytes)) {
+        .Ok(_) => (),
+        .Err(_) => return 0u8,
+    }
+    let info = StagedUpdateInfo {
+        version: release.version.clone(),
+        size: downloaded.size,
+        digest: release.asset_digest.clone(),
+    }
+    let text = std.json.encode<StagedUpdateInfo>(info)
+    match (try std.sys.Fs.write(update_stage_info_path(), std.bytes.of_str(text))) {
+        .Ok(_) => 1u8,
+        .Err(_) => 0u8,
+    }
 }
 
 pub fn update_worker(reqs: std.sync.Channel<UpdateReq>, move evts: std.sync.Sink<AppEvent>) needs { http.Client } {

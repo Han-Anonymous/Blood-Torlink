@@ -290,6 +290,14 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                         s.update_download_attempts = 0u64
                         s.update_download_error = "".clone()
                     }
+                    if !s.update_ready && !s.update_downloading && release.asset_is_exe
+                        && staged_update_matches(release.version.clone(), release.asset_size, release.asset_digest.clone()) {
+                        s.update_ready = true
+                        s.update_ready_version = release.version.clone()
+                        s.update_ready_path = update_stage_path()
+                        s.update_stage_dir = update_stage_dir()
+                        s.update_download_error = "".clone()
+                    }
                     if !s.update_ready && !s.update_downloading {
                         s.update_download_attempts = 0u64
                         s.update_download_error = "".clone()
@@ -776,7 +784,7 @@ fn handle_msg(
     upd_sink: std.sync.Sink<UpdateReq>,
     stream_sink: std.sync.Sink<StreamReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, AppSys } {
     match move msg {
         Msg.Tick => {
             s.ticks += 1u64
@@ -788,6 +796,18 @@ fn handle_msg(
                 begin_stream_home(mut s, stream_sink)
             }
             schedule_stream_images(mut s, thumb_sink)
+            if s.sys_info_tick == 0u64 || s.ticks - s.sys_info_tick >= 50u64 {
+                s.sys_info_tick = s.ticks
+                s.installed_app = AppSys.is_installed() != 0
+                s.autostart_enabled = AppSys.autostart_enabled() != 0
+                s.net_cost = AppSys.net_cost()
+                s.cache_images = cache_image_count()
+                s.cache_meta = cache_meta_count()
+                if !s.prefetch_auto_done && (s.installed_app || s.autostart_enabled)
+                    && net_cost_is_unmetered(s.net_cost) && !s.stream_data.api_key.is_empty() && s.ticks >= 50u64 {
+                    if AppSys.launch_prefetch(0i32) == 1 { s.prefetch_auto_done = true }
+                }
+            }
             // Discover hero carousel auto-advances every 6 seconds while visible.
             if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_HOME
                 && !s.player_active && !s.stream_ctx_open && s.stream_trending_movies.len() > 1u64 {
@@ -1203,6 +1223,9 @@ fn handle_msg(
                 s.workspace = 0u64
                 s.screen = s.cat
                 s.stream_view = STREAM_VIEW_HOME
+                if s.results.len() == 0u64 && s.submitted.is_empty() && !s.searching {
+                    start_search(mut s, net_sink, "".clone())
+                }
             }
         }
         Msg.PickStreamView(view) => {
@@ -1231,6 +1254,7 @@ fn handle_msg(
         Msg.StreamRefreshHome => {
             s.stream_ctx_open = false
             if !s.stream_data.api_key.is_empty() {
+                let _ = AppSys.clear_tmdb_cache()
                 s.workspace = 1u64
                 s.screen = CAT_STREAM
                 s.stream_view = STREAM_VIEW_HOME
@@ -1642,6 +1666,33 @@ fn handle_msg(
                 set_notice(mut s, "Could not write to the clipboard.", 3u64)
             }
         }
+        Msg.ToggleBackgroundPrefetch => {
+            let target: i32 = if s.autostart_enabled { 0i32 } else { 1i32 }
+            if AppSys.set_autostart(target) == 1 {
+                s.autostart_enabled = target == 1i32
+                if s.autostart_enabled {
+                    set_notice(mut s, "Background prefetch enabled - runs at sign-in on unmetered Wi-Fi.", 1u64)
+                } else {
+                    set_notice(mut s, "Background prefetch disabled.", 0u64)
+                }
+            } else {
+                set_notice(mut s, "Could not update the startup background setting.", 3u64)
+            }
+        }
+        Msg.PrefetchCacheNow => {
+            if AppSys.launch_prefetch(1i32) == 1 {
+                s.prefetch_auto_done = true
+                set_notice(mut s, "Background prefetch started - caching TMDB data, posters and pending updates...", 2u64)
+            } else {
+                set_notice(mut s, "Could not start background prefetch.", 3u64)
+            }
+        }
+        Msg.ClearCacheNow => {
+            let _ = AppSys.clear_cache()
+            s.cache_images = 0u64
+            s.cache_meta = 0u64
+            set_notice(mut s, "Persistent cache cleared - metadata and images will be fetched again when needed.", 0u64)
+        }
         Msg.DismissNotice => {
             s.notice = "".clone()
         }
@@ -1657,6 +1708,7 @@ pub fn main() -> u8 {
         ClipboardSys,
         UpdateSys,
         WebPlayer,
+        AppSys,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
@@ -1665,11 +1717,22 @@ pub fn main() -> u8 {
     } {
         let args = std.os.args()
         if args.len() >= 1u64 && args[0u64] == "--apply-update" { return apply_update_mode(args) }
+        if args.len() >= 1u64 && args[0u64] == "--prefetch" {
+            let force = args.len() >= 2u64 && (args[1u64] == "--force" || args[1u64] == "-f")
+            return prefetch_mode(force)
+        }
         let exe_path = if args.len() > 0u64 { args[0u64].clone() } else { "".clone() }
         let exe_dir = exe_dir_of(exe_path)
         let state = new_state()
         state.webview_ready = WebPlayer.available() != 0
+        state.installed_app = AppSys.is_installed() != 0
+        state.autostart_enabled = AppSys.autostart_enabled() != 0
+        state.net_cost = AppSys.net_cost()
+        state.cache_images = cache_image_count()
+        state.cache_meta = cache_meta_count()
         let dl_dir = state.config.download_dir.clone()
+        let image_cache_dir_path = image_cache_dir()
+        let meta_cache_dir_path = meta_cache_dir()
         match (try std.sys.Fs.make_dir_all(dl_dir.clone())) {
             .Ok(_) => (),
             .Err(_) => (),
@@ -1701,7 +1764,7 @@ pub fn main() -> u8 {
             }
             let thumb_task = fork {
                 let ws = evt_sink.share()
-                thumb_worker(thumb_ch, ws)
+                thumb_worker(thumb_ch, ws, image_cache_dir_path.clone())
                 0u8
             }
             let update_task = fork {
@@ -1711,7 +1774,7 @@ pub fn main() -> u8 {
             }
             let stream_task = fork {
                 let ws = evt_sink.share()
-                stream_worker(str_ch, ws)
+                stream_worker(str_ch, ws, meta_cache_dir_path.clone())
                 0u8
             }
 
@@ -1728,8 +1791,8 @@ pub fn main() -> u8 {
                     let _ = eng_sink.try_send(EngineReq.Add { id, magnet: fm, dir })
                 }
             }
-            // Open on the curated library, just like pressing Enter on an empty search in torlink.
-            start_search(mut state, net_sink, "".clone())
+            // Stream is the default workspace; the Torrents curated library loads lazily
+            // the first time the user switches to the Torrents workspace.
 
             let r = ui.app.Runner.open<ui.app.Main, Msg>()
             defer r.close()

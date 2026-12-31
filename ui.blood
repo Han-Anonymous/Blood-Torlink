@@ -1262,7 +1262,7 @@ fn draw_update_card(s: AppState, mut v: ui.View<Msg>) {
         card_style(mut v)
     }
     v.col("card_updates", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
-        card_header(mut v, "cu_head", "arrow.down.circle", "Updates", "Checks public GitHub Releases, downloads new builds in the background and installs them automatically.")
+        card_header(mut v, "cu_head", "arrow.down.circle", "Updates", "Checks public GitHub Releases, downloads or reuses pre-staged builds in the background and installs them automatically.")
         v.row("cu_ver_row", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
             let ver_txt = "Installed: v${APP_VERSION}".clone()
             v.text("cu_ver", ver_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
@@ -1368,6 +1368,54 @@ fn draw_update_card(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_app_system_card(s: AppState, mut v: ui.View<Msg>) {
+    let installed_state: bool = s.installed_app
+    let auto_state: bool = s.autostart_enabled
+    let unmetered: bool = net_cost_is_unmetered(s.net_cost)
+    let unknown_cost: bool = s.net_cost == 0xFFFFFFFFu32
+    v.col("card_appsys", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
+        card_header(mut v, "cas_head", "tray", "Installed app, background service & cache", "Installed builds live under your user profile and update in place. The background prefetch service warms TMDB metadata, poster images and pending updates on unmetered Wi-Fi.")
+        v.row("cas_mode", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if installed_state {
+                icon_pill(mut v, "cas_inst_pill", "checkmark.circle.fill", "Installed edition", c_good(), 10.5)
+            } else {
+                icon_pill(mut v, "cas_port_pill", "info.circle", "Portable build", c_warn(), 10.5)
+            }
+            let mode_txt = if installed_state {
+                "Installed in your user profile - updates replace the app in place and shortcuts/background service stay configured.".clone()
+            } else {
+                "Portable mode - run the Torlink Setup installer for Start Menu shortcuts, per-user installation and background services.".clone()
+            }
+            v.text("cas_mode_txt", mode_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, if installed_state { c_good() } else { c_muted() }))
+        }
+        let net_c = if unmetered { c_good() } else if unknown_cost { c_muted() } else { c_warn() }
+        let net_txt = if unmetered {
+            "Connection is unmetered - proactive prefetch and cache warming are active.".clone()
+        } else if unknown_cost {
+            "Connection cost could not be determined - background prefetch stays paused until Wi-Fi/Ethernet is confirmed unmetered.".clone()
+        } else {
+            "Metered connection detected - background prefetch and cache warming are paused to save data.".clone()
+        }
+        v.row("cas_net", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            v.system_symbol("cas_net_ic", "globe", 15.0, 12.0, 1u8, ui.IconTint.Color { color: net_c })
+            v.text("cas_net_txt", net_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, net_c))
+        }
+        v.row("cas_bg", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_pill(mut v, "cas_bg_pill", if auto_state { "checkmark.circle.fill" } else { "clock" }, if auto_state { "Background service enabled" } else { "Background service off" }, if auto_state { c_good() } else { c_faint() }, 10.5)
+            v.text("cas_bg_txt", "Runs torlink.exe --prefetch at sign-in on unmetered connections: caches TMDB data and images and pre-stages updates for seamless close-to-update.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+            v.space()
+            action_button(mut v, "cas_bg_btn", if auto_state { "xmark" } else { "checkmark" }, if auto_state { "Disable" } else { "Enable" }, .Hug, 32.0, 1u64, .ToggleBackgroundPrefetch)
+        }
+        v.row("cas_cache", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_pill(mut v, "cas_cache_pill", "tray", "${s.cache_images} images  /  ${s.cache_meta} metadata", c_cyan(), 10.5)
+            v.text("cas_cache_txt", "Persistent cache in %LOCALAPPDATA%\\torlink\\cache - posters, backdrops, TMDB JSON and staged updates are reused offline and across restarts.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+            v.space()
+            action_button(mut v, "cas_prefetch", "arrow.down.circle", "Prefetch now", .Hug, 32.0, 1u64, .PrefetchCacheNow)
+            action_button(mut v, "cas_clear", "trash", "Clear cache", .Hug, 32.0, 2u64, .ClearCacheNow)
+        }
+    }
+}
+
 fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let title_st = ts(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
     let sub_st = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
@@ -1384,6 +1432,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
         v.scroll("set_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
             // Updates
             draw_update_card(s, mut v)
+        draw_app_system_card(s, mut v)
             // Streaming (StreamBERT)
             draw_stream_settings_card(s, mut v)
             // Download folder

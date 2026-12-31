@@ -17,7 +17,9 @@ param(
     [string]$Version = "",
     [string]$Notes = "",
     [string]$Token = $env:GITHUB_TOKEN,
-    [switch]$SkipBuild
+    [string]$Iscc = "",
+    [switch]$SkipBuild,
+    [switch]$SkipInstaller
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,6 +34,7 @@ try {
     $tag = "v$Version"
     $assetName = "Blood-Torlink-$Version-win64.zip"
     $exeAssetName = "Blood-Torlink-$Version-win64.exe"
+    $setupAssetName = "Blood-Torlink-Setup-$Version.exe"
     if (-not $Notes) {
         $Notes = "## Torlink Desktop $tag`n`nExisting Torlink Desktop 0.2.1+ installations update automatically in the background; the standalone ``$exeAssetName`` is the asset the in-app updater downloads and verifies. Portable users can also download **$assetName**, extract it, and run ``torlink.exe``."
     }
@@ -48,6 +51,11 @@ try {
     }
     foreach ($f in @("dist\torlink.exe", "dist\tools\aria2c.exe", "dist\tools\aria2c-COPYING.txt", "dist\tools\aria2c-AUTHORS.txt")) {
         if (-not (Test-Path -LiteralPath $f)) { throw "missing portable build file: $f (run scripts\build.ps1 first)" }
+    }
+    $setupPath = Join-Path $root "dist\$setupAssetName"
+    if (-not $SkipInstaller) {
+        & (Join-Path $PSScriptRoot "installer.ps1") -Iscc $Iscc -Version $Version
+        if (-not (Test-Path -LiteralPath $setupPath)) { throw "missing installer output: $setupPath" }
     }
 
     $zip = Join-Path $env:TEMP $assetName
@@ -90,6 +98,14 @@ try {
     $exeBytes = [System.IO.File]::ReadAllBytes((Join-Path $root "dist\torlink.exe"))
     $exeAsset = Invoke-RestMethod -Method Post -Uri $exeUploadUrl -Headers $headers -ContentType "application/octet-stream" -Body $exeBytes
     Write-Host "Uploaded $($exeAsset.name) ($([math]::Round($exeAsset.size / 1MB, 2)) MB, $($exeAsset.digest))"
+
+    # Windows installer asset (Inno Setup): per-user install, shortcuts, background service.
+    if (Test-Path -LiteralPath $setupPath) {
+        $setupUploadUrl = "https://uploads.github.com/repos/$Repo/releases/$($release.id)/assets?name=$([uri]::EscapeDataString($setupAssetName))"
+        $setupBytes = [System.IO.File]::ReadAllBytes($setupPath)
+        $setupAsset = Invoke-RestMethod -Method Post -Uri $setupUploadUrl -Headers $headers -ContentType "application/octet-stream" -Body $setupBytes
+        Write-Host "Uploaded $($setupAsset.name) ($([math]::Round($setupAsset.size / 1MB, 2)) MB, $($setupAsset.digest))"
+    }
     Write-Host "Release page: $($release.html_url)"
 }
 finally {

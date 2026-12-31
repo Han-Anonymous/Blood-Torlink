@@ -692,7 +692,32 @@ struct TmdbConfig {
     images: TmdbImagesCfg = TmdbImagesCfg {},
 }
 
-fn tmdb_get_text(path: str, key: str, lang: str) -> Result<str, str> needs { http.Client } {
+fn cache_clock_now() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let ns = wall.ns
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000_000u64 }
+}
+
+fn tmdb_cache_ttl(path: str) -> u64 {
+    if path.starts_with("/configuration") { return 0u64 }
+    if path.starts_with("/search/") { return 900u64 }
+    if path.starts_with("/trending/") { return 3600u64 }
+    if path.starts_with("/movie/popular") || path.starts_with("/tv/popular")
+        || path.starts_with("/discover/") || path.contains("top_rated") {
+        return 21600u64
+    }
+    if path.contains("/recommendations") || path.contains("/similar") { return 21600u64 }
+    43200u64
+}
+
+fn tmdb_get_text(path: str, key: str, lang: str, meta_dir: str) -> Result<str, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let ttl = tmdb_cache_ttl(path.clone())
+    let cache_key = "${lang}|${path}"
+    let now = cache_clock_now()
+    let (cached_body, cached_expiry) = if ttl > 0u64 { meta_cache_read(meta_dir.clone(), "tmdb", cache_key.clone()) } else { ("".clone(), 0u64) }
+    if ttl > 0u64 && cached_expiry > now && !cached_body.is_empty() {
+        return .Ok(cached_body.clone())
+    }
     let sep = if path.contains("?") { "&" } else { "?" }
     let url = if key.starts_with("eyJ") {
         "${TMDB_BASE}${path}${sep}language=${url_encode(lang)}".clone()
@@ -702,16 +727,16 @@ fn tmdb_get_text(path: str, key: str, lang: str) -> Result<str, str> needs { htt
     let raw = http.ClientRequest.get(url)
     let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) {
         .Ok(r) => r,
-        .Err(_) => return .Err("bad request header"),
+        .Err(_) => return tmdb_offline_or_err(ttl, cached_body, "bad request header"),
     }
     let h2 = match (try h1.with_header("Accept", "application/json")) {
         .Ok(r) => r,
-        .Err(_) => return .Err("bad request header"),
+        .Err(_) => return tmdb_offline_or_err(ttl, cached_body, "bad request header"),
     }
     let h3 = if key.starts_with("eyJ") {
         match (try h2.with_header("Authorization", "Bearer ${key}")) {
             .Ok(r) => r,
-            .Err(_) => return .Err("bad request header"),
+            .Err(_) => return tmdb_offline_or_err(ttl, cached_body, "bad request header"),
         }
     } else {
         h2
@@ -721,14 +746,27 @@ fn tmdb_get_text(path: str, key: str, lang: str) -> Result<str, str> needs { htt
         .with_max_response_bytes(8u64 * 1024u64 * 1024u64)
     let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
         .Ok(r) => r,
-        .Err(e) => return .Err(http_error_text(e)),
+        .Err(e) => return tmdb_offline_or_err(ttl, cached_body, http_error_text(e)),
     }
     if resp.status == 401u16 || resp.status == 403u16 { return .Err("TMDB rejected the API key") }
-    if resp.status < 200u16 || resp.status >= 300u16 { return .Err("TMDB HTTP ${resp.status}") }
+    if resp.status < 200u16 || resp.status >= 300u16 { return tmdb_offline_or_err(ttl, cached_body, "TMDB HTTP ${resp.status}") }
     match (try resp.text()) {
-        .Ok(t) => .Ok(tmdb_sanitize_json(t)),
-        .Err(e) => .Err(http_error_text(e)),
+        .Ok(t) => {
+            let body = tmdb_sanitize_json(t)
+            if ttl > 0u64 && !body.is_empty() {
+                meta_cache_write(meta_dir, "tmdb", cache_key, body.clone(), now + ttl)
+            }
+            .Ok(body)
+        }
+        .Err(e) => tmdb_offline_or_err(ttl, cached_body, http_error_text(e)),
     }
+}
+
+fn tmdb_offline_or_err(ttl: u64, cached_body: str, error: str) -> Result<str, str> {
+    if ttl > 0u64 && !cached_body.is_empty() {
+        return .Ok(cached_body.clone())
+    }
+    .Err(error.clone())
 }
 
 /// TMDB emits `null` for optional string/number fields (profile_path, runtime, ...).
@@ -754,16 +792,16 @@ fn tmdb_sanitize_json(text: str) -> str {
     out.clone()
 }
 
-fn tmdb_get<T: std.Json>(path: str, key: str, lang: str) -> Result<T, str> needs { http.Client } {
-    let text = match tmdb_get_text(path, key, lang.clone()) {
+fn tmdb_get<T: std.Json>(path: str, key: str, lang: str, meta_dir: str) -> Result<T, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let text = match tmdb_get_text(path, key, lang.clone(), meta_dir) {
         .Ok(t) => t,
         .Err(e) => return .Err(e),
     }
     json_decode<T>(text)
 }
 
-pub fn validate_tmdb_key(key: str) -> Result<(), str> needs { http.Client } {
-    let _cfg: TmdbConfig = tmdb_get<TmdbConfig>("/configuration", key, "en-US".clone())?
+pub fn validate_tmdb_key(key: str, meta_dir: str) -> Result<(), str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let _cfg: TmdbConfig = tmdb_get<TmdbConfig>("/configuration", key, "en-US".clone(), meta_dir)?
     .Ok(())
 }
 
@@ -807,11 +845,11 @@ pub struct StreamHomeData {
     pub recommended: Vec<StreamMedia> = [],
 }
 
-pub fn fetch_stream_home(key: str, lang: str, history: Vec<StreamHistory>) -> Result<StreamHomeData, str> needs { http.Client } {
-    let tm = page_items(tmdb_get<TmdbPage>("/trending/movie/week", key.clone(), lang.clone())?, "movie".clone(), 20u64)
-    let tt = page_items(tmdb_get<TmdbPage>("/trending/tv/week", key.clone(), lang.clone())?, "tv".clone(), 20u64)
-    let topm = page_items(tmdb_get<TmdbPage>("/movie/top_rated?page=1", key.clone(), lang.clone())?, "movie".clone(), 14u64)
-    let topt = page_items(tmdb_get<TmdbPage>("/tv/top_rated?page=1", key.clone(), lang.clone())?, "tv".clone(), 14u64)
+pub fn fetch_stream_home(key: str, lang: str, history: Vec<StreamHistory>, meta_dir: str) -> Result<StreamHomeData, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let tm = page_items(tmdb_get<TmdbPage>("/trending/movie/week", key.clone(), lang.clone(), meta_dir.clone())?, "movie".clone(), 20u64)
+    let tt = page_items(tmdb_get<TmdbPage>("/trending/tv/week", key.clone(), lang.clone(), meta_dir.clone())?, "tv".clone(), 20u64)
+    let topm = page_items(tmdb_get<TmdbPage>("/movie/top_rated?page=1", key.clone(), lang.clone(), meta_dir.clone())?, "movie".clone(), 14u64)
+    let topt = page_items(tmdb_get<TmdbPage>("/tv/top_rated?page=1", key.clone(), lang.clone(), meta_dir.clone())?, "tv".clone(), 14u64)
     let top_rated: Vec<StreamMedia> = []
     for i in 0..14u64 {
         if i < topm.len() { top_rated.push(topm[i].clone()) }
@@ -823,14 +861,14 @@ pub fn fetch_stream_home(key: str, lang: str, history: Vec<StreamHistory>) -> Re
         if seen_sources >= 2u64 { break }
         let kind = if h.media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
         let path = if kind == "tv" { "/tv/${h.media.id}/recommendations" } else { "/movie/${h.media.id}/recommendations" }
-        match tmdb_get<TmdbPage>(path.clone(), key.clone(), lang.clone()) {
+        match tmdb_get<TmdbPage>(path.clone(), key.clone(), lang.clone(), meta_dir.clone()) {
             .Ok(p) => {
                 seen_sources += 1u64
                 merge_unique(mut recommended, page_items(p, kind.clone(), 14u64), 24u64)
             }
             .Err(_) => {
                 let alt = if kind == "tv" { "/tv/${h.media.id}/similar" } else { "/movie/${h.media.id}/similar" }
-                match tmdb_get<TmdbPage>(alt, key.clone(), lang.clone()) {
+                match tmdb_get<TmdbPage>(alt, key.clone(), lang.clone(), meta_dir.clone()) {
                     .Ok(p) => {
                         seen_sources += 1u64
                         merge_unique(mut recommended, page_items(p, kind.clone(), 14u64), 24u64)
@@ -853,7 +891,7 @@ pub fn fetch_stream_home(key: str, lang: str, history: Vec<StreamHistory>) -> Re
     })
 }
 
-pub fn fetch_stream_browse(key: str, lang: str, kind: u64) -> Result<Vec<StreamMedia>, str> needs { http.Client } {
+pub fn fetch_stream_browse(key: str, lang: str, kind: u64, meta_dir: str) -> Result<Vec<StreamMedia>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let base = if kind == STREAM_VIEW_TV {
         "/tv/popular".clone()
     } else if kind == STREAM_VIEW_ANIME {
@@ -863,26 +901,26 @@ pub fn fetch_stream_browse(key: str, lang: str, kind: u64) -> Result<Vec<StreamM
     }
     let mkind = if kind == STREAM_VIEW_MOVIES { "movie".clone() } else { "tv".clone() }
     let sep = if base.contains("?") { "&" } else { "?" }
-    let p1: TmdbPage = tmdb_get<TmdbPage>("${base}${sep}page=1", key.clone(), lang.clone())?
+    let p1: TmdbPage = tmdb_get<TmdbPage>("${base}${sep}page=1", key.clone(), lang.clone(), meta_dir.clone())?
     let out: Vec<StreamMedia> = []
     merge_unique(mut out, page_items(p1, mkind.clone(), 20u64), 40u64)
-    match tmdb_get<TmdbPage>("${base}${sep}page=2", key.clone(), lang.clone()) {
+    match tmdb_get<TmdbPage>("${base}${sep}page=2", key.clone(), lang.clone(), meta_dir.clone()) {
         .Ok(p2) => merge_unique(mut out, page_items(p2, mkind.clone(), 20u64), 40u64),
         .Err(_) => (),
     }
     .Ok(out)
 }
 
-pub fn fetch_stream_search(key: str, lang: str, query: str) -> Result<Vec<StreamMedia>, str> needs { http.Client } {
+pub fn fetch_stream_search(key: str, lang: str, query: str, meta_dir: str) -> Result<Vec<StreamMedia>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let base = "/search/multi?query=${url_encode(query)}&include_adult=false"
-    let p: TmdbPage = tmdb_get<TmdbPage>("${base}&page=1", key.clone(), lang.clone())?
+    let p: TmdbPage = tmdb_get<TmdbPage>("${base}&page=1", key.clone(), lang.clone(), meta_dir.clone())?
     let out: Vec<StreamMedia> = []
     for it in p.results {
         if it.media_type == "movie" || it.media_type == "tv" {
             if out.len() < 40u64 { out.push(it.clone()) }
         }
     }
-    match tmdb_get<TmdbPage>("${base}&page=2", key.clone(), lang.clone()) {
+    match tmdb_get<TmdbPage>("${base}&page=2", key.clone(), lang.clone(), meta_dir.clone()) {
         .Ok(p2) => {
             for it in p2.results {
                 if it.media_type == "movie" || it.media_type == "tv" {
@@ -959,10 +997,10 @@ pub struct StreamDetailsResult {
     pub episodes: Vec<TmdbEpisode> = [],
 }
 
-pub fn fetch_stream_details(media: StreamMedia, key: str, lang: str) -> Result<StreamDetailsResult, str> needs { http.Client } {
+pub fn fetch_stream_details(media: StreamMedia, key: str, lang: str, meta_dir: str) -> Result<StreamDetailsResult, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let kind = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
     let path = "/${kind}/${media.id}?append_to_response=credits,videos,recommendations,similar,external_ids"
-    let raw: StreamDetails = match tmdb_get<StreamDetails>(path, key.clone(), lang.clone()) {
+    let raw: StreamDetails = match tmdb_get<StreamDetails>(path, key.clone(), lang.clone(), meta_dir.clone()) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -995,7 +1033,7 @@ pub fn fetch_stream_details(media: StreamMedia, key: str, lang: str) -> Result<S
             d.collection_id = c.id
             d.collection_name = c.name.clone()
             if c.id > 0u64 {
-                match tmdb_get<TmdbCollection>("/collection/${c.id}", key.clone(), lang.clone()) {
+                match tmdb_get<TmdbCollection>("/collection/${c.id}", key.clone(), lang.clone(), meta_dir.clone()) {
                     .Ok(col) => {
                         if !col.name.is_empty() { d.collection_name = col.name.clone() }
                         d.collection_items = page_items(TmdbPage { results: col.parts }, "movie".clone(), 16u64)
@@ -1008,7 +1046,7 @@ pub fn fetch_stream_details(media: StreamMedia, key: str, lang: str) -> Result<S
     }
     let episodes: Vec<TmdbEpisode> = []
     if kind == "tv" {
-        match tmdb_get<TmdbSeasonDetails>("/tv/${media.id}/season/1", key.clone(), lang.clone()) {
+        match tmdb_get<TmdbSeasonDetails>("/tv/${media.id}/season/1", key.clone(), lang.clone(), meta_dir.clone()) {
             .Ok(s) => episodes = s.episodes,
             .Err(_) => (),
         }
@@ -1016,8 +1054,8 @@ pub fn fetch_stream_details(media: StreamMedia, key: str, lang: str) -> Result<S
     .Ok(StreamDetailsResult { details: d, episodes })
 }
 
-pub fn fetch_stream_season(tv_id: u64, season: u64, key: str, lang: str) -> Result<Vec<TmdbEpisode>, str> needs { http.Client } {
-    let s: TmdbSeasonDetails = tmdb_get<TmdbSeasonDetails>("/tv/${tv_id}/season/${season}", key, lang)?
+pub fn fetch_stream_season(tv_id: u64, season: u64, key: str, lang: str, meta_dir: str) -> Result<Vec<TmdbEpisode>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let s: TmdbSeasonDetails = tmdb_get<TmdbSeasonDetails>("/tv/${tv_id}/season/${season}", key, lang, meta_dir)?
     .Ok(s.episodes)
 }
 
@@ -1033,7 +1071,7 @@ pub enum StreamReq {
     Shutdown,
 }
 
-pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink<AppEvent>) needs { http.Client } {
+pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink<AppEvent>, meta_dir: str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
     defer std.sync.Sink.release(move evts)
     let running = true
     while running {
@@ -1044,13 +1082,13 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
         match move req {
             StreamReq.Shutdown => break,
             StreamReq.ValidateKey { key, context } => {
-                match validate_tmdb_key(key.clone()) {
+                match validate_tmdb_key(key.clone(), meta_dir.clone()) {
                     .Ok(_) => { let _ = evts.send(AppEvent.StreamKeyChecked { context, ok: true, key, error: "".clone() }) }
                     .Err(error) => { let _ = evts.send(AppEvent.StreamKeyChecked { context, ok: false, key, error }) }
                 }
             }
             StreamReq.LoadHome { key, lang, history } => {
-                match fetch_stream_home(key.clone(), lang.clone(), history) {
+                match fetch_stream_home(key.clone(), lang.clone(), history, meta_dir.clone()) {
                     .Ok(d) => {
                         let _ = evts.send(AppEvent.StreamHomeLoaded {
                             ok: true,
@@ -1069,19 +1107,19 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
                 }
             }
             StreamReq.LoadBrowse { key, lang, kind } => {
-                match fetch_stream_browse(key.clone(), lang.clone(), kind) {
+                match fetch_stream_browse(key.clone(), lang.clone(), kind, meta_dir.clone()) {
                     .Ok(items) => { let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: true, kind, items, error: "".clone() }) }
                     .Err(error) => { let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: false, kind, items: [], error }) }
                 }
             }
             StreamReq.Search { key, lang, query } => {
-                match fetch_stream_search(key.clone(), lang.clone(), query.clone()) {
+                match fetch_stream_search(key.clone(), lang.clone(), query.clone(), meta_dir.clone()) {
                     .Ok(items) => { let _ = evts.send(AppEvent.StreamSearchDone { ok: true, query, items, error: "".clone() }) }
                     .Err(error) => { let _ = evts.send(AppEvent.StreamSearchDone { ok: false, query, items: [], error }) }
                 }
             }
             StreamReq.LoadDetails { key, lang, media } => {
-                match fetch_stream_details(media.clone(), key.clone(), lang.clone()) {
+                match fetch_stream_details(media.clone(), key.clone(), lang.clone(), meta_dir.clone()) {
                     .Ok(res) => {
                         let _ = evts.send(AppEvent.StreamDetailsLoaded {
                             ok: true, media, details: res.details, episodes: res.episodes, error: "".clone(),
@@ -1095,7 +1133,7 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
                 }
             }
             StreamReq.LoadSeason { key, lang, tv_id, season } => {
-                match fetch_stream_season(tv_id, season, key.clone(), lang.clone()) {
+                match fetch_stream_season(tv_id, season, key.clone(), lang.clone(), meta_dir.clone()) {
                     .Ok(episodes) => { let _ = evts.send(AppEvent.StreamSeasonLoaded { ok: true, tv_id, season, episodes, error: "".clone() }) }
                     .Err(error) => { let _ = evts.send(AppEvent.StreamSeasonLoaded { ok: false, tv_id, season, episodes: [], error }) }
                 }

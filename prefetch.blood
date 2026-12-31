@@ -1,0 +1,75 @@
+/// Background prefetch service (`torlink.exe --prefetch`): on an unmetered connection
+/// warms the persistent TMDB metadata cache, downloads poster/backdrop images into the
+/// persistent image cache, and pre-stages the next update for a seamless close-to-update.
+namespace torlink
+
+fn prefetch_add_unique(mut out: Vec<str>, path: str) {
+    if path.is_empty() { return }
+    if out.contains(path.clone()) { return }
+    out.push(path.clone())
+}
+
+fn prefetch_collect_posters(mut out: Vec<str>, list: Vec<StreamMedia>, max: u64) {
+    for i in 0..list.len() {
+        if i >= max { break }
+        prefetch_add_unique(mut out, list[i].poster_path.clone())
+    }
+}
+
+fn prefetch_collect_backdrops(mut out: Vec<str>, list: Vec<StreamMedia>, max: u64) {
+    for i in 0..list.len() {
+        if i >= max { break }
+        prefetch_add_unique(mut out, list[i].backdrop_path.clone())
+    }
+}
+
+/// Entry point for `--prefetch` (optionally followed by `--force` to ignore metered status).
+pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys } {
+    let meta_dir = meta_cache_dir()
+    let image_dir = image_cache_dir()
+    let cost = AppSys.net_cost()
+    if !force && !net_cost_is_unmetered(cost) { return 0u8 }
+    let data = load_stream_data()
+    if data.api_key.is_empty() { return 0u8 }
+    let key = data.api_key.clone()
+    let lang = data.lang.clone()
+    let recent: Vec<StreamHistory> = []
+    for i in 0..data.history.len() {
+        if recent.len() >= 3u64 { break }
+        recent.push(data.history[i].clone())
+    }
+    let posters: Vec<str> = []
+    let backdrops: Vec<str> = []
+    match fetch_stream_home(key.clone(), lang.clone(), recent, meta_dir.clone()) {
+        .Ok(home) => {
+            prefetch_collect_backdrops(mut backdrops, home.trending_movies.clone(), 8u64)
+            prefetch_collect_posters(mut posters, home.trending_movies.clone(), 20u64)
+            prefetch_collect_posters(mut posters, home.trending_tv.clone(), 20u64)
+            prefetch_collect_posters(mut posters, home.top_rated.clone(), 28u64)
+            prefetch_collect_posters(mut posters, home.recommended.clone(), 24u64)
+        }
+        .Err(_) => (),
+    }
+    match fetch_stream_browse(key.clone(), lang.clone(), STREAM_VIEW_MOVIES, meta_dir.clone()) {
+        .Ok(list) => prefetch_collect_posters(mut posters, list, 40u64),
+        .Err(_) => (),
+    }
+    match fetch_stream_browse(key.clone(), lang.clone(), STREAM_VIEW_TV, meta_dir.clone()) {
+        .Ok(list) => prefetch_collect_posters(mut posters, list, 40u64),
+        .Err(_) => (),
+    }
+    match fetch_stream_browse(key.clone(), lang.clone(), STREAM_VIEW_ANIME, meta_dir.clone()) {
+        .Ok(list) => prefetch_collect_posters(mut posters, list, 40u64),
+        .Err(_) => (),
+    }
+    for p in posters {
+        let url = "${TMDB_IMG_BASE}/w342${p}".clone()
+        let _ = thumb_prefetch_url(image_dir.clone(), url, 168u32, 252u32)
+    }
+    for p in backdrops {
+        let url = "${TMDB_IMG_BASE}/w780${p}".clone()
+        let _ = thumb_prefetch_url(image_dir.clone(), url, 640u32, 360u32)
+    }
+    let _ = prefetch_update_stage()
+    0u8
+}

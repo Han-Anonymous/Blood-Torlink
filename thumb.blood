@@ -555,7 +555,22 @@ fn thumb_cache_add(mut cache: Vec<ThumbCacheEntry>, move entry: ThumbCacheEntry)
     cache.push(move entry)
 }
 
-pub fn thumb_worker(reqs: std.sync.Channel<ThumbReq>, move evts: std.sync.Sink<AppEvent>) needs { http.Client } {
+/// Downloads and decodes an image into the persistent cache if it is not already cached.
+pub fn thumb_prefetch_url(image_dir: str, url: str, w: u32, h: u32) -> bool needs { http.Client, std.sys.Fs } {
+    if url.is_empty() || w == 0u32 || h == 0u32 { return false }
+    if image_cache_exists(image_dir.clone(), url.clone(), w, h) { return true }
+    let bytes = match thumb_fetch_bytes(url.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let img = match thumb_decode_to(bytes, w, h) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    image_cache_write(image_dir, url, img.w, img.h, img.pixels.view_of())
+}
+
+pub fn thumb_worker(reqs: std.sync.Channel<ThumbReq>, move evts: std.sync.Sink<AppEvent>, image_dir: str) needs { http.Client, std.sys.Fs } {
     defer std.sync.Sink.release(move evts)
     let cache: Vec<ThumbCacheEntry> = []
     let running = true
@@ -582,19 +597,30 @@ pub fn thumb_worker(reqs: std.sync.Channel<ThumbReq>, move evts: std.sync.Sink<A
                         }
                     }
                     .None => {
-                        match thumb_resolve(plan, name.clone(), groups) {
-                            .Ok(t) => {
-                                let pixels = t.pixels.clone()
-                                thumb_cache_add(mut cache, ThumbCacheEntry { key: key.clone(), ok: true, pixels: t.pixels })
-                                let _ = evts.send(AppEvent.ThumbReady {
-                                    generation, id, ok: true, w: t.w, h: t.h, pixels,
-                                })
-                            }
-                            .Err(_) => {
-                                thumb_cache_add(mut cache, ThumbCacheEntry { key: key, ok: false, pixels: [] })
-                                let _ = evts.send(AppEvent.ThumbReady {
-                                    generation, id, ok: false, w: 0u32, h: 0u32, pixels: [],
-                                })
+                        let disk_key = "need:${key}|${THUMB_W}x${THUMB_H}"
+                        let from_disk = image_cache_read(image_dir.clone(), disk_key.clone(), THUMB_W, THUMB_H)
+                        if from_disk is .Some(di) {
+                            let pixels = di.pixels.clone()
+                            thumb_cache_add(mut cache, ThumbCacheEntry { key: key.clone(), ok: true, pixels: di.pixels })
+                            let _ = evts.send(AppEvent.ThumbReady {
+                                generation, id, ok: true, w: di.w, h: di.h, pixels,
+                            })
+                        } else {
+                            match thumb_resolve(plan, name.clone(), groups) {
+                                .Ok(t) => {
+                                    let _ = image_cache_write(image_dir.clone(), disk_key, t.w, t.h, t.pixels.view_of())
+                                    let pixels = t.pixels.clone()
+                                    thumb_cache_add(mut cache, ThumbCacheEntry { key: key.clone(), ok: true, pixels: t.pixels })
+                                    let _ = evts.send(AppEvent.ThumbReady {
+                                        generation, id, ok: true, w: t.w, h: t.h, pixels,
+                                    })
+                                }
+                                .Err(_) => {
+                                    thumb_cache_add(mut cache, ThumbCacheEntry { key: key, ok: false, pixels: [] })
+                                    let _ = evts.send(AppEvent.ThumbReady {
+                                        generation, id, ok: false, w: 0u32, h: 0u32, pixels: [],
+                                    })
+                                }
                             }
                         }
                     }
@@ -613,19 +639,27 @@ pub fn thumb_worker(reqs: std.sync.Channel<ThumbReq>, move evts: std.sync.Sink<A
                         }
                     }
                     .None => {
-                        let fetched: Result<ThumbImage, str> = match thumb_fetch_bytes(url) {
-                            .Ok(bytes) => thumb_decode_to(bytes, w, h),
-                            .Err(e) => Result<ThumbImage, str>.Err(e),
-                        }
-                        match fetched {
-                            .Ok(t) => {
-                                let pixels = t.pixels.clone()
-                                thumb_cache_add(mut cache, ThumbCacheEntry { key: cache_key, ok: true, pixels: t.pixels })
-                                let _ = evts.send(AppEvent.ImageReady { key, ok: true, w: t.w, h: t.h, pixels })
+                        let from_disk = image_cache_read(image_dir.clone(), url.clone(), w, h)
+                        if from_disk is .Some(di) {
+                            let pixels = di.pixels.clone()
+                            thumb_cache_add(mut cache, ThumbCacheEntry { key: cache_key.clone(), ok: true, pixels: di.pixels })
+                            let _ = evts.send(AppEvent.ImageReady { key, ok: true, w: di.w, h: di.h, pixels })
+                        } else {
+                            let fetched: Result<ThumbImage, str> = match thumb_fetch_bytes(url.clone()) {
+                                .Ok(bytes) => thumb_decode_to(bytes, w, h),
+                                .Err(e) => Result<ThumbImage, str>.Err(e),
                             }
-                            .Err(_) => {
-                                thumb_cache_add(mut cache, ThumbCacheEntry { key: cache_key, ok: false, pixels: [] })
-                                let _ = evts.send(AppEvent.ImageReady { key, ok: false, w: 0u32, h: 0u32, pixels: [] })
+                            match fetched {
+                                .Ok(t) => {
+                                    let _ = image_cache_write(image_dir.clone(), url.clone(), t.w, t.h, t.pixels.view_of())
+                                    let pixels = t.pixels.clone()
+                                    thumb_cache_add(mut cache, ThumbCacheEntry { key: cache_key, ok: true, pixels: t.pixels })
+                                    let _ = evts.send(AppEvent.ImageReady { key, ok: true, w: t.w, h: t.h, pixels })
+                                }
+                                .Err(_) => {
+                                    thumb_cache_add(mut cache, ThumbCacheEntry { key: cache_key, ok: false, pixels: [] })
+                                    let _ = evts.send(AppEvent.ImageReady { key, ok: false, w: 0u32, h: 0u32, pixels: [] })
+                                }
                             }
                         }
                     }

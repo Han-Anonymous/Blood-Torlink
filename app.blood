@@ -96,6 +96,9 @@ pub enum Msg {
     StreamMediaPlaylist(StreamMedia),
     StreamMediaTorrents(StreamMedia),
     StreamCopyTitle(StreamMedia),
+    ToggleBackgroundPrefetch,
+    PrefetchCacheNow,
+    ClearCacheNow,
 }
 
 pub struct ThumbEntry {
@@ -224,6 +227,14 @@ pub struct AppState {
     pub stream_img_uploads: Vec<StreamImageUpload> = [],
     pub retired_stream_imgs: Vec<ui.ImageId> = [],
     // Embedded WebView2 player state.
+    // Installed-app, background service & persistent cache status.
+    pub installed_app: bool = false,
+    pub autostart_enabled: bool = false,
+    pub net_cost: u32 = 0xFFFFFFFFu32,
+    pub prefetch_auto_done: bool = false,
+    pub cache_images: u64 = 0u64,
+    pub cache_meta: u64 = 0u64,
+    pub sys_info_tick: u64 = 0u64,
     pub webview_ready: bool = false,
     pub player_active: bool = false,
     pub player_embedded: bool = false,
@@ -326,7 +337,12 @@ pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
         progress.push(SourceProgress { idx: i, state: 0u64, count: 0u64, message: "".clone() })
     }
     let sdata = load_stream_data()
+    let has_stream_key = !sdata.api_key.is_empty()
+    // Stream is the default workspace on every launch; Torrents loads lazily when opened.
     let state = AppState {
+        workspace: 1u64,
+        screen: CAT_STREAM,
+        cat: CAT_ALL,
         sources,
         progress,
         downloads,
@@ -336,6 +352,9 @@ pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
         settings_trackers: join_trackers(cfg.trackers.clone()),
         config: cfg,
         cfg_path: config_path(),
+        stream_view: STREAM_VIEW_HOME,
+        stream_return_view: STREAM_VIEW_HOME,
+        stream_home_pending: has_stream_key,
         stream_settings_key: sdata.api_key.clone(),
         stream_data: sdata,
     }

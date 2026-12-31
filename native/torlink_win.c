@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <objbase.h>
 #include <bcrypt.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -234,6 +235,8 @@ __declspec(dllexport) int32_t torlink_update_swap(
                 if (MoveFileExW(self_w, target_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                     wchar_t logpath[4096];
                     if (swprintf(logpath, 4096, L"%ls\\update-error.log", stage_w) > 0) DeleteFileW(logpath);
+                    wchar_t infopath[4096];
+                    if (swprintf(infopath, 4096, L"%ls\\stage.json", stage_w) > 0) DeleteFileW(infopath);
                     RemoveDirectoryW(stage_w);
                     if (relaunch != 0) {
                         result = torlink_launch_exe(target_w) ? 1 : 3;
@@ -255,4 +258,189 @@ __declspec(dllexport) int32_t torlink_update_swap(
     torlink_free_wide(stage_w);
     torlink_free_wide(digest_w);
     return result;
+}
+
+// ---------------------------------------------------------------------------
+// Installed-app helpers: network cost (metered detection), autostart,
+// background prefetch launcher and cache management.
+// ---------------------------------------------------------------------------
+
+typedef struct TorlinkCostVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *This, const GUID *riid, void **out);
+    ULONG (STDMETHODCALLTYPE *AddRef)(void *This);
+    ULONG (STDMETHODCALLTYPE *Release)(void *This);
+    HRESULT (STDMETHODCALLTYPE *GetCost)(void *This, uint32_t *cost, void *dest);
+} TorlinkCostVtbl;
+
+static const GUID TORLINK_CLSID_NetworkListManager =
+    { 0xdcb00c01, 0x570f, 0x4a9b, { 0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b } };
+static const GUID TORLINK_IID_INetworkCostManager =
+    { 0xdcb00008, 0x570f, 0x4a9b, { 0x8d, 0x69, 0x19, 0x9f, 0xdb, 0xa5, 0x72, 0x3b } };
+
+/// Returns Windows Network List Manager NLM_CONNECTION_COST flags, or 0xFFFFFFFF on failure.
+__declspec(dllexport) uint32_t torlink_net_cost(void) {
+    HRESULT ci = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    uint32_t result = 0xFFFFFFFFu;
+    void *mgr = NULL;
+    HRESULT hr = CoCreateInstance(&TORLINK_CLSID_NetworkListManager, NULL, CLSCTX_ALL,
+                                  &TORLINK_IID_INetworkCostManager, &mgr);
+    if (SUCCEEDED(hr) && mgr != NULL) {
+        TorlinkCostVtbl *vt = *(TorlinkCostVtbl **)mgr;
+        uint32_t cost = 0u;
+        if (SUCCEEDED(vt->GetCost(mgr, &cost, NULL))) result = cost;
+        vt->Release(mgr);
+    }
+    if (ci == S_OK || ci == S_FALSE) CoUninitialize();
+    return result;
+}
+
+static int torlink_exe_dir(wchar_t *out, size_t cap) {
+    wchar_t exe[4096];
+    DWORD n = GetModuleFileNameW(NULL, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
+    if (n == 0 || n >= 4096) return 0;
+    wchar_t *slash = wcsrchr(exe, L'\\');
+    if (slash == NULL) return 0;
+    *slash = L'\0';
+    if (wcslen(exe) >= cap) return 0;
+    wcscpy(out, exe);
+    return 1;
+}
+
+static void torlink_trim_trailing_slashes(wchar_t *s) {
+    size_t n = wcslen(s);
+    while (n > 0 && (s[n - 1] == L'\\' || s[n - 1] == L'/')) {
+        s[n - 1] = L'\0';
+        n--;
+    }
+}
+
+/// 1 when Torlink is running from the directory written by the installer.
+__declspec(dllexport) int32_t torlink_is_installed(void) {
+    wchar_t install_dir[4096];
+    DWORD size = (DWORD)(sizeof(install_dir));
+    DWORD type = 0;
+    LONG rc = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Torlink", L"InstallDir",
+                           RRF_RT_REG_SZ, &type, install_dir, &size);
+    if (rc != ERROR_SUCCESS) return 0;
+    wchar_t exe_dir[4096];
+    if (!torlink_exe_dir(exe_dir, 4096)) return 0;
+    torlink_trim_trailing_slashes(install_dir);
+    torlink_trim_trailing_slashes(exe_dir);
+    return _wcsicmp(install_dir, exe_dir) == 0 ? 1 : 0;
+}
+
+static const wchar_t TORLINK_RUN_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t TORLINK_RUN_VALUE[] = L"Torlink Background";
+
+__declspec(dllexport) int32_t torlink_autostart_enabled(void) {
+    wchar_t cmd[4096];
+    DWORD size = (DWORD)(sizeof(cmd));
+    DWORD type = 0;
+    LONG rc = RegGetValueW(HKEY_CURRENT_USER, TORLINK_RUN_KEY, TORLINK_RUN_VALUE,
+                           RRF_RT_REG_SZ, &type, cmd, &size);
+    return (rc == ERROR_SUCCESS && cmd[0] != L'\0') ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t torlink_set_autostart(int32_t on) {
+    HKEY key = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, TORLINK_RUN_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) != ERROR_SUCCESS) {
+        return 0;
+    }
+    LONG rc = ERROR_SUCCESS;
+    if (on != 0) {
+        wchar_t exe[4096];
+        DWORD n = GetModuleFileNameW(NULL, exe, 4096);
+        if (n == 0 || n >= 4096) {
+            RegCloseKey(key);
+            return 0;
+        }
+        wchar_t cmd[4200];
+        int m = swprintf(cmd, 4200, L"\"%ls\" --prefetch", exe);
+        if (m <= 0 || m >= 4200) {
+            RegCloseKey(key);
+            return 0;
+        }
+        rc = RegSetValueExW(key, TORLINK_RUN_VALUE, 0, REG_SZ, (const BYTE *)cmd,
+                            (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t)));
+    } else {
+        rc = RegDeleteValueW(key, TORLINK_RUN_VALUE);
+        if (rc == ERROR_FILE_NOT_FOUND) rc = ERROR_SUCCESS;
+    }
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS ? 1 : 0;
+}
+
+/// Launches the current executable with `--prefetch` (and `--force` when force != 0).
+__declspec(dllexport) int32_t torlink_launch_prefetch(int32_t force) {
+    wchar_t exe[4096];
+    DWORD n = GetModuleFileNameW(NULL, exe, 4096);
+    if (n == 0 || n >= 4096) return 0;
+    wchar_t cmd[4200];
+    int m = swprintf(cmd, 4200, L"\"%ls\" --prefetch%s", exe, force != 0 ? L" --force" : L"");
+    if (m <= 0 || m >= 4200) return 0;
+    wchar_t cwd[4096];
+    wcscpy(cwd, exe);
+    wchar_t *slash = wcsrchr(cwd, L'\\');
+    if (slash != NULL) *slash = L'\0'; else cwd[0] = L'\0';
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, cwd[0] != L'\0' ? cwd : NULL, &si, &pi)) return 0;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+
+static void torlink_delete_tree(const wchar_t *dir) {
+    wchar_t pattern[4096];
+    if (swprintf(pattern, 4096, L"%ls\\*", dir) <= 0) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            wchar_t child[4096];
+            if (swprintf(child, 4096, L"%ls\\%ls", dir, fd.cFileName) <= 0) continue;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                torlink_delete_tree(child);
+                RemoveDirectoryW(child);
+            } else {
+                SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(child);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir);
+}
+
+static void torlink_cache_root(wchar_t *out, size_t cap) {
+    wchar_t local[1024];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, 1024);
+    if (n == 0 || n >= 1024) local[0] = L'\0';
+    if (local[0] != L'\0') {
+        swprintf(out, cap, L"%ls\\torlink\\cache", local);
+    } else {
+        swprintf(out, cap, L"torlink-cache");
+    }
+}
+
+/// Deletes the entire %LOCALAPPDATA%\torlink\cache tree.
+__declspec(dllexport) int32_t torlink_clear_cache(void) {
+    wchar_t root[2048];
+    torlink_cache_root(root, 2048);
+    torlink_delete_tree(root);
+    return 1;
+}
+
+/// Deletes only cached TMDB metadata (keeps cached images).
+__declspec(dllexport) int32_t torlink_clear_tmdb_cache(void) {
+    wchar_t root[2048];
+    torlink_cache_root(root, 2048);
+    wchar_t meta[2100];
+    swprintf(meta, 2100, L"%ls\\meta", root);
+    torlink_delete_tree(meta);
+    return 1;
 }

@@ -6,15 +6,19 @@ No Electron, no Node.js, no terminal UI. The window is a native Blood `pkg/ui` a
 
 ![Torlink Desktop screenshot](docs/screenshot.png)
 
-## Run it
+## Install / Run it
 
-The portable build is in `dist\` (or run `torlink.exe` in the repo root, which uses the `tools\` folder beside it):
+**Recommended: run the installer** `Blood-Torlink-Setup-<version>.exe` from the latest [GitHub Release](https://github.com/Han-Anonymous/Blood-Torlink/releases). It performs a per-user install under `%LOCALAPPDATA%\Programs\Torlink` (no admin prompt), creates Start Menu and optional Desktop shortcuts, registers an uninstaller, and enables the **Torlink Background** prefetch service at sign-in by default. Installed builds update themselves in place without re-running the installer.
+
+**Stream is the default workspace on every launch** (Discover opens immediately; the Torrents workspace loads lazily the first time you switch to it).
+
+Portable build: `dist\` (or run `torlink.exe` in the repo root, which uses the `tools\` folder beside it):
 
 ```powershell
 .\dist\torlink.exe
 ```
 
-Windows 10/11 x64. No Node, npm, Blood toolchain or installer is required to run the built app. Keep `tools\aria2c.exe` next to the executable or beside it in `tools\`.
+Windows 10/11 x64. No Node, npm or Blood toolchain is required to run the built app. Keep `tools\aria2c.exe` next to the executable or beside it in `tools\`.
 
 The executable is linked as a Windows GUI-subsystem app (`/SUBSYSTEM:WINDOWS`) and the bundled `aria2c` worker is launched without a console, so double-clicking `torlink.exe` opens only the native window — no blank terminal or console flash.
 
@@ -74,10 +78,16 @@ The executable is linked as a Windows GUI-subsystem app (`/SUBSYSTEM:WINDOWS`) a
 - **Restart & install now** in the Updates card performs the same swap and immediately relaunches the new build (active downloads resume from the saved queue). A `UPDATE` badge appears on Settings and the footer mentions the update while one is pending/ready.
 - Manual checks report “up to date”, “no releases yet” or the network/API error. No GitHub account or token is involved; only the public GitHub API and release download URL are used.
 
+**Installed app, background service & persistent cache**
+- **Installer:** `installer\Torlink.iss` (Inno Setup 6) builds `Blood-Torlink-Setup-<version>.exe`. It installs per-user into `%LOCALAPPDATA%\Programs\Torlink`, bundles `torlink.exe` and `tools\aria2c.exe`, adds Start Menu/optional Desktop shortcuts, writes the uninstaller entry, and registers `HKCU\Software\Torlink\InstallDir`.
+- **Background prefetch service:** `torlink.exe --prefetch` runs headlessly at sign-in (Startup registry value `Torlink Background`), and can be enabled/disabled in **Settings → Installed app, background service & cache**. It reads `stream.json`, detects whether Windows reports the connection as unmetered (`INetworkCostManager`), and only then warms the persistent TMDB metadata cache (home rows, Movies/TV/Anime pages 1-2), downloads posters/hero backdrops into the persistent decoded-image cache (existing images are skipped, so repeat runs take well under a second), and checks GitHub Releases to pre-stage the next standalone update exe with metadata. Metered connections (or unknown cost) pause all prefetch/cache warming; manual **Prefetch now** runs it with `--force`.
+- **Persistent caches:** `%LOCALAPPDATA%\torlink\cache\images` stores decoded poster/backdrop/avatar textures (`TLI1` header + RGBA pixels) and `%LOCALAPPDATA%\torlink\cache\meta` stores sanitised TMDB JSON with TTLs (search 15 min, trending 1 h, popular/discover 6 h, details/seasons 12 h; stale entries are served offline if the network fails). Stream **Refresh** clears TMDB metadata cache first. The same cache is shared by the app and the background service; Settings shows live image/metadata counts plus **Prefetch now** / **Clear cache**.
+- **Seamless updates:** the updater ignores Setup/installer assets when choosing its standalone exe, reuses updates already pre-staged by the background service, verifies SHA-256, and swaps the installed user-profile exe atomically on exit or via **Restart & install now**.
+
 **Settings & persistence**
-- Download folder with text input, native Windows folder picker, and Save; extra announce URLs for magnets; update status and check button; source/engine status; clear history; open data folder.
+- Download folder with text input, native Windows folder picker, and Save; extra announce URLs for magnets; update status and check button; **Installed app, background service & cache** card (installed/portable mode, metered network status, prefetch toggle, cache stats/actions); source/engine status; clear history; open data folder.
 - Config is compatible with torlink’s `config.json` at `%LOCALAPPDATA%\torlink\config\config.json` (`downloadDir`, `trackers`, and hand-written `indexers` RSS feeds with `{query}` placeholders and optional `categories`).
-- Queue and history live at `%LOCALAPPDATA%\torlink\data\downloads.json` and `history.json`.
+- Queue and history live at `%LOCALAPPDATA%\torlink\data\downloads.json` and `history.json`; Stream state at `stream.json`; caches under `cache\`; staged updates under `data\updates\`.
 - “Copy magnet” uses a tiny native Win32 helper (`native/torlink_win.c`).
 
 ## Notes & known limits
@@ -114,14 +124,19 @@ The script also refreshes the portable `dist\` folder (`torlink.exe` + `tools\`)
 
 ### Publishing a release
 
-`scripts\release.ps1` builds the app, creates the GitHub Release `v<version>`, and uploads two assets:
+`scripts\release.ps1` builds the app, builds the Windows installer, creates the GitHub Release `v<version>`, and uploads three assets:
 
 - `Blood-Torlink-<version>-win64.exe` - standalone executable used by the in-app automatic updater (GitHub records its SHA-256 digest, which the updater verifies before swapping).
 - `Blood-Torlink-<version>-win64.zip` - portable bundle (`torlink.exe` + `tools\`) for manual downloads.
+- `Blood-Torlink-Setup-<version>.exe` - per-user installer built with Inno Setup 6 (`installer\Torlink.iss`).
+
+Building the installer requires [Inno Setup 6](https://jrsoftware.org/isdl.php) (`ISCC.exe`). Pass `-Iscc C:\path\to\ISCC.exe`, set `INNO_SETUP_ISCC`, or install it in the default location. `scripts\installer.ps1` can also be run standalone after `scripts\build.ps1`; pass `-SkipInstaller` to release without rebuilding the setup exe.
 
 The version comes from `package.blood`; bump it there and in `APP_VERSION` (`update.blood`) before releasing. The token is read from `-Token`, `GITHUB_TOKEN`, or Git Credential Manager.
 
 ```powershell
+pwsh -File scripts\build.ps1
+pwsh -File scripts\installer.ps1 -Iscc "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
 pwsh -File scripts\release.ps1 -Notes "## What's new`n- Faster search"
 ```
 
@@ -142,12 +157,14 @@ Apps on the previous release (v0.2.1+) download the new exe in the background an
 | `update.blood` | App version, GitHub Releases checker, semantic-version comparison, background exe download/PE validation and `--apply-update` helper mode |
 | `model.blood` | Data types, magnet/infohash helpers, formatting, filtering/sorting, dedupe, pure unit tests |
 | `storage.blood` | `config.json`, `downloads.json`, `history.json` load/save and torlink-compatible config parsing |
-| `native/torlink_win.c` | Native Win32 clipboard helper (UTF-8 → CF_UNICODETEXT) and self-update helpers (SHA-256 verify, running-exe swap, cleanup, relaunch) |
+| `native/torlink_win.c` | Native Win32 helpers: clipboard, self-update swap/relaunch, network metered-cost detection, installed-app/autostart registry checks, background prefetch launcher and cache cleanup |
 | `native/torlink_webview.c` | Embedded WebView2 player bridge: owned overlay window, OS-level fullscreen, JS progress/audio/exit-fullscreen bridge, native FFI, ad/popup blocking |
 | `native/webview2/` | Microsoft.Web.WebView2 SDK 1.0.4443.33 headers, static loader library and license/notice |
 | `assets/torlink.ico` | Multi-resolution app icon embedded in the executable (PNG source: `assets/torlink.png`) |
 | `scripts/make-icon.ps1` | Regenerates the app icon (gradient tile + "t" wordmark + download badge) with System.Drawing |
-| `scripts/release.ps1` | Builds, packages portable zip + standalone auto-update exe and publishes a GitHub Release with both assets |
+| `scripts/release.ps1` | Builds, packages portable zip + standalone auto-update exe + installer and publishes a GitHub Release with all assets |
+| `installer/Torlink.iss` | Inno Setup 6 installer script (per-user install, shortcuts, uninstaller, background prefetch startup task) |
+| `prefetch.blood` | Headless `--prefetch` background service: unmetered network detection, metadata/image cache warming and update pre-staging |
 | `tools/aria2c.exe` | Bundled aria2 1.37.0 engine (GPLv2; licenses alongside) |
 
 ## Credits

@@ -360,6 +360,117 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 set_notice(mut s, "Automatic update failed: ${truncate(s.update_download_error.clone(), 54u64)} - retry in Settings.", 3u64)
             }
         }
+        AppEvent.ImageReady { key, ok, w, h, pixels } => {
+            match find_stream_img_index(s, key.clone()) {
+                .Some(ti) => {
+                    if ok && !pixels.is_empty() && w > 0u32 && h > 0u32 {
+                        s.stream_img_uploads.push(StreamImageUpload { key: key.clone(), w: w.to_u64(), h: h.to_u64(), pixels: pixels.clone() })
+                        s.stream_imgs[ti].state = 1u64
+                    } else {
+                        s.stream_imgs[ti].state = 3u64
+                    }
+                }
+                .None => (),
+            }
+        }
+        AppEvent.StreamKeyChecked { context, ok, key, error } => {
+            if context == 0u64 {
+                s.stream_setup_checking = false
+                if ok {
+                    s.stream_data.api_key = key.clone()
+                    s.stream_setup_key = "".clone()
+                    s.stream_setup_error = "".clone()
+                    let _ = save_stream_data(s.stream_data.clone())
+                    s.stream_home_loaded = false
+                    s.stream_home_pending = true
+                    s.stream_error = "".clone()
+                    set_notice(mut s, "TMDB connected - loading trending titles...", 1u64)
+                } else {
+                    s.stream_setup_error = if error.is_empty() { "Invalid TMDB key".clone() } else { error.clone() }
+                }
+            } else {
+                s.stream_settings_checking = false
+                if ok {
+                    s.stream_data.api_key = key.clone()
+                    s.stream_settings_key = key.clone()
+                    s.stream_settings_msg = "TMDB API key verified and saved.".clone()
+                    s.stream_settings_ok = true
+                    let _ = save_stream_data(s.stream_data.clone())
+                    s.stream_home_loaded = false
+                    s.stream_home_pending = true
+                    set_notice(mut s, "TMDB API key saved.", 1u64)
+                } else {
+                    s.stream_settings_msg = if error.is_empty() { "Invalid TMDB key".clone() } else { error.clone() }
+                    s.stream_settings_ok = false
+                }
+            }
+        }
+        AppEvent.StreamHomeLoaded { ok, trending_movies, trending_tv, top_rated, recommended, error } => {
+            s.stream_loading = false
+            if ok {
+                s.stream_trending_movies = trending_movies.clone()
+                s.stream_trending_tv = trending_tv.clone()
+                s.stream_top_rated = top_rated.clone()
+                s.stream_recommended = recommended.clone()
+                s.stream_home_loaded = true
+                s.stream_error = "".clone()
+                let msg = "TMDB Discover ready  ·  ${s.stream_trending_movies.len()} movies, ${s.stream_trending_tv.len()} shows".clone()
+                set_notice(mut s, msg, 1u64)
+            } else {
+                s.stream_error = if error.is_empty() { "Could not load TMDB discover feed".clone() } else { error.clone() }
+                s.stream_home_loaded = false
+                set_notice(mut s, "TMDB Discover failed: ${truncate(s.stream_error.clone(), 64u64)}", 3u64)
+            }
+        }
+        AppEvent.StreamBrowseLoaded { ok, kind, items, error } => {
+            s.stream_loading = false
+            if kind == s.stream_browse_kind {
+                if ok {
+                    s.stream_browse = items.clone()
+                    s.stream_error = "".clone()
+                } else {
+                    s.stream_error = if error.is_empty() { "Could not load this category".clone() } else { error.clone() }
+                }
+            }
+        }
+        AppEvent.StreamSearchDone { ok, query, items, error } => {
+            if query != s.stream_submitted { return }
+            s.stream_searching = false
+            s.stream_search_done = true
+            if ok {
+                s.stream_results = items.clone()
+                s.stream_search_error = "".clone()
+            } else {
+                s.stream_results = []
+                s.stream_search_error = if error.is_empty() { "TMDB search failed".clone() } else { error.clone() }
+            }
+        }
+        AppEvent.StreamDetailsLoaded { ok, media, details, episodes, error } => {
+            if media.id != s.stream_selected.id || media.media_type != s.stream_selected.media_type { return }
+            s.stream_details_loading = false
+            if ok {
+                s.stream_details = details.clone()
+                s.stream_details_ok = true
+                s.stream_details_error = "".clone()
+                s.stream_episodes = episodes.clone()
+                s.stream_episode_error = "".clone()
+                s.stream_season = 1u64
+            } else {
+                s.stream_details_ok = false
+                s.stream_details_error = if error.is_empty() { "Could not load details".clone() } else { error.clone() }
+            }
+        }
+        AppEvent.StreamSeasonLoaded { ok, tv_id, season, episodes, error } => {
+            if tv_id != s.stream_selected.id || season != s.stream_season { return }
+            s.stream_season_loading = false
+            if ok {
+                s.stream_episodes = episodes.clone()
+                s.stream_episode_error = "".clone()
+            } else {
+                s.stream_episodes = []
+                s.stream_episode_error = if error.is_empty() { "Could not load episodes".clone() } else { error.clone() }
+            }
+        }
     }
 }
 
@@ -389,12 +500,15 @@ fn schedule_thumbs(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
 }
 
 fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
-    if s.retired_images.is_empty() && s.thumb_uploads.is_empty() { return }
+    if s.retired_images.is_empty() && s.thumb_uploads.is_empty() && s.retired_stream_imgs.is_empty() && s.stream_img_uploads.is_empty() { return }
     let retired: Vec<ui.ImageId> = std.mem.replace<Vec<ui.ImageId>>(mut s.retired_images, [])
     let uploads: Vec<ThumbUpload> = std.mem.replace<Vec<ThumbUpload>>(mut s.thumb_uploads, [])
+    let retired_stream: Vec<ui.ImageId> = std.mem.replace<Vec<ui.ImageId>>(mut s.retired_stream_imgs, [])
+    let stream_uploads: Vec<StreamImageUpload> = std.mem.replace<Vec<StreamImageUpload>>(mut s.stream_img_uploads, [])
     let changed = false
     let _ = r.with_window(ui.app.MAIN, |mut sh| {
         for id in retired { sh.release_image(id) }
+        for id in retired_stream { sh.release_image(id) }
         for up in uploads {
             let img_id = sh.upload_image(up.pixels.view_of(), up.w, up.h)
             if !img_id.is_none() {
@@ -407,8 +521,89 @@ fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) nee
                 }
             }
         }
+        for up in stream_uploads {
+            let img_id = sh.upload_image(up.pixels.view_of(), up.w, up.h)
+            if !img_id.is_none() {
+                for ti in 0..s.stream_imgs.len() {
+                    if s.stream_imgs[ti].key == up.key && s.stream_imgs[ti].state != 3u64 {
+                        s.stream_imgs[ti].image = img_id
+                        s.stream_imgs[ti].state = 2u64
+                        changed = true
+                    }
+                }
+            }
+        }
     })
     if changed { r.invalidate(ui.app.MAIN) }
+}
+
+// ---------------- streaming images + requests ----------------
+
+fn need_stream_img(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, key: str, url: str, w: u32, h: u32) {
+    if key.is_empty() || url.is_empty() { return }
+    if find_stream_img_index(s, key.clone()) is .Some(_) { return }
+    if s.stream_imgs.len() >= 90u64 { return }
+    s.stream_imgs.push(StreamImageEntry { key: key.clone(), state: 1u64 })
+    let _ = thumb_sink.try_send(ThumbReq.Image { key: key.clone(), url: url.clone(), w, h })
+}
+
+fn need_stream_poster(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, path: str) {
+    if path.is_empty() { return }
+    need_stream_img(mut s, thumb_sink, "p:${path}", "${TMDB_IMG_BASE}/w500${path}", 168u32, 252u32)
+}
+
+fn need_stream_backdrop(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, path: str) {
+    if path.is_empty() { return }
+    need_stream_img(mut s, thumb_sink, "b:${path}", "${TMDB_IMG_BASE}/w780${path}", 640u32, 360u32)
+}
+
+fn need_stream_profile(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, path: str) {
+    if path.is_empty() { return }
+    need_stream_img(mut s, thumb_sink, "c:${path}", "${TMDB_IMG_BASE}/w185${path}", 96u32, 144u32)
+}
+
+fn need_list_posters(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, list: Vec<StreamMedia>, max: u64) {
+    let n = if list.len() < max { list.len() } else { max }
+    for i in 0..n {
+        need_stream_poster(mut s, thumb_sink, list[i].poster_path.clone())
+    }
+}
+
+fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
+    if s.workspace != 1u64 || s.screen != CAT_STREAM || s.stream_data.api_key.is_empty() { return }
+    if s.stream_view == STREAM_VIEW_HOME {
+        if s.stream_trending_movies.len() > 0u64 {
+            need_stream_backdrop(mut s, thumb_sink, s.stream_trending_movies[0u64].backdrop_path.clone())
+        }
+        need_list_posters(mut s, thumb_sink, s.stream_trending_movies.clone(), 6u64)
+        need_list_posters(mut s, thumb_sink, s.stream_trending_tv.clone(), 6u64)
+        need_list_posters(mut s, thumb_sink, s.stream_top_rated.clone(), 6u64)
+        need_list_posters(mut s, thumb_sink, s.stream_recommended.clone(), 6u64)
+    } else if s.stream_view == STREAM_VIEW_MOVIES || s.stream_view == STREAM_VIEW_TV || s.stream_view == STREAM_VIEW_ANIME {
+        need_list_posters(mut s, thumb_sink, s.stream_browse.clone(), 24u64)
+    } else if s.stream_view == STREAM_VIEW_SEARCH {
+        need_list_posters(mut s, thumb_sink, s.stream_results.clone(), 24u64)
+    } else if s.stream_view == STREAM_VIEW_LIBRARY {
+        need_list_posters(mut s, thumb_sink, s.stream_data.watchlist.clone(), 18u64)
+        let hist_media: Vec<StreamMedia> = []
+        for i in 0..s.stream_data.history.len() {
+            if i >= 12u64 { break }
+            hist_media.push(s.stream_data.history[i].media.clone())
+        }
+        need_list_posters(mut s, thumb_sink, hist_media, 12u64)
+    } else if s.stream_view == STREAM_VIEW_DETAILS {
+        need_stream_backdrop(mut s, thumb_sink, s.stream_selected.backdrop_path.clone())
+        need_stream_poster(mut s, thumb_sink, s.stream_selected.poster_path.clone())
+        if s.stream_details_ok {
+            let cast_n = if s.stream_details.credits.cast.len() < 8u64 { s.stream_details.credits.cast.len() } else { 8u64 }
+            for i in 0..cast_n {
+                need_stream_profile(mut s, thumb_sink, s.stream_details.credits.cast[i].profile_path.clone())
+            }
+            need_list_posters(mut s, thumb_sink, s.stream_details.collection_items.clone(), 8u64)
+            need_list_posters(mut s, thumb_sink, s.stream_details.recommendations.results.clone(), 6u64)
+            need_list_posters(mut s, thumb_sink, s.stream_details.similar.results.clone(), 6u64)
+        }
+    }
 }
 
 fn keep_history_without(list: Vec<HistoryItem>, id: str) -> Vec<HistoryItem> {
@@ -428,6 +623,125 @@ fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std
     }
 }
 
+fn begin_stream_home(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
+    if s.stream_data.api_key.is_empty() || s.stream_loading { return }
+    s.stream_loading = true
+    s.stream_error = "".clone()
+    let recent: Vec<StreamHistory> = []
+    for i in 0..s.stream_data.history.len() {
+        if recent.len() >= 3u64 { break }
+        recent.push(s.stream_data.history[i].clone())
+    }
+    let sent = stream_sink.try_send(StreamReq.LoadHome {
+        key: s.stream_data.api_key.clone(),
+        lang: s.stream_data.lang.clone(),
+        history: recent,
+    })
+    if sent is .Err(_) {
+        s.stream_loading = false
+        s.stream_error = "stream worker unavailable".clone()
+    }
+}
+
+fn begin_stream_browse(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, kind: u64) {
+    if s.stream_data.api_key.is_empty() { return }
+    s.stream_loading = true
+    s.stream_error = "".clone()
+    s.stream_browse = []
+    s.stream_browse_kind = kind
+    let sent = stream_sink.try_send(StreamReq.LoadBrowse {
+        key: s.stream_data.api_key.clone(),
+        lang: s.stream_data.lang.clone(),
+        kind,
+    })
+    if sent is .Err(_) {
+        s.stream_loading = false
+        s.stream_error = "stream worker unavailable".clone()
+    }
+}
+
+fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs } {
+    let q = raw.trim().clone()
+    if q.is_empty() {
+        set_notice(mut s, "Type a movie, TV show or anime to search.", 0u64)
+        return
+    }
+    if s.stream_data.api_key.is_empty() {
+        s.workspace = 1u64
+        s.screen = CAT_STREAM
+        s.stream_view = STREAM_VIEW_HOME
+        set_notice(mut s, "Add your TMDB API key first.", 3u64)
+        return
+    }
+    s.workspace = 1u64
+    s.screen = CAT_STREAM
+    s.stream_view = STREAM_VIEW_SEARCH
+    s.stream_query = q.clone()
+    s.stream_submitted = q.clone()
+    s.stream_searching = true
+    s.stream_search_done = false
+    s.stream_search_error = "".clone()
+    s.stream_results = []
+    reset_stream_images(mut s)
+    stream_recent_add(mut s.stream_data, q.clone())
+    let _ = save_stream_data(s.stream_data.clone())
+    let sent = stream_sink.try_send(StreamReq.Search {
+        key: s.stream_data.api_key.clone(),
+        lang: s.stream_data.lang.clone(),
+        query: q,
+    })
+    if sent is .Err(_) {
+        s.stream_searching = false
+        s.stream_search_done = true
+        s.stream_search_error = "stream worker unavailable".clone()
+    }
+}
+
+fn begin_stream_details(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
+    if s.stream_selected.id == 0u64 || s.stream_data.api_key.is_empty() { return }
+    s.stream_details_loading = true
+    s.stream_details_ok = false
+    s.stream_details_error = "".clone()
+    s.stream_play_error = "".clone()
+    s.stream_details = StreamDetails {}
+    s.stream_episodes = []
+    s.stream_episode_error = "".clone()
+    s.stream_season = 1u64
+    s.stream_season_loading = false
+    let sent = stream_sink.try_send(StreamReq.LoadDetails {
+        key: s.stream_data.api_key.clone(),
+        lang: s.stream_data.lang.clone(),
+        media: s.stream_selected.clone(),
+    })
+    if sent is .Err(_) {
+        s.stream_details_loading = false
+        s.stream_details_error = "stream worker unavailable".clone()
+    }
+}
+
+fn current_stream_url(s: AppState, season: u64, episode: u64) -> (str, str) {
+    let media = s.stream_selected.clone()
+    let det = s.stream_details.clone()
+    let src = stream_source_def(s.stream_data.source.clone())
+    let mt = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+    let se = if mt == "tv" { if season == 0u64 { s.stream_season } else { season } } else { 0u64 }
+    let ep = if mt == "tv" { episode } else { 0u64 }
+    let title = media_title(media.clone())
+    let url = build_stream_url(src.id.clone(), mt.clone(), media.id, se, ep, det.external_ids.imdb_id.clone(), det.kinopoisk_id.clone(), title)
+    let err = if !url.is_empty() {
+        "".clone()
+    } else if src.movie_only && mt == "tv" {
+        "KinoHub only supports movies - pick another source.".clone()
+    } else if src.needs_imdb {
+        "No IMDb ID found for DeVideoSrc - pick another source.".clone()
+    } else if src.needs_kp {
+        "No Kinopoisk ID found for KinoHub - pick another source.".clone()
+    } else {
+        "Could not build a stream URL for this source.".clone()
+    }
+    (url, err)
+}
+
 fn handle_msg(
     mut s: AppState,
     move msg: Msg,
@@ -436,6 +750,7 @@ fn handle_msg(
     eng_sink: std.sync.Sink<EngineReq>,
     thumb_sink: std.sync.Sink<ThumbReq>,
     upd_sink: std.sync.Sink<UpdateReq>,
+    stream_sink: std.sync.Sink<StreamReq>,
     evt_ch: std.sync.Channel<AppEvent>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys } {
     match move msg {
@@ -444,6 +759,11 @@ fn handle_msg(
             s.now_secs = now_secs_now()
             drain_events(mut s, evt_ch)
             schedule_thumbs(mut s, thumb_sink)
+            if s.stream_home_pending && !s.stream_loading && !s.stream_data.api_key.is_empty() {
+                s.stream_home_pending = false
+                begin_stream_home(mut s, stream_sink)
+            }
+            schedule_stream_images(mut s, thumb_sink)
             // Quiet startup update check: runs after the initial search settles (or at 8 s),
             // with one automatic retry if the first request fails.
             let want_check = (s.update_auto_pending && !s.update_checking && (!s.searching || s.ticks >= 80u64))
@@ -802,6 +1122,302 @@ fn handle_msg(
                 .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
             }
         }
+        Msg.SetWorkspace(w) => {
+            reset_stream_images(mut s)
+            if w == 1u64 {
+                s.workspace = 1u64
+                s.screen = CAT_STREAM
+                s.stream_view = STREAM_VIEW_HOME
+                s.stream_return_view = STREAM_VIEW_HOME
+                if !s.stream_data.api_key.is_empty() && !s.stream_home_loaded && !s.stream_loading {
+                    begin_stream_home(mut s, stream_sink)
+                }
+            } else {
+                s.workspace = 0u64
+                s.screen = s.cat
+                s.stream_view = STREAM_VIEW_HOME
+            }
+        }
+        Msg.PickStreamView(view) => {
+            s.workspace = 1u64
+            s.screen = CAT_STREAM
+            if s.stream_data.api_key.is_empty() {
+                s.stream_view = STREAM_VIEW_HOME
+            } else if view == STREAM_VIEW_HOME {
+                s.stream_view = STREAM_VIEW_HOME
+                reset_stream_images(mut s)
+                if !s.stream_home_loaded && !s.stream_loading { begin_stream_home(mut s, stream_sink) }
+            } else if view == STREAM_VIEW_MOVIES || view == STREAM_VIEW_TV || view == STREAM_VIEW_ANIME {
+                s.stream_view = view
+                reset_stream_images(mut s)
+                begin_stream_browse(mut s, stream_sink, view)
+            } else if view == STREAM_VIEW_LIBRARY {
+                s.stream_view = STREAM_VIEW_LIBRARY
+                reset_stream_images(mut s)
+            } else if view == STREAM_VIEW_SEARCH {
+                s.stream_view = STREAM_VIEW_SEARCH
+                reset_stream_images(mut s)
+            }
+        }
+        Msg.StreamRefreshHome => {
+            if !s.stream_data.api_key.is_empty() {
+                s.workspace = 1u64
+                s.screen = CAT_STREAM
+                s.stream_view = STREAM_VIEW_HOME
+                s.stream_home_loaded = false
+                s.stream_loading = false
+                reset_stream_images(mut s)
+                begin_stream_home(mut s, stream_sink)
+                set_notice(mut s, "Refreshing TMDB discover feed...", 2u64)
+            }
+        }
+        Msg.StreamRetryBrowse => {
+            let kind = if s.stream_browse_kind != 0u64 { s.stream_browse_kind } else { s.stream_view }
+            begin_stream_browse(mut s, stream_sink, kind)
+        }
+        Msg.StreamQueryChanged(text) => {
+            s.stream_query = text
+        }
+        Msg.StreamSearchSubmit => {
+            let q = s.stream_query.clone()
+            begin_stream_search(mut s, stream_sink, q)
+        }
+        Msg.StreamSearchRecent(q) => {
+            begin_stream_search(mut s, stream_sink, q)
+        }
+        Msg.StreamOpenDetails(media) => {
+            s.workspace = 1u64
+            s.screen = CAT_STREAM
+            if s.stream_view != STREAM_VIEW_DETAILS { s.stream_return_view = s.stream_view }
+            s.stream_view = STREAM_VIEW_DETAILS
+            s.stream_selected = media
+            reset_stream_images(mut s)
+            begin_stream_details(mut s, stream_sink)
+        }
+        Msg.StreamBack => {
+            s.stream_view = s.stream_return_view
+            s.stream_details_ok = false
+            s.stream_details_loading = false
+            s.stream_play_error = "".clone()
+            reset_stream_images(mut s)
+        }
+        Msg.StreamRetryDetails => {
+            reset_stream_images(mut s)
+            begin_stream_details(mut s, stream_sink)
+        }
+        Msg.StreamPickSeason(season) => {
+            if s.stream_selected.media_type != "tv" || s.stream_season_loading { return }
+            s.stream_season = season
+            s.stream_season_loading = true
+            s.stream_episodes = []
+            s.stream_episode_error = "".clone()
+            reset_stream_images(mut s)
+            let sent = stream_sink.try_send(StreamReq.LoadSeason {
+                key: s.stream_data.api_key.clone(),
+                lang: s.stream_data.lang.clone(),
+                tv_id: s.stream_selected.id,
+                season,
+            })
+            if sent is .Err(_) {
+                s.stream_season_loading = false
+                s.stream_episode_error = "stream worker unavailable".clone()
+            }
+        }
+        Msg.StreamPickSource(id) => {
+            let def = stream_source_def(id.clone())
+            s.stream_data.source = def.id.clone()
+            s.stream_play_error = "".clone()
+            let _ = save_stream_data(s.stream_data.clone())
+            set_notice(mut s, "Stream source: ${def.label}", 0u64)
+        }
+        Msg.StreamWatch { season, episode } => {
+            let (url, err) = current_stream_url(s, season, episode)
+            if !err.is_empty() {
+                s.stream_play_error = err.clone()
+                set_notice(mut s, err, 3u64)
+                return
+            }
+            let media = s.stream_selected.clone()
+            let src_label = stream_source_label(s.stream_data.source.clone())
+            let title = media_title(media.clone())
+            match open_url_safe(url.clone()) {
+                .Ok(_) => {
+                    s.stream_play_error = "".clone()
+                    let tv = media.media_type == "tv"
+                    let se = if tv { if season == 0u64 { s.stream_season } else { season } } else { 0u64 }
+                    let ep = if tv { episode } else { 0u64 }
+                    let ep_name = if tv {
+                        let nm = ""
+                        for e in s.stream_episodes {
+                            if e.episode_number == ep { nm = e.name.clone(); break }
+                        }
+                        nm
+                    } else { "".clone() }
+                    let _ = stream_history_add(mut s.stream_data, media.clone(), se, ep, ep_name.clone(), now_secs_now())
+                    let _ = save_stream_data(s.stream_data.clone())
+                    let label = if tv { "${title} S${se}E${ep}" } else { title.clone() }
+                    set_notice(mut s, "${src_label} opened in your browser - ${truncate(label, 52u64)}", 1u64)
+                }
+                .Err(e) => {
+                    s.stream_play_error = "Could not open your browser.".clone()
+                    set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64)
+                }
+            }
+        }
+        Msg.StreamCopyLink { season, episode } => {
+            let (url, err) = current_stream_url(s, season, episode)
+            if !err.is_empty() {
+                set_notice(mut s, err, 3u64)
+            } else if copy_text(url.clone()) {
+                set_notice(mut s, "Stream link copied to clipboard.", 1u64)
+            } else {
+                set_notice(mut s, "Could not write to the clipboard.", 3u64)
+            }
+        }
+        Msg.StreamOpenTrailer => {
+            let key = s.stream_details.trailer_key.clone()
+            if key.is_empty() {
+                set_notice(mut s, "No trailer available for this title.", 0u64)
+            } else {
+                let url = "https://www.youtube.com/watch?v=${key}"
+                match open_url_safe(url.clone()) {
+                    .Ok(_) => set_notice(mut s, "Trailer opened in your browser.", 0u64),
+                    .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
+                }
+            }
+        }
+        Msg.StreamToggleWatchlist => {
+            if s.stream_selected.id == 0u64 { return }
+            let media = s.stream_selected.clone()
+            let added = stream_toggle_watchlist(mut s.stream_data, media.clone())
+            let _ = save_stream_data(s.stream_data.clone())
+            if added {
+                set_notice(mut s, "Added to My Library: ${truncate(media_title(media.clone()), 44u64)}", 1u64)
+            } else {
+                set_notice(mut s, "Removed from My Library: ${truncate(media_title(media), 44u64)}", 0u64)
+            }
+        }
+        Msg.StreamToggleWatched { season, episode } => {
+            if s.stream_selected.id == 0u64 { return }
+            let media = s.stream_selected.clone()
+            let tv = media.media_type == "tv"
+            let se = if tv { if season == 0u64 { s.stream_season } else { season } } else { 0u64 }
+            let ep = if tv { episode } else { 0u64 }
+            let key = watch_key(media.media_type.clone(), media.id, se, ep)
+            let marked = stream_toggle_watched(mut s.stream_data, key)
+            let _ = save_stream_data(s.stream_data.clone())
+            if marked { set_notice(mut s, "Marked as watched.", 1u64) }
+            else { set_notice(mut s, "Marked as unwatched.", 0u64) }
+        }
+        Msg.StreamFindTorrents => {
+            if s.stream_selected.id == 0u64 { return }
+            let media = s.stream_selected.clone()
+            let title = media_title(media.clone())
+            let year = media_year(media.clone())
+            let q = if year.is_empty() { title.clone() } else { "${title} ${year}".clone() }
+            s.workspace = 0u64
+            s.screen = CAT_ALL
+            s.cat = CAT_ALL
+            s.query = q.clone()
+            reset_stream_images(mut s)
+            start_search(mut s, net_sink, q.clone())
+            set_notice(mut s, "Searching torrent sources for \"${truncate(q, 40u64)}\"...", 2u64)
+        }
+        Msg.StreamSetupKeyChanged(text) => {
+            s.stream_setup_key = text
+        }
+        Msg.StreamSaveSetupKey => {
+            let key = s.stream_setup_key.trim().clone()
+            if key.is_empty() {
+                s.stream_setup_error = "Paste your TMDB API Read Access Token or API key first.".clone()
+            } else {
+                s.stream_setup_checking = true
+                s.stream_setup_error = "".clone()
+                let sent = stream_sink.try_send(StreamReq.ValidateKey { key: key.clone(), context: 0u64 })
+                if sent is .Err(_) {
+                    s.stream_setup_checking = false
+                    s.stream_setup_error = "stream worker unavailable".clone()
+                }
+            }
+        }
+        Msg.StreamSettingsKeyChanged(text) => {
+            s.stream_settings_key = text
+            s.stream_settings_msg = "".clone()
+        }
+        Msg.StreamSaveSettingsKey => {
+            let key = s.stream_settings_key.trim().clone()
+            if key.is_empty() {
+                s.stream_settings_msg = "Paste a TMDB key first, or press Clear key.".clone()
+                s.stream_settings_ok = false
+            } else if s.stream_settings_checking {
+                set_notice(mut s, "Already validating the TMDB key...", 2u64)
+            } else {
+                s.stream_settings_checking = true
+                s.stream_settings_msg = "".clone()
+                let sent = stream_sink.try_send(StreamReq.ValidateKey { key: key.clone(), context: 1u64 })
+                if sent is .Err(_) {
+                    s.stream_settings_checking = false
+                    s.stream_settings_msg = "stream worker unavailable".clone()
+                    s.stream_settings_ok = false
+                }
+            }
+        }
+        Msg.StreamClearSettingsKey => {
+            s.stream_data.api_key = "".clone()
+            s.stream_settings_key = "".clone()
+            s.stream_settings_msg = "TMDB API key removed.".clone()
+            s.stream_settings_ok = true
+            s.stream_home_loaded = false
+            s.stream_home_pending = false
+            let _ = save_stream_data(s.stream_data.clone())
+            if s.workspace == 1u64 && s.screen == CAT_STREAM {
+                s.stream_view = STREAM_VIEW_HOME
+                reset_stream_images(mut s)
+            }
+            set_notice(mut s, "TMDB API key removed.", 0u64)
+        }
+        Msg.CycleStreamLang => {
+            s.stream_data.lang = stream_lang_cycle(s.stream_data.lang.clone())
+            let _ = save_stream_data(s.stream_data.clone())
+            s.stream_home_loaded = false
+            s.stream_home_pending = true
+            set_notice(mut s, "TMDB metadata language: ${s.stream_data.lang}", 0u64)
+        }
+        Msg.CycleStreamSource => {
+            s.stream_data.source = stream_source_cycle(s.stream_data.source.clone())
+            let _ = save_stream_data(s.stream_data.clone())
+            set_notice(mut s, "Default stream source: ${stream_source_label(s.stream_data.source.clone())}", 0u64)
+        }
+        Msg.StreamRemoveHistory(i) => {
+            if i < s.stream_data.history.len() {
+                stream_history_remove_at(mut s.stream_data, i)
+                let _ = save_stream_data(s.stream_data.clone())
+                set_notice(mut s, "Removed from watch history.", 0u64)
+            }
+        }
+        Msg.StreamRemoveWatchlist(i) => {
+            if i < s.stream_data.watchlist.len() {
+                let kept: Vec<StreamMedia> = []
+                for k in 0..s.stream_data.watchlist.len() {
+                    if k != i { kept.push(s.stream_data.watchlist[k].clone()) }
+                }
+                s.stream_data.watchlist = kept
+                let _ = save_stream_data(s.stream_data.clone())
+                set_notice(mut s, "Removed from watchlist.", 0u64)
+            }
+        }
+        Msg.StreamClearHistory => {
+            s.stream_data.history = []
+            let _ = save_stream_data(s.stream_data.clone())
+            set_notice(mut s, "Watch history cleared.", 0u64)
+        }
+        Msg.OpenTmdbKeyPage => {
+            let url = "https://www.themoviedb.org/settings/api".clone()
+            match open_url_safe(url.clone()) {
+                .Ok(_) => set_notice(mut s, "Opened TMDB API settings in your browser.", 0u64),
+                .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
+            }
+        }
         Msg.DismissNotice => {
             s.notice = "".clone()
         }
@@ -841,6 +1457,8 @@ pub fn main() -> u8 {
         let thumb_sink = thumb_ch.sink()
         let upd_ch = std.sync.Channel.new<UpdateReq>(8u64)
         let upd_sink = upd_ch.sink()
+        let str_ch = std.sync.Channel.new<StreamReq>(16u64)
+        let str_sink = str_ch.sink()
         let evt_ch = std.sync.Channel.unbounded<AppEvent>()
         let evt_sink = evt_ch.sink()
 
@@ -863,6 +1481,11 @@ pub fn main() -> u8 {
             let update_task = fork {
                 let ws = evt_sink.share()
                 update_worker(upd_ch, ws)
+                0u8
+            }
+            let stream_task = fork {
+                let ws = evt_sink.share()
+                stream_worker(str_ch, ws)
                 0u8
             }
 
@@ -899,7 +1522,7 @@ pub fn main() -> u8 {
                     },
                     |_wid, s, mut v| { draw_app(s, mut v) },
                     |mut s, move msg, mut cmds| {
-                        handle_msg(mut s, move msg, mut cmds, net_sink, eng_sink, thumb_sink, upd_sink, evt_ch)
+                        handle_msg(mut s, move msg, mut cmds, net_sink, eng_sink, thumb_sink, upd_sink, str_sink, evt_ch)
                     },
                 )
                 flush_thumb_work(mut state, mut r)
@@ -922,10 +1545,15 @@ pub fn main() -> u8 {
             std.sync.Sink.close(upd_sink)
             std.sync.Sink.release(move upd_sink)
             let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move update_task)
+            let _ = str_sink.try_send(StreamReq.Shutdown)
+            std.sync.Sink.close(str_sink)
+            std.sync.Sink.release(move str_sink)
+            let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move stream_task)
             std.sync.Channel.release(move eng_ch)
             std.sync.Channel.release(move net_ch)
             std.sync.Channel.release(move thumb_ch)
             std.sync.Channel.release(move upd_ch)
+            std.sync.Channel.release(move str_ch)
             // If a newer build is staged, hand off to it now: after this process exits it
             // verifies its digest, replaces the exe and optionally relaunches (Restart now).
             launch_update_helper(state)

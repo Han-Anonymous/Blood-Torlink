@@ -9,6 +9,7 @@ pub const CAT_ANIME: u64 = 4u64
 pub const CAT_DOWNLOADS: u64 = 5u64
 pub const CAT_SEEDING: u64 = 6u64
 pub const CAT_SETTINGS: u64 = 7u64
+pub const CAT_STREAM: u64 = 8u64
 
 pub const GROUP_GAMES: u64 = 1u64
 pub const GROUP_MOVIES: u64 = 2u64

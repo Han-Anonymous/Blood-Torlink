@@ -1,0 +1,984 @@
+/// StreamBERT-style streaming discovery: TMDB metadata, AniList-ready helpers,
+/// stream source URL builder, library persistence and background worker.
+namespace torlink
+
+pub const STREAM_VIEW_HOME: u64 = 0u64
+pub const STREAM_VIEW_MOVIES: u64 = 1u64
+pub const STREAM_VIEW_TV: u64 = 2u64
+pub const STREAM_VIEW_ANIME: u64 = 3u64
+pub const STREAM_VIEW_SEARCH: u64 = 4u64
+pub const STREAM_VIEW_LIBRARY: u64 = 5u64
+pub const STREAM_VIEW_DETAILS: u64 = 6u64
+
+pub const TMDB_BASE: str = "https://api.themoviedb.org/3"
+pub const TMDB_IMG_BASE: str = "https://image.tmdb.org/t/p"
+
+pub fn stream_langs() -> [str; 7] {
+    ["en-US", "de-DE", "es-ES", "fr-FR", "it-IT", "pt-BR", "ja-JP"]
+}
+
+pub fn stream_lang_cycle(current: str) -> str {
+    let langs = stream_langs()
+    for i in 0..langs.len() {
+        if langs[i] == current {
+            return langs[(i + 1u64) % langs.len()].clone()
+        }
+    }
+    langs[0u64].clone()
+}
+
+// ---------------- data models ----------------
+
+@derive(std.Json)
+pub struct StreamMedia {
+    pub id: u64 = 0u64,
+    pub media_type: str = "",
+    pub title: str = "",
+    pub name: str = "",
+    pub overview: str = "",
+    pub poster_path: str = "",
+    pub backdrop_path: str = "",
+    pub vote_average: f64 = 0.0,
+    pub vote_count: u64 = 0u64,
+    pub release_date: str = "",
+    pub first_air_date: str = "",
+    pub genre_ids: Vec<u64> = [],
+    pub original_language: str = "",
+    pub origin_country: Vec<str> = [],
+    pub popularity: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct TmdbGenre {
+    pub id: u64 = 0u64,
+    pub name: str = "",
+}
+
+@derive(std.Json)
+pub struct TmdbCast {
+    pub id: u64 = 0u64,
+    pub name: str = "",
+    pub character: str = "",
+    pub profile_path: str = "",
+    pub order: u64 = 0u64,
+}
+
+@derive(std.Json)
+pub struct TmdbCrew {
+    pub job: str = "",
+    pub name: str = "",
+}
+
+@derive(std.Json)
+pub struct TmdbCredits {
+    pub cast: Vec<TmdbCast> = [],
+    pub crew: Vec<TmdbCrew> = [],
+}
+
+@derive(std.Json)
+pub struct TmdbVideo {
+    pub key: str = "",
+    pub site: str = "",
+    pub type: str = "",
+    pub name: str = "",
+}
+
+@derive(std.Json)
+pub struct TmdbVideos {
+    pub results: Vec<TmdbVideo> = [],
+}
+
+@derive(std.Json)
+pub struct TmdbPage {
+    pub results: Vec<StreamMedia> = [],
+}
+
+@derive(std.Json)
+pub struct TmdbExternalIds {
+    pub imdb_id: str = "",
+}
+
+@derive(std.Json)
+pub struct TmdbCollectionRef {
+    pub id: u64 = 0u64,
+    pub name: str = "",
+}
+
+@derive(std.Json)
+pub struct TmdbCollection {
+    pub name: str = "",
+    pub parts: Vec<StreamMedia> = [],
+}
+
+@derive(std.Json)
+pub struct TmdbSeason {
+    pub season_number: u64 = 0u64,
+    pub name: str = "",
+    pub episode_count: u64 = 0u64,
+    pub poster_path: str = "",
+    pub air_date: str = "",
+    pub overview: str = "",
+}
+
+@derive(std.Json)
+pub struct TmdbEpisode {
+    pub episode_number: u64 = 0u64,
+    pub season_number: u64 = 0u64,
+    pub name: str = "",
+    pub overview: str = "",
+    pub still_path: str = "",
+    pub air_date: str = "",
+    pub runtime: u64 = 0u64,
+    pub vote_average: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct TmdbSeasonDetails {
+    pub name: str = "",
+    pub episodes: Vec<TmdbEpisode> = [],
+}
+
+@derive(std.Json)
+pub struct StreamDetails {
+    pub id: u64 = 0u64,
+    pub media_type: str = "",
+    pub title: str = "",
+    pub name: str = "",
+    pub overview: str = "",
+    pub poster_path: str = "",
+    pub backdrop_path: str = "",
+    pub vote_average: f64 = 0.0,
+    pub vote_count: u64 = 0u64,
+    pub release_date: str = "",
+    pub first_air_date: str = "",
+    pub runtime: u64 = 0u64,
+    pub episode_run_time: Vec<u64> = [],
+    pub tagline: str = "",
+    pub status: str = "",
+    pub genres: Vec<TmdbGenre> = [],
+    pub credits: TmdbCredits = TmdbCredits {},
+    pub videos: TmdbVideos = TmdbVideos {},
+    pub recommendations: TmdbPage = TmdbPage {},
+    pub similar: TmdbPage = TmdbPage {},
+    pub external_ids: TmdbExternalIds = TmdbExternalIds {},
+    pub belongs_to_collection: Option<TmdbCollectionRef> = Option.None,
+    pub seasons: Vec<TmdbSeason> = [],
+    pub number_of_seasons: u64 = 0u64,
+    pub number_of_episodes: u64 = 0u64,
+    pub original_language: str = "",
+    pub origin_country: Vec<str> = [],
+    // Enriched fields filled in by the worker.
+    pub trailer_key: str = "",
+    pub director: str = "",
+    pub kinopoisk_id: str = "",
+    pub collection_id: u64 = 0u64,
+    pub collection_name: str = "",
+    pub collection_items: Vec<StreamMedia> = [],
+}
+
+@derive(std.Json)
+pub struct StreamHistory {
+    pub media: StreamMedia = StreamMedia {},
+    pub season: u64 = 0u64,
+    pub episode: u64 = 0u64,
+    pub episode_name: str = "",
+    pub watched_at: u64 = 0u64,
+    pub key: str = "",
+}
+
+@derive(std.Json)
+pub struct StreamData {
+    pub api_key: str = "",
+    pub lang: str = "en-US",
+    pub source: str = "vidrift",
+    pub watchlist: Vec<StreamMedia> = [],
+    pub history: Vec<StreamHistory> = [],
+    pub watched: Vec<str> = [],
+    pub recent_searches: Vec<str> = [],
+}
+
+// ---------------- media helpers ----------------
+
+pub fn media_title(m: StreamMedia) -> str {
+    if !m.title.is_empty() { return m.title.clone() }
+    if !m.name.is_empty() { return m.name.clone() }
+    "Untitled".clone()
+}
+
+pub fn media_year(m: StreamMedia) -> str {
+    let d = if !m.release_date.is_empty() { m.release_date.clone() } else { m.first_air_date.clone() }
+    if d.len() >= 4u64 { d[0u64..4u64].clone() } else { "".clone() }
+}
+
+pub fn media_is_tv(m: StreamMedia) -> bool {
+    m.media_type == "tv"
+}
+
+pub fn media_type_label(m: StreamMedia) -> str {
+    if media_is_tv(m) { "TV".clone() } else { "Movie".clone() }
+}
+
+pub fn watch_key(media_type: str, id: u64, season: u64, episode: u64) -> str {
+    if media_type == "tv" { "tv_${id}_s${season}e${episode}".clone() } else { "movie_${id}".clone() }
+}
+
+pub fn format_score(score: f64) -> str {
+    if score <= 0.0 { return "NR".clone() }
+    let tenths = (score * 10.0 + 0.5).to_u64()
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+pub fn format_runtime(minutes: u64) -> str {
+    if minutes == 0u64 { return "".clone() }
+    if minutes >= 60u64 {
+        let h = minutes / 60u64
+        let m = minutes % 60u64
+        if m == 0u64 { "${h}h".clone() } else { "${h}h ${m}m".clone() }
+    } else {
+        "${minutes}m".clone()
+    }
+}
+
+pub fn tmdb_image_url(path: str, size: str) -> str {
+    if path.is_empty() { return "".clone() }
+    "${TMDB_IMG_BASE}/${size}${path}"
+}
+
+pub fn stream_media_type_for(details: StreamDetails) -> str {
+    if details.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+}
+
+pub fn stream_media_from_details(details: StreamDetails) -> StreamMedia {
+    StreamMedia {
+        id: details.id,
+        media_type: details.media_type.clone(),
+        title: details.title.clone(),
+        name: details.name.clone(),
+        overview: details.overview.clone(),
+        poster_path: details.poster_path.clone(),
+        backdrop_path: details.backdrop_path.clone(),
+        vote_average: details.vote_average,
+        vote_count: details.vote_count,
+        release_date: details.release_date.clone(),
+        first_air_date: details.first_air_date.clone(),
+        genre_ids: [],
+        original_language: details.original_language.clone(),
+        origin_country: details.origin_country.clone(),
+        popularity: 0.0,
+    }
+}
+
+pub fn stream_detail_title(details: StreamDetails) -> str {
+    if !details.title.is_empty() { details.title.clone() }
+    else if !details.name.is_empty() { details.name.clone() }
+    else { "Untitled".clone() }
+}
+
+pub fn stream_detail_year(details: StreamDetails) -> str {
+    let d = if !details.release_date.is_empty() { details.release_date.clone() } else { details.first_air_date.clone() }
+    if d.len() >= 4u64 { d[0u64..4u64].clone() } else { "".clone() }
+}
+
+pub fn stream_detail_runtime(details: StreamDetails) -> u64 {
+    if details.runtime > 0u64 { return details.runtime }
+    if details.episode_run_time.len() > 0u64 { return details.episode_run_time[0u64] }
+    0u64
+}
+
+pub fn stream_genres_text(details: StreamDetails) -> str {
+    let out = ""
+    let n = if details.genres.len() < 3u64 { details.genres.len() } else { 3u64 }
+    for i in 0..n {
+        if i > 0u64 { out.push("  ·  ") }
+        out.push(details.genres[i].name.clone())
+    }
+    out
+}
+
+pub fn stream_imdb_id(details: StreamDetails) -> str {
+    details.external_ids.imdb_id.clone()
+}
+
+// ---------------- library helpers ----------------
+
+pub fn stream_in_watchlist(data: StreamData, media_type: str, id: u64) -> Option<u64> {
+    for i in 0..data.watchlist.len() {
+        let m = data.watchlist[i].clone()
+        if m.id == id && m.media_type == media_type { return .Some(i) }
+    }
+    .None
+}
+
+pub fn stream_toggle_watchlist(mut data: StreamData, media: StreamMedia) -> bool {
+    match stream_in_watchlist(data.clone(), media.media_type.clone(), media.id) {
+        .Some(i) => {
+            let kept: Vec<StreamMedia> = []
+            for k in 0..data.watchlist.len() {
+                if k != i { kept.push(data.watchlist[k].clone()) }
+            }
+            data.watchlist = kept
+            false
+        }
+        .None => {
+            let saved: Vec<StreamMedia> = [media.clone()]
+            for old in data.watchlist { saved.push(old.clone()) }
+            data.watchlist = saved
+            true
+        }
+    }
+}
+
+pub fn stream_is_watched(data: StreamData, key: str) -> bool {
+    data.watched.contains(key)
+}
+
+pub fn stream_toggle_watched(mut data: StreamData, key: str) -> bool {
+    let kept: Vec<str> = []
+    let found = false
+    for w in data.watched {
+        if w == key {
+            if found { kept.push(w.clone()) }
+            found = true
+        } else {
+            kept.push(w.clone())
+        }
+    }
+    if found {
+        data.watched = kept
+        false
+    } else {
+        let next: Vec<str> = [key.clone()]
+        for w in data.watched { next.push(w.clone()) }
+        data.watched = next
+        true
+    }
+}
+
+pub fn stream_history_add(mut data: StreamData, media: StreamMedia, season: u64, episode: u64, episode_name: str, now: u64) -> str {
+    let key = watch_key(media.media_type.clone(), media.id, season, episode)
+    let kept: Vec<StreamHistory> = []
+    for h in data.history {
+        if h.key != key { kept.push(h.clone()) }
+    }
+    let entry = StreamHistory {
+        media: media.clone(),
+        season,
+        episode,
+        episode_name: episode_name.clone(),
+        watched_at: now,
+        key: key.clone(),
+    }
+    let next: Vec<StreamHistory> = [entry]
+    for old in kept {
+        if next.len() < 80u64 { next.push(old.clone()) }
+    }
+    data.history = next
+    key
+}
+
+pub fn stream_history_remove_at(mut data: StreamData, at: u64) {
+    let kept: Vec<StreamHistory> = []
+    for i in 0..data.history.len() {
+        if i != at { kept.push(data.history[i].clone()) }
+    }
+    data.history = kept
+}
+
+pub fn stream_recent_add(mut data: StreamData, query: str) {
+    let q = query.trim().clone()
+    if q.is_empty() { return }
+    let low = std.text.ascii_lower_str(q.clone())
+    let kept: Vec<str> = []
+    for s in data.recent_searches {
+        if std.text.ascii_lower_str(s.clone()) != low { kept.push(s.clone()) }
+    }
+    let next: Vec<str> = [q]
+    for old in kept {
+        if next.len() < 8u64 { next.push(old.clone()) }
+    }
+    data.recent_searches = next
+}
+
+pub fn stream_store_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\stream.json"
+}
+
+fn stream_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn stream_write_result(path: str, text: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.write_text(path, text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn load_stream_data() -> StreamData needs { std.sys.Env, std.sys.Fs } {
+    let text = match stream_read_opt(stream_store_path()) {
+        .Some(t) => t,
+        .None => return StreamData {},
+    }
+    match (try std.json.decode<StreamData>(text)) {
+        .Ok(d) => d,
+        .Err(_) => StreamData {},
+    }
+}
+
+pub fn save_stream_data(data: StreamData) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let text = std.json.encode<StreamData>(data)
+    stream_write_result(stream_store_path(), text)
+}
+
+// ---------------- streaming sources (StreamBERT PLAYER_SOURCES) ----------------
+
+pub struct StreamSourceDef {
+    pub id: str = "",
+    pub label: str = "",
+    pub note: str = "",
+    pub movie_only: bool = false,
+    pub needs_imdb: bool = false,
+    pub needs_kp: bool = false,
+}
+
+pub fn stream_sources() -> Vec<StreamSourceDef> {
+    [
+        StreamSourceDef { id: "vidsrc", label: "VidSrc", note: "Movies + TV" },
+        StreamSourceDef { id: "vidfast", label: "Vidfast", note: "Movies + TV" },
+        StreamSourceDef { id: "vidlove", label: "Vidlove", note: "Movies + TV" },
+        StreamSourceDef { id: "aether", label: "Aether", note: "Multi-lang" },
+        StreamSourceDef { id: "vidrift", label: "Vidrift", note: "Default · Multi-lang" },
+        StreamSourceDef { id: "vidnest", label: "Vidnest", note: "Movies + TV + anime" },
+        StreamSourceDef { id: "devideosrc", label: "DeVideoSrc", note: "Needs IMDb ID" },
+        StreamSourceDef { id: "frembed", label: "Frembed", note: "Movies + TV" },
+        StreamSourceDef { id: "kinohub", label: "KinoHub", note: "Movies · Kinopoisk ID", movie_only: true, needs_kp: true },
+        StreamSourceDef { id: "hianime", label: "HiAnime", note: "Anime · opens HiAnime" },
+    ]
+}
+
+pub fn stream_source_def(id: str) -> StreamSourceDef {
+    let defs = stream_sources()
+    for i in 0..defs.len() {
+        if defs[i].id == id {
+            return StreamSourceDef {
+                id: defs[i].id.clone(),
+                label: defs[i].label.clone(),
+                note: defs[i].note.clone(),
+                movie_only: defs[i].movie_only,
+                needs_imdb: defs[i].needs_imdb,
+                needs_kp: defs[i].needs_kp,
+            }
+        }
+    }
+    let d = defs[4u64].clone()
+    StreamSourceDef { id: d.id.clone(), label: d.label.clone(), note: d.note.clone(), movie_only: d.movie_only, needs_imdb: d.needs_imdb, needs_kp: d.needs_kp }
+}
+
+pub fn stream_source_label(id: str) -> str {
+    stream_source_def(id.clone()).label.clone()
+}
+
+pub fn stream_source_cycle(current: str) -> str {
+    let srcs = stream_sources()
+    for i in 0..srcs.len() {
+        if srcs[i].id == current { return srcs[(i + 1u64) % srcs.len()].id.clone() }
+    }
+    "vidrift".clone()
+}
+
+/// Builds the provider URL exactly like StreamBERT's getSourceUrl().
+/// Returns an empty string when a required IMDb/Kinopoisk ID is missing.
+pub fn build_stream_url(source_id: str, media_type: str, tmdb_id: u64, season: u64, episode: u64, imdb_id: str, kinopoisk_id: str, title: str) -> str {
+    let id = "${tmdb_id}"
+    let tv = media_type == "tv"
+    match source_id {
+        "vidsrc" => {
+            if tv { return "https://vsembed.su/embed/tv/${id}/${season}/${episode}?autoplay=1" }
+            "https://vsembed.su/embed/movie/${id}?autoplay=1"
+        }
+        "vidfast" => {
+            let q = "autoPlay=true&poster=true&title=true&pip=hide"
+            if tv { "https://vidfast.vc/tv/${id}/${season}/${episode}?${q}" }
+            else { "https://vidfast.vc/movie/${id}?${q}" }
+        }
+        "vidlove" => {
+            let q = "autoplay=true&autonext=false&tour=true&showNextEpisode=false&hideautonext=true&hidenextbutton=true"
+            if tv { "https://player.vidlove.cc/embed/tv/${id}/${season}/${episode}?${q}" }
+            else { "https://player.vidlove.cc/embed/movie/${id}?${q}" }
+        }
+        "aether" => {
+            if tv { "https://aether.ist/media/tmdb-tv-${id}/${season}/${episode}" }
+            else { "https://aether.ist/media/tmdb-movie-${id}" }
+        }
+        "vidrift" => {
+            let q = "title=true&hide=next,episodes,cast"
+            if tv { "https://embed.vidrift.net/embed/tv/${id}/${season}/${episode}?${q}" }
+            else { "https://embed.vidrift.net/embed/movie/${id}?${q}" }
+        }
+        "vidnest" => {
+            if tv { "https://vidnest.fun/tv/${id}/${season}/${episode}" }
+            else { "https://vidnest.fun/movie/${id}" }
+        }
+        "devideosrc" => {
+            if imdb_id.is_empty() { return "".clone() }
+            if tv { "https://devideosrc.co/custom/serial/${imdb_id}/${season}/${episode}?autoplay=1&muted=0" }
+            else { "https://devideosrc.co/custom/movie/${imdb_id}?autoplay=1&muted=0" }
+        }
+        "frembed" => {
+            if tv { "https://frembed.uno/embed/serie/${id}?sa=${season}&epi=${episode}" }
+            else { "https://frembed.uno/embed/movie/${id}" }
+        }
+        "kinohub" => {
+            if tv || kinopoisk_id.is_empty() { return "".clone() }
+            "https://on.kinohub.vip/movie/${kinopoisk_id}"
+        }
+        "hianime" => {
+            "https://hianime.at/search?keyword=${url_encode(title)}"
+        }
+        _ => "".clone(),
+    }
+}
+
+// ---------------- TMDB API ----------------
+
+@derive(std.Json)
+struct TmdbImagesCfg {
+    secure_base_url: str = "",
+    poster_sizes: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct TmdbConfig {
+    images: TmdbImagesCfg = TmdbImagesCfg {},
+}
+
+fn tmdb_get_text(path: str, key: str, lang: str) -> Result<str, str> needs { http.Client } {
+    let sep = if path.contains("?") { "&" } else { "?" }
+    let url = if key.starts_with("eyJ") {
+        "${TMDB_BASE}${path}${sep}language=${url_encode(lang)}".clone()
+    } else {
+        "${TMDB_BASE}${path}${sep}api_key=${url_encode(key)}&language=${url_encode(lang)}".clone()
+    }
+    let raw = http.ClientRequest.get(url)
+    let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header"),
+    }
+    let h2 = match (try h1.with_header("Accept", "application/json")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header"),
+    }
+    let h3 = if key.starts_with("eyJ") {
+        match (try h2.with_header("Authorization", "Bearer ${key}")) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("bad request header"),
+        }
+    } else {
+        h2
+    }
+    let req = h3
+        .with_timeout(http.ClientTimeout { total_ms: 15_000u64, connect_ms: 8_000u64, headers_ms: 12_000u64, idle_ms: 12_000u64 })
+        .with_max_response_bytes(8u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status == 401u16 || resp.status == 403u16 { return .Err("TMDB rejected the API key") }
+    if resp.status < 200u16 || resp.status >= 300u16 { return .Err("TMDB HTTP ${resp.status}") }
+    match (try resp.text()) {
+        .Ok(t) => .Ok(tmdb_sanitize_json(t)),
+        .Err(e) => .Err(http_error_text(e)),
+    }
+}
+
+/// TMDB emits `null` for optional string/number fields (profile_path, runtime, ...).
+/// Normalise those to empty strings / zero so the @derive(std.Json) structs decode cleanly.
+fn tmdb_sanitize_json(text: str) -> str {
+    let out = text.clone()
+    let str_keys = [
+        "profile_path", "poster_path", "backdrop_path", "overview", "release_date", "first_air_date",
+        "title", "name", "character", "tagline", "status", "air_date", "still_path", "imdb_id",
+        "original_language", "job", "department", "site", "type", "key", "known_for_department", "original_name",
+    ]
+    for k in str_keys {
+        out = out.replace("\"${k}\":null", "\"${k}\":\"\"").replace("\"${k}\": null", "\"${k}\":\"\"")
+    }
+    let arr_keys = ["genre_ids", "origin_country", "episode_run_time"]
+    for k in arr_keys {
+        out = out.replace("\"${k}\":null", "\"${k}\":[]").replace("\"${k}\": null", "\"${k}\":[]")
+    }
+    let num_keys = ["runtime", "vote_average", "vote_count", "popularity", "order", "episode_count", "number_of_seasons", "number_of_episodes"]
+    for k in num_keys {
+        out = out.replace("\"${k}\":null", "\"${k}\":0").replace("\"${k}\": null", "\"${k}\":0")
+    }
+    out.clone()
+}
+
+fn tmdb_get<T: std.Json>(path: str, key: str, lang: str) -> Result<T, str> needs { http.Client } {
+    let text = match tmdb_get_text(path, key, lang.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    json_decode<T>(text)
+}
+
+pub fn validate_tmdb_key(key: str) -> Result<(), str> needs { http.Client } {
+    let _cfg: TmdbConfig = tmdb_get<TmdbConfig>("/configuration", key, "en-US".clone())?
+    .Ok(())
+}
+
+fn set_media_type(mut list: Vec<StreamMedia>, kind: str) {
+    for i in 0..list.len() {
+        if list[i].media_type.is_empty() { list[i].media_type = kind.clone() }
+        if list[i].title.is_empty() { list[i].title = list[i].name.clone() }
+    }
+}
+
+fn truncate_media(list: Vec<StreamMedia>, max: u64) -> Vec<StreamMedia> {
+    let out: Vec<StreamMedia> = []
+    for i in 0..list.len() {
+        if out.len() >= max { break }
+        out.push(list[i].clone())
+    }
+    out
+}
+
+fn page_items(page: TmdbPage, kind: str, max: u64) -> Vec<StreamMedia> {
+    let list = page.results.clone()
+    set_media_type(mut list, kind)
+    truncate_media(list, max)
+}
+
+fn merge_unique(mut out: Vec<StreamMedia>, items: Vec<StreamMedia>, max: u64) {
+    for it in items {
+        if out.len() >= max { break }
+        let dup = false
+        for i in 0..out.len() {
+            if out[i].id == it.id && out[i].media_type == it.media_type { dup = true; break }
+        }
+        if !dup { out.push(it.clone()) }
+    }
+}
+
+pub struct StreamHomeData {
+    pub trending_movies: Vec<StreamMedia> = [],
+    pub trending_tv: Vec<StreamMedia> = [],
+    pub top_rated: Vec<StreamMedia> = [],
+    pub recommended: Vec<StreamMedia> = [],
+}
+
+pub fn fetch_stream_home(key: str, lang: str, history: Vec<StreamHistory>) -> Result<StreamHomeData, str> needs { http.Client } {
+    let tm = page_items(tmdb_get<TmdbPage>("/trending/movie/week", key.clone(), lang.clone())?, "movie".clone(), 16u64)
+    let tt = page_items(tmdb_get<TmdbPage>("/trending/tv/week", key.clone(), lang.clone())?, "tv".clone(), 16u64)
+    let topm = page_items(tmdb_get<TmdbPage>("/movie/top_rated?page=1", key.clone(), lang.clone())?, "movie".clone(), 12u64)
+    let topt = page_items(tmdb_get<TmdbPage>("/tv/top_rated?page=1", key.clone(), lang.clone())?, "tv".clone(), 12u64)
+    let top_rated: Vec<StreamMedia> = []
+    for i in 0..12u64 {
+        if i < topm.len() { top_rated.push(topm[i].clone()) }
+        if i < topt.len() { top_rated.push(topt[i].clone()) }
+    }
+    let recommended: Vec<StreamMedia> = []
+    let seen_sources = 0u64
+    for h in history {
+        if seen_sources >= 2u64 { break }
+        let kind = if h.media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+        let path = if kind == "tv" { "/tv/${h.media.id}/recommendations" } else { "/movie/${h.media.id}/recommendations" }
+        match tmdb_get<TmdbPage>(path.clone(), key.clone(), lang.clone()) {
+            .Ok(p) => {
+                seen_sources += 1u64
+                merge_unique(mut recommended, page_items(p, kind.clone(), 14u64), 18u64)
+            }
+            .Err(_) => {
+                let alt = if kind == "tv" { "/tv/${h.media.id}/similar" } else { "/movie/${h.media.id}/similar" }
+                match tmdb_get<TmdbPage>(alt, key.clone(), lang.clone()) {
+                    .Ok(p) => {
+                        seen_sources += 1u64
+                        merge_unique(mut recommended, page_items(p, kind.clone(), 14u64), 18u64)
+                    }
+                    .Err(_) => (),
+                }
+            },
+        }
+    }
+    .Ok(StreamHomeData {
+        trending_movies: tm,
+        trending_tv: tt,
+        top_rated,
+        recommended,
+    })
+}
+
+pub fn fetch_stream_browse(key: str, lang: str, kind: u64) -> Result<Vec<StreamMedia>, str> needs { http.Client } {
+    if kind == STREAM_VIEW_TV {
+        let p: TmdbPage = tmdb_get<TmdbPage>("/tv/popular?page=1", key, lang)?
+        return .Ok(page_items(p, "tv".clone(), 24u64))
+    }
+    if kind == STREAM_VIEW_ANIME {
+        let p: TmdbPage = tmdb_get<TmdbPage>("/discover/tv?with_genres=16&with_origin_country=JP&sort_by=popularity.desc&page=1&include_adult=false", key, lang)?
+        return .Ok(page_items(p, "tv".clone(), 24u64))
+    }
+    let p: TmdbPage = tmdb_get<TmdbPage>("/movie/popular?page=1", key, lang)?
+    .Ok(page_items(p, "movie".clone(), 24u64))
+}
+
+pub fn fetch_stream_search(key: str, lang: str, query: str) -> Result<Vec<StreamMedia>, str> needs { http.Client } {
+    let path = "/search/multi?query=${url_encode(query)}&include_adult=false&page=1"
+    let p: TmdbPage = tmdb_get<TmdbPage>(path, key, lang)?
+    let out: Vec<StreamMedia> = []
+    for it in p.results {
+        if it.media_type == "movie" || it.media_type == "tv" {
+            if out.len() < 30u64 { out.push(it.clone()) }
+        }
+    }
+    .Ok(out)
+}
+
+@derive(std.Json)
+struct WikiValue {
+    value: str = "",
+}
+
+@derive(std.Json)
+struct WikiBinding {
+    kp: WikiValue = WikiValue {},
+}
+
+@derive(std.Json)
+struct WikiResults {
+    bindings: Vec<WikiBinding> = [],
+}
+
+@derive(std.Json)
+struct WikiSparql {
+    results: WikiResults = WikiResults {},
+}
+
+fn only_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn wikidata_kinopoisk(prop: str, value: str) -> Result<str, str> needs { http.Client } {
+    let query = "SELECT ?kp WHERE { ?item wdt:${prop} \"${value}\" . ?item wdt:P2603 ?kp . } LIMIT 1"
+    let url = "https://query.wikidata.org/sparql?format=json&query=${url_encode(query)}"
+    let text = match http_get_text(url) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let parsed: WikiSparql = match json_decode<WikiSparql>(text) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if parsed.results.bindings.len() == 0u64 { return .Err("no Kinopoisk id") }
+    let kp = parsed.results.bindings[0u64].kp.value.clone()
+    if only_digits(kp.clone()) { .Ok(kp) } else { .Err("no Kinopoisk id") }
+}
+
+fn resolve_kinopoisk(tmdb_id: u64, imdb_id: str) -> str needs { http.Client } {
+    match wikidata_kinopoisk("P4947", "${tmdb_id}") {
+        .Ok(v) => return v,
+        .Err(_) => (),
+    }
+    if !imdb_id.is_empty() {
+        match wikidata_kinopoisk("P345", imdb_id) {
+            .Ok(v) => return v,
+            .Err(_) => (),
+        }
+    }
+    "".clone()
+}
+
+pub struct StreamDetailsResult {
+    pub details: StreamDetails = StreamDetails {},
+    pub episodes: Vec<TmdbEpisode> = [],
+}
+
+pub fn fetch_stream_details(media: StreamMedia, key: str, lang: str) -> Result<StreamDetailsResult, str> needs { http.Client } {
+    let kind = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+    let path = "/${kind}/${media.id}?append_to_response=credits,videos,recommendations,similar,external_ids"
+    let raw: StreamDetails = match tmdb_get<StreamDetails>(path, key.clone(), lang.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let d = raw
+    d.media_type = kind.clone()
+    d.id = media.id
+    if d.title.is_empty() { d.title = d.name.clone() }
+    if d.name.is_empty() { d.name = d.title.clone() }
+    // Pick the best YouTube trailer.
+    let first_yt = ""
+    for v in d.videos.results {
+        if v.site != "YouTube" { continue }
+        if v.type == "Trailer" { d.trailer_key = v.key.clone(); break }
+        if first_yt.is_empty() { first_yt = v.key.clone() }
+    }
+    if d.trailer_key.is_empty() { d.trailer_key = first_yt }
+    // Director (movies).
+    for c in d.credits.crew {
+        if c.job == "Director" { d.director = c.name.clone(); break }
+    }
+    // Recommendations fallback to similar when empty.
+    if d.recommendations.results.is_empty() && !d.similar.results.is_empty() {
+        d.recommendations = TmdbPage { results: d.similar.results.clone() }
+    }
+    d.recommendations = TmdbPage { results: page_items(d.recommendations, kind.clone(), 18u64) }
+    d.similar = TmdbPage { results: page_items(d.similar, kind.clone(), 18u64) }
+    // Collection for movies.
+    if kind == "movie" {
+        if d.belongs_to_collection is .Some(c) {
+            d.collection_id = c.id
+            d.collection_name = c.name.clone()
+            if c.id > 0u64 {
+                match tmdb_get<TmdbCollection>("/collection/${c.id}", key.clone(), lang.clone()) {
+                    .Ok(col) => {
+                        if !col.name.is_empty() { d.collection_name = col.name.clone() }
+                        d.collection_items = page_items(TmdbPage { results: col.parts }, "movie".clone(), 16u64)
+                    }
+                    .Err(_) => (),
+                }
+            }
+        }
+        d.kinopoisk_id = resolve_kinopoisk(media.id, d.external_ids.imdb_id.clone())
+    }
+    let episodes: Vec<TmdbEpisode> = []
+    if kind == "tv" {
+        match tmdb_get<TmdbSeasonDetails>("/tv/${media.id}/season/1", key.clone(), lang.clone()) {
+            .Ok(s) => episodes = s.episodes,
+            .Err(_) => (),
+        }
+    }
+    .Ok(StreamDetailsResult { details: d, episodes })
+}
+
+pub fn fetch_stream_season(tv_id: u64, season: u64, key: str, lang: str) -> Result<Vec<TmdbEpisode>, str> needs { http.Client } {
+    let s: TmdbSeasonDetails = tmdb_get<TmdbSeasonDetails>("/tv/${tv_id}/season/${season}", key, lang)?
+    .Ok(s.episodes)
+}
+
+// ---------------- worker ----------------
+
+pub enum StreamReq {
+    ValidateKey { key: str, context: u64 },
+    LoadHome { key: str, lang: str, history: Vec<StreamHistory> },
+    LoadBrowse { key: str, lang: str, kind: u64 },
+    Search { key: str, lang: str, query: str },
+    LoadDetails { key: str, lang: str, media: StreamMedia },
+    LoadSeason { key: str, lang: str, tv_id: u64, season: u64 },
+    Shutdown,
+}
+
+pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink<AppEvent>) needs { http.Client } {
+    defer std.sync.Sink.release(move evts)
+    let running = true
+    while running {
+        let req = match (try reqs.recv()) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        match move req {
+            StreamReq.Shutdown => break,
+            StreamReq.ValidateKey { key, context } => {
+                match validate_tmdb_key(key.clone()) {
+                    .Ok(_) => { let _ = evts.send(AppEvent.StreamKeyChecked { context, ok: true, key, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.StreamKeyChecked { context, ok: false, key, error }) }
+                }
+            }
+            StreamReq.LoadHome { key, lang, history } => {
+                match fetch_stream_home(key.clone(), lang.clone(), history) {
+                    .Ok(d) => {
+                        let _ = evts.send(AppEvent.StreamHomeLoaded {
+                            ok: true,
+                            trending_movies: d.trending_movies,
+                            trending_tv: d.trending_tv,
+                            top_rated: d.top_rated,
+                            recommended: d.recommended,
+                            error: "".clone(),
+                        })
+                    }
+                    .Err(error) => {
+                        let _ = evts.send(AppEvent.StreamHomeLoaded {
+                            ok: false, trending_movies: [], trending_tv: [], top_rated: [], recommended: [], error,
+                        })
+                    }
+                }
+            }
+            StreamReq.LoadBrowse { key, lang, kind } => {
+                match fetch_stream_browse(key.clone(), lang.clone(), kind) {
+                    .Ok(items) => { let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: true, kind, items, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: false, kind, items: [], error }) }
+                }
+            }
+            StreamReq.Search { key, lang, query } => {
+                match fetch_stream_search(key.clone(), lang.clone(), query.clone()) {
+                    .Ok(items) => { let _ = evts.send(AppEvent.StreamSearchDone { ok: true, query, items, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.StreamSearchDone { ok: false, query, items: [], error }) }
+                }
+            }
+            StreamReq.LoadDetails { key, lang, media } => {
+                match fetch_stream_details(media.clone(), key.clone(), lang.clone()) {
+                    .Ok(res) => {
+                        let _ = evts.send(AppEvent.StreamDetailsLoaded {
+                            ok: true, media, details: res.details, episodes: res.episodes, error: "".clone(),
+                        })
+                    }
+                    .Err(error) => {
+                        let _ = evts.send(AppEvent.StreamDetailsLoaded {
+                            ok: false, media, details: StreamDetails {}, episodes: [], error,
+                        })
+                    }
+                }
+            }
+            StreamReq.LoadSeason { key, lang, tv_id, season } => {
+                match fetch_stream_season(tv_id, season, key.clone(), lang.clone()) {
+                    .Ok(episodes) => { let _ = evts.send(AppEvent.StreamSeasonLoaded { ok: true, tv_id, season, episodes, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.StreamSeasonLoaded { ok: false, tv_id, season, episodes: [], error }) }
+                }
+            }
+        }
+    }
+}
+
+test "stream source URLs match StreamBERT" {
+    assert build_stream_url("vidsrc".clone(), "movie".clone(), 550u64, 0u64, 0u64, "".clone(), "".clone(), "Fight Club".clone()) == "https://vsembed.su/embed/movie/550?autoplay=1"
+    assert build_stream_url("vidsrc".clone(), "tv".clone(), 1396u64, 1u64, 2u64, "".clone(), "".clone(), "Breaking Bad".clone()) == "https://vsembed.su/embed/tv/1396/1/2?autoplay=1"
+    assert build_stream_url("devideosrc".clone(), "movie".clone(), 550u64, 0u64, 0u64, "tt0137523".clone(), "".clone(), "Fight Club".clone()) == "https://devideosrc.co/custom/movie/tt0137523?autoplay=1&muted=0"
+    assert build_stream_url("kinohub".clone(), "movie".clone(), 550u64, 0u64, 0u64, "".clone(), "406".clone(), "Fight Club".clone()) == "https://on.kinohub.vip/movie/406"
+    assert build_stream_url("kinohub".clone(), "tv".clone(), 1396u64, 1u64, 1u64, "".clone(), "406".clone(), "Breaking Bad".clone()) == ""
+    assert build_stream_url("hianime".clone(), "tv".clone(), 1u64, 1u64, 1u64, "".clone(), "".clone(), "One Piece".clone()).contains("hianime.at/search?keyword=One%20Piece")
+}
+
+test "stream library helpers toggle watchlist and history" {
+    let data = StreamData {}
+    let movie = StreamMedia { id: 550u64, media_type: "movie".clone(), title: "Fight Club".clone() }
+    assert stream_toggle_watchlist(mut data, movie.clone())
+    assert stream_in_watchlist(data.clone(), "movie".clone(), 550u64) is .Some(_)
+    assert !stream_toggle_watchlist(mut data, movie.clone())
+    assert stream_in_watchlist(data.clone(), "movie".clone(), 550u64) is .None
+    let key = stream_history_add(mut data, movie.clone(), 0u64, 0u64, "".clone(), 100u64)
+    assert key == "movie_550" && data.history.len() == 1u64
+    stream_history_add(mut data, movie.clone(), 0u64, 0u64, "".clone(), 200u64)
+    assert data.history.len() == 1u64 && data.history[0u64].watched_at == 200u64
+    assert stream_toggle_watched(mut data, key.clone())
+    assert stream_is_watched(data.clone(), key.clone())
+    assert !stream_toggle_watched(mut data, key.clone())
+    assert !stream_is_watched(data.clone(), key)
+}
+
+test "stream media metadata parsing" {
+    let m: StreamMedia = std.json.decode<StreamMedia>("{\"id\":550,\"title\":\"Fight Club\",\"release_date\":\"1999-10-15\",\"vote_average\":8.4,\"genre_ids\":[18,53]}") ?? StreamMedia {}
+    assert m.id == 550u64 && media_title(m.clone()) == "Fight Club"
+    assert media_year(m.clone()) == "1999" && format_score(m.vote_average) == "8.4"
+    assert format_runtime(139u64) == "2h 19m" && format_runtime(45u64) == "45m"
+    assert watch_key("tv".clone(), 1396u64, 1u64, 2u64) == "tv_1396_s1e2"
+}

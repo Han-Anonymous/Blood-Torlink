@@ -378,8 +378,76 @@ priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, nav: u64, selected: 
     }
 }
 
+fn workspace_tab(mut v: ui.View<Msg>, key: str, label: str, symbol: str, target: u64, active: bool) {
+    let st = if active {
+        v.style(ui.Style {
+            bg: .Some(c_selected()),
+            hover_bg: .Some(c_selected()),
+            border_w: 1.0,
+            border: .Some(c_accent().scale_alpha(0.55)),
+            radius: 9.0,
+            pad: ui.Insets.xy(6.0, 5.0),
+            animate: true,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(c_card()),
+            hover_bg: .Some(c_card_hover()),
+            border_w: 1.0,
+            border: .Some(c_border()),
+            radius: 9.0,
+            pad: ui.Insets.xy(6.0, 5.0),
+            animate: true,
+        })
+    }
+    let fg = if active { c_accent2() } else { c_muted() }
+    v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, gap: 5.0, style: st }) { mut v =>
+        v.on_click(Msg.SetWorkspace(target))
+        v.system_symbol("ic", symbol, 15.0, 12.0, 1u8, ui.IconTint.Color { color: fg })
+        v.text("t", label, ts(mut v, 11.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if active { c_text() } else { c_muted() }))
+    }
+}
+
+priv fn stream_nav_item(mut v: ui.View<Msg>, key: str, label: str, symbol: str, view: u64, selected: bool, badge: u64) {
+    let st = if selected {
+        v.style(ui.Style {
+            bg: .Some(c_selected()),
+            hover_bg: .Some(c_selected()),
+            pressed_bg: .Some(c_selected()),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 7.0),
+            animate: true,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .None,
+            hover_bg: .Some(c_card()),
+            pressed_bg: .Some(c_card_hover()),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 7.0),
+            animate: true,
+        })
+    }
+    let ic_c = if selected { c_accent2() } else { c_faint() }
+    let lbl_c = if selected { c_text() } else { c_muted() }
+    let lbl_face = if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let bdg_st = ts(mut v, 10.5, ui.FACE_SEMIBOLD, c_accent2())
+    let bdg_box = v.style(ui.Style { bg: .Some(c_accent().scale_alpha(0.18)), radius: 8.0, pad: ui.Insets.xy(6.0, 1.0) })
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(Msg.PickStreamView(view))
+        v.system_symbol("nav_ic", symbol, 18.0, 15.0, 1u8, ui.IconTint.Color { color: ic_c })
+        v.text("label", label, ts(mut v, 13.5, lbl_face, lbl_c))
+        v.space()
+        if badge > 0u64 {
+            v.row("badge_box", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: bdg_box }) { mut v =>
+                v.text("badge", "${badge}", bdg_st)
+            }
+        }
+    }
+}
+
 fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { bg: .Some(c_sidebar()), pad: ui.Insets.xy(12.0, 16.0) })
+    let root = v.style(ui.Style { bg: .Some(c_sidebar()), pad: ui.Insets.xy(12.0, 12.0) })
     let mark_box = v.style(ui.Style { bg: .Some(c_accent()), radius: 11.0 })
     let t_st = ts(mut v, 22.0, ui.FACE_BOLD, c_on_accent())
     let brand_st = ts(mut v, 20.0, ui.FACE_SEMIBOLD, c_text())
@@ -396,17 +464,36 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                 v.text("sub", "DESKTOP · BLOOD", sub_st)
             }
         }
-        v.spacer("sp1", .Fill, .Fixed { pt: 14.0 })
-        v.text("browse_lbl", "BROWSE", section_st)
-        nav_item(mut v, "nav_all", "All torrents", CAT_ALL, s.screen == CAT_ALL, 0u64, false)
-        nav_item(mut v, "nav_games", "Games", CAT_GAMES, s.screen == CAT_GAMES, 0u64, false)
-        nav_item(mut v, "nav_movies", "Movies", CAT_MOVIES, s.screen == CAT_MOVIES, 0u64, false)
-        nav_item(mut v, "nav_tv", "TV shows", CAT_TV, s.screen == CAT_TV, 0u64, false)
-        nav_item(mut v, "nav_anime", "Anime", CAT_ANIME, s.screen == CAT_ANIME, 0u64, false)
-        v.spacer("sp2", .Fill, .Fixed { pt: 10.0 })
-        v.text("library_lbl", "LIBRARY", section_st)
-        nav_item(mut v, "nav_dl", "Downloads", CAT_DOWNLOADS, s.screen == CAT_DOWNLOADS, active_download_count(s), false)
-        nav_item(mut v, "nav_seed", "Seeding", CAT_SEEDING, s.screen == CAT_SEEDING, active_seed_count(s), false)
+        v.spacer("sp_ws", .Fill, .Fixed { pt: 5.0 })
+        v.row("ws_toggle", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            workspace_tab(mut v, "ws_torrents", "Torrents", "arrow.down.circle", 0u64, s.workspace == 0u64)
+            workspace_tab(mut v, "ws_stream", "Stream", "play.circle", 1u64, s.workspace == 1u64)
+        }
+        v.spacer("sp1", .Fill, .Fixed { pt: 6.0 })
+        if s.workspace == 0u64 {
+            v.text("browse_lbl", "BROWSE", section_st)
+            nav_item(mut v, "nav_all", "All torrents", CAT_ALL, s.screen == CAT_ALL, 0u64, false)
+            nav_item(mut v, "nav_games", "Games", CAT_GAMES, s.screen == CAT_GAMES, 0u64, false)
+            nav_item(mut v, "nav_movies", "Movies", CAT_MOVIES, s.screen == CAT_MOVIES, 0u64, false)
+            nav_item(mut v, "nav_tv", "TV shows", CAT_TV, s.screen == CAT_TV, 0u64, false)
+            nav_item(mut v, "nav_anime", "Anime", CAT_ANIME, s.screen == CAT_ANIME, 0u64, false)
+            v.spacer("sp2", .Fill, .Fixed { pt: 8.0 })
+            v.text("library_lbl", "LIBRARY", section_st)
+            nav_item(mut v, "nav_dl", "Downloads", CAT_DOWNLOADS, s.screen == CAT_DOWNLOADS, active_download_count(s), false)
+            nav_item(mut v, "nav_seed", "Seeding", CAT_SEEDING, s.screen == CAT_SEEDING, active_seed_count(s), false)
+        } else {
+            v.text("browse_lbl", "STREAM", section_st)
+            let in_stream = s.screen == CAT_STREAM
+            stream_nav_item(mut v, "nav_discover", "Discover", "sparkles", STREAM_VIEW_HOME, in_stream && s.stream_view == STREAM_VIEW_HOME, 0u64)
+            stream_nav_item(mut v, "nav_str_movies", "Movies", "video.fill", STREAM_VIEW_MOVIES, in_stream && s.stream_view == STREAM_VIEW_MOVIES, 0u64)
+            stream_nav_item(mut v, "nav_str_tv", "TV shows", "display", STREAM_VIEW_TV, in_stream && s.stream_view == STREAM_VIEW_TV, 0u64)
+            stream_nav_item(mut v, "nav_str_anime", "Anime", "star.fill", STREAM_VIEW_ANIME, in_stream && s.stream_view == STREAM_VIEW_ANIME, 0u64)
+            v.spacer("sp2", .Fill, .Fixed { pt: 6.0 })
+            v.text("library_lbl", "LIBRARY", section_st)
+            stream_nav_item(mut v, "nav_str_lib", "My Library", "clock.arrow.circlepath", STREAM_VIEW_LIBRARY, in_stream && s.stream_view == STREAM_VIEW_LIBRARY, 0u64)
+            nav_item(mut v, "nav_dl", "Downloads", CAT_DOWNLOADS, s.screen == CAT_DOWNLOADS, active_download_count(s), false)
+            nav_item(mut v, "nav_seed", "Seeding", CAT_SEEDING, s.screen == CAT_SEEDING, active_seed_count(s), false)
+        }
         v.space()
         v.rect("divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
         nav_item(mut v, "nav_settings", "Settings", CAT_SETTINGS, s.screen == CAT_SETTINGS, 0u64, s.update_available)
@@ -439,14 +526,27 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
 
 fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.xy(20.0, 12.0) })
-    v.col("topbar_outer", ui.Box { h: .Hug, style: bar, gap: 10.0 }) { mut v =>
-        v.row("search_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-            let field_st = field_style(mut v)
-            let spec = ui.FieldSpec { h: .Fixed { pt: 42.0 }, style: field_st, font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)) }
-            v.field("search_q", "Search torrents, or paste a magnet link / info hash", s.query.clone(), spec, |move text| Msg.QueryChanged(text))
-            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SearchSubmit)
-            action_button(mut v, "search_btn", "magnifyingglass", "Search", .Fixed { pt: 108.0 }, 42.0, 0u64, .SearchSubmit)
-            action_button(mut v, "clear_btn", "arrow.clockwise", "Latest", .Fixed { pt: 86.0 }, 42.0, 1u64, .BrowseLatest)
+    if s.workspace == 1u64 {
+        v.col("topbar_outer", ui.Box { h: .Hug, style: bar, gap: 10.0 }) { mut v =>
+            v.row("search_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                let field_st = field_style(mut v)
+                let spec = ui.FieldSpec { h: .Fixed { pt: 42.0 }, style: field_st, font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)) }
+                v.field("stream_q", "Search movies, TV shows and anime on TMDB", s.stream_query.clone(), spec, |move text| Msg.StreamQueryChanged(text))
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .StreamSearchSubmit)
+                action_button(mut v, "stream_search_btn", "magnifyingglass", "Search", .Fixed { pt: 108.0 }, 42.0, 0u64, .StreamSearchSubmit)
+                action_button(mut v, "stream_home_btn", "sparkles", "Discover", .Fixed { pt: 104.0 }, 42.0, 1u64, .PickStreamView(STREAM_VIEW_HOME))
+            }
+        }
+    } else {
+        v.col("topbar_outer", ui.Box { h: .Hug, style: bar, gap: 10.0 }) { mut v =>
+            v.row("search_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                let field_st = field_style(mut v)
+                let spec = ui.FieldSpec { h: .Fixed { pt: 42.0 }, style: field_st, font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)) }
+                v.field("search_q", "Search torrents, or paste a magnet link / info hash", s.query.clone(), spec, |move text| Msg.QueryChanged(text))
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SearchSubmit)
+                action_button(mut v, "search_btn", "magnifyingglass", "Search", .Fixed { pt: 108.0 }, 42.0, 0u64, .SearchSubmit)
+                action_button(mut v, "clear_btn", "arrow.clockwise", "Latest", .Fixed { pt: 86.0 }, 42.0, 1u64, .BrowseLatest)
+            }
         }
     }
 }
@@ -1210,6 +1310,8 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
         v.scroll("set_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
             // Updates
             draw_update_card(s, mut v)
+            // Streaming (StreamBERT)
+            draw_stream_settings_card(s, mut v)
             // Download folder
             v.col("card_folder", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
                 card_header(mut v, "cf_head", "folder", "Download folder", "New downloads are saved here. Subfolders are created automatically for multi-file torrents.")
@@ -1344,6 +1446,8 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                     draw_downloads(s, mut v)
                 } else if s.screen == CAT_SEEDING {
                     draw_seeding(s, mut v)
+                } else if s.screen == CAT_STREAM {
+                    draw_stream_app(s, mut v)
                 } else {
                     draw_settings(s, mut v)
                 }

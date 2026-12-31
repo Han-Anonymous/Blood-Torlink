@@ -17,9 +17,21 @@ aria2 runs as a separate process and is invoked over its documented JSON-RPC int
 
 Torlink Desktop is an independent native desktop port inspired by the original terminal app; it reuses its product design, curated source list, naming, colour palette and result-ranking rules, and embeds no code from the original TypeScript project.
 
+## StreamBERT
+
+- Project: https://github.com/truelockmc/streambert
+- Author: truelockmc
+- License: GNU General Public License v3.0 (GPL-3.0)
+
+The optional Stream workspace is a native Blood reimplementation of StreamBERT's streaming discovery features: the TMDB metadata flow, stream-source URL table (VidSrc, Vidfast, Vidlove, Aether, Vidrift, Vidnest, DeVideoSrc, Frembed, KinoHub, HiAnime), watchlist/history model and settings layout are adapted from StreamBERT. No Electron/JavaScript code is bundled or executed. Provider names and third-party services belong to their respective owners; stream URLs are built at runtime and opened in the user's browser.
+
+## TMDB, AniList, Wikidata and stream providers
+
+The Stream workspace uses the public TMDB API with a user-supplied API key, poster/backdrop images from image.tmdb.org, and Wikidata SPARQL (for KinoHub's Kinopoisk ID lookup). Stream playback URLs point to third-party providers and open in the user's default browser. Torlink Desktop does not host or proxy any media and is not affiliated with TMDB or any provider.
+
 ## Blood
 
 - Project: https://github.com/anomalyco/blood
 - License: MIT
 
-Built with Blood 0.0.27 (`pkg/ui`, `pkg/ui.app`, `pkg/ui.desktop`, `pkg/http`, `pkg/tls`). The 0.0.27 release notes mark Blood's crypto/TLS packages as early pre-alpha and unaudited.
+Built with Blood 0.0.27 (`pkg/ui`, `pkg/ui.app`, `pkg/ui.desktop`, `pkg/http`, `pkg/tls`, `pkg/image`). The 0.0.27 release notes mark Blood's crypto/TLS packages as early pre-alpha and unaudited.

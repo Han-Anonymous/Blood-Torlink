@@ -54,6 +54,35 @@ pub enum Msg {
     RestartForUpdate,
     OpenUpdatePage,
     DismissNotice,
+    SetWorkspace(u64),
+    PickStreamView(u64),
+    StreamQueryChanged(str),
+    StreamSearchSubmit,
+    StreamSearchRecent(str),
+    StreamOpenDetails(StreamMedia),
+    StreamBack,
+    StreamPickSeason(u64),
+    StreamPickSource(str),
+    StreamWatch { season: u64, episode: u64 },
+    StreamCopyLink { season: u64, episode: u64 },
+    StreamOpenTrailer,
+    StreamToggleWatchlist,
+    StreamToggleWatched { season: u64, episode: u64 },
+    StreamFindTorrents,
+    StreamRefreshHome,
+    StreamRetryBrowse,
+    StreamRetryDetails,
+    StreamSetupKeyChanged(str),
+    StreamSaveSetupKey,
+    StreamSettingsKeyChanged(str),
+    StreamSaveSettingsKey,
+    StreamClearSettingsKey,
+    CycleStreamLang,
+    CycleStreamSource,
+    StreamRemoveHistory(u64),
+    StreamRemoveWatchlist(u64),
+    StreamClearHistory,
+    OpenTmdbKeyPage,
 }
 
 pub struct ThumbEntry {
@@ -64,6 +93,19 @@ pub struct ThumbEntry {
 
 pub struct ThumbUpload {
     pub id: str,
+    pub w: u64 = 0u64,
+    pub h: u64 = 0u64,
+    pub pixels: Vec<u8> = [],
+}
+
+pub struct StreamImageEntry {
+    pub key: str,
+    pub state: u64 = 1u64, // 1 fetching/uploading, 2 ready, 3 unavailable
+    pub image: ui.ImageId = ui.ImageId.none(),
+}
+
+pub struct StreamImageUpload {
+    pub key: str,
     pub w: u64 = 0u64,
     pub h: u64 = 0u64,
     pub pixels: Vec<u8> = [],
@@ -121,6 +163,69 @@ pub struct AppState {
     pub update_download_error: str = "",
     pub update_download_attempts: u64 = 0u64,
     pub update_restart_requested: bool = false,
+    // StreamBERT-style streaming workspace.
+    pub workspace: u64 = 0u64,
+    pub stream_data: StreamData = StreamData {},
+    pub stream_view: u64 = STREAM_VIEW_HOME,
+    pub stream_return_view: u64 = STREAM_VIEW_HOME,
+    pub stream_query: str = "",
+    pub stream_submitted: str = "",
+    pub stream_loading: bool = false,
+    pub stream_error: str = "",
+    pub stream_home_loaded: bool = false,
+    pub stream_home_pending: bool = false,
+    pub stream_trending_movies: Vec<StreamMedia> = [],
+    pub stream_trending_tv: Vec<StreamMedia> = [],
+    pub stream_top_rated: Vec<StreamMedia> = [],
+    pub stream_recommended: Vec<StreamMedia> = [],
+    pub stream_browse: Vec<StreamMedia> = [],
+    pub stream_browse_kind: u64 = 0u64,
+    pub stream_searching: bool = false,
+    pub stream_search_done: bool = false,
+    pub stream_search_error: str = "",
+    pub stream_results: Vec<StreamMedia> = [],
+    pub stream_selected: StreamMedia = StreamMedia {},
+    pub stream_details: StreamDetails = StreamDetails {},
+    pub stream_details_loading: bool = false,
+    pub stream_details_error: str = "",
+    pub stream_details_ok: bool = false,
+    pub stream_season: u64 = 1u64,
+    pub stream_season_loading: bool = false,
+    pub stream_episodes: Vec<TmdbEpisode> = [],
+    pub stream_episode_error: str = "",
+    pub stream_play_error: str = "",
+    pub stream_setup_key: str = "",
+    pub stream_setup_error: str = "",
+    pub stream_setup_checking: bool = false,
+    pub stream_settings_key: str = "",
+    pub stream_settings_msg: str = "",
+    pub stream_settings_ok: bool = false,
+    pub stream_settings_checking: bool = false,
+    pub stream_imgs: Vec<StreamImageEntry> = [],
+    pub stream_img_uploads: Vec<StreamImageUpload> = [],
+    pub retired_stream_imgs: Vec<ui.ImageId> = [],
+}
+
+pub fn find_stream_img_index(s: AppState, key: str) -> Option<u64> {
+    for i in 0..s.stream_imgs.len() {
+        if s.stream_imgs[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn stream_img(s: AppState, key: str) -> Option<ui.ImageId> {
+    for t in s.stream_imgs {
+        if t.key == key && t.state == 2u64 { return .Some(t.image) }
+    }
+    .None
+}
+
+pub fn reset_stream_images(mut s: AppState) {
+    for t in s.stream_imgs {
+        if t.state == 2u64 && !t.image.is_none() { s.retired_stream_imgs.push(t.image) }
+    }
+    s.stream_imgs = []
+    s.stream_img_uploads = []
 }
 
 pub fn find_thumb_index(s: AppState, id: str) -> Option<u64> {
@@ -180,6 +285,7 @@ pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
     for i in 0..total_sources {
         progress.push(SourceProgress { idx: i, state: 0u64, count: 0u64, message: "".clone() })
     }
+    let sdata = load_stream_data()
     let state = AppState {
         sources,
         progress,
@@ -190,6 +296,8 @@ pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs } {
         settings_trackers: join_trackers(cfg.trackers.clone()),
         config: cfg,
         cfg_path: config_path(),
+        stream_settings_key: sdata.api_key.clone(),
+        stream_data: sdata,
     }
     state
 }

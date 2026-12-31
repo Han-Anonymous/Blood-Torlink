@@ -108,6 +108,26 @@ pub enum AppEvent {
     ThumbReady { generation: u64, id: str, ok: bool, w: u32, h: u32, pixels: Vec<u8> },
     UpdateChecked { manual: bool, ok: bool, release: UpdateRelease, error: str },
     UpdateDownloaded { version: str, ok: bool, bytes: Vec<u8>, error: str },
+    ImageReady { key: str, ok: bool, w: u32, h: u32, pixels: Vec<u8> },
+    StreamKeyChecked { context: u64, ok: bool, key: str, error: str },
+    StreamHomeLoaded {
+        ok: bool,
+        trending_movies: Vec<StreamMedia>,
+        trending_tv: Vec<StreamMedia>,
+        top_rated: Vec<StreamMedia>,
+        recommended: Vec<StreamMedia>,
+        error: str,
+    },
+    StreamBrowseLoaded { ok: bool, kind: u64, items: Vec<StreamMedia>, error: str },
+    StreamSearchDone { ok: bool, query: str, items: Vec<StreamMedia>, error: str },
+    StreamDetailsLoaded {
+        ok: bool,
+        media: StreamMedia,
+        details: StreamDetails,
+        episodes: Vec<TmdbEpisode>,
+        error: str,
+    },
+    StreamSeasonLoaded { ok: bool, tv_id: u64, season: u64, episodes: Vec<TmdbEpisode>, error: str },
 }
 
 // ---------------- aria2 JSON-RPC ----------------

@@ -38,6 +38,19 @@ The executable is linked as a Windows GUI-subsystem app (`/SUBSYSTEM:WINDOWS`) a
 - Category tabs (All, Games, Movies, TV shows, Anime), sort cycling, "Hide dead", refresh, and a detail pane with poster, size, swarm health, age, file count, info hash and source link.
 - Empty search opens the curated library. Pasting a magnet link or a bare 40-char info hash into the search box queues it directly.
 
+**Stream workspace (StreamBERT features)**
+
+![Stream workspace screenshot](docs/stream.png)
+
+- Use the **Torrents / Stream** switch at the top of the sidebar to enter the native streaming workspace. The top search bar switches to TMDB multi-search (movies, TV shows and anime) with recent searches stored locally.
+- **TMDB setup:** first launch shows a Connect TMDB page; the same key can be managed in **Settings → Streaming (StreamBERT)**. Both the long API Read Access Token (`eyJ...`) and the 32-character v3 API key work. The key is validated against TMDB and stored only in `%LOCALAPPDATA%\torlink\data\stream.json` on this PC. Metadata language (`en-US`, `de-DE`, `es-ES`, `fr-FR`, `it-IT`, `pt-BR`, `ja-JP`) and the default stream source are also configurable there, alongside a link to get a free TMDB key.
+- **Discover:** hero title (backdrop, rating, year, overview), Trending Movies, Trending TV Shows, Top Rated and Recommended For You (built from your watch history), with poster thumbnails loaded off the UI thread and cached in memory.
+- **Browse:** Movies, TV Shows and Anime categories from TMDB, with responsive poster cards showing rating, year and media type.
+- **Details:** poster/backdrop, rating, year, runtime/status, genres, tagline, overview, top cast with photos, director, YouTube trailer button, movie collection, recommendations, more-like-this, and TV season/episode browsing. Actions: Watch now (per episode on TV), Trailer, Add/remove watchlist, Mark watched, Copy link (copies the resolved provider URL), and **Find torrents** (switches to Torrents and searches the title/year there).
+- **Stream sources:** the StreamBERT provider table is rebuilt in Blood — VidSrc, Vidfast, Vidlove, Aether, Vidrift (default), Vidnest, DeVideoSrc (resolves the IMDb ID through TMDB external IDs), Frembed, KinoHub (resolves the Kinopoisk ID through Wikidata; movies only) and HiAnime (opens HiAnime for the title). Pick a source per title; pressing Watch opens the provider embed in your default browser and records it in your library.
+- **My Library:** Continue Watching & History (title, SxxEyy + episode name, timestamp, watched state, open/remove), Watchlist grid, per-episode / movie watched toggles, and Clear history. Everything persists in `stream.json`.
+- **Torrent downloads remain available:** the Stream workspace keeps Downloads/Seeding in the sidebar; Find torrents bridges any TMDB title to Torlink's aria2-backed download queue.
+
 **Downloads**
 - Real BitTorrent downloads via the bundled `aria2c` engine, supervised by a native Blood worker thread (local RPC on `127.0.0.1:16800` with a local secret).
 - Active list with progress bar, size, speed, peer count, ETA, pause/resume, retry, remove, and “Open folder”.
@@ -67,6 +80,8 @@ The executable is linked as a Windows GUI-subsystem app (`/SUBSYSTEM:WINDOWS`) a
 
 - **Bittorrented** currently answers `HTTP 401` from its API without credentials; the app reports it as offline while the other seven sources work. The source is kept so it starts working again if the upstream API reopens.
 - **Poster lookups** are best-effort and use public endpoints (YTS cover images, Wikipedia page summaries/search for films, TVmaze for shows). Up to 20 visible results per search get artwork, with the selected row prioritised; ambiguous or missing titles, games and anime quietly keep their source-icon tile.
+- **Stream workspace vs StreamBERT:** StreamBERT is an Electron app with an embedded Chromium webview and HLS.js player. This Blood port keeps the native Direct3D 12 UI and therefore has no embedded browser: provider embeds and trailers open in your default browser. Watch history records each Watch click and lets you mark movies/episodes watched manually; automatic playback-progress tracking, subtitle overlay/download (SubDL/Wyzie), HiAnime direct episode scraping, HLS stream downloads (`vid-dl-cli`/ffmpeg), AniList metadata (anime browse uses TMDB animation + JP), age-rating filtering, theme editing, Discord RPC, gamepad navigation and backup/restore are not included. HLS-style downloads are replaced by Torlink's aria2 torrent downloads via **Find torrents**.
+- **Streaming providers & TMDB:** metadata comes from TMDB (free key required); images load from image.tmdb.org; Kinopoisk IDs come from Wikidata. The TMDB key is stored locally in plain text in `stream.json` (never in the repository). Provider availability varies by region and time; if one source fails to play, pick another or use Find torrents.
 - **Updates** use the unauthenticated GitHub REST API (`/repos/Han-Anonymous/Blood-Torlink/releases/latest`), which is rate-limited by GitHub per IP address (60 requests/hour). Automatic checks are silent when offline and retry once; a manual check shows the failure in Settings. Self-replace requires write access to the folder containing `torlink.exe` (fine for the portable/user-folder install; a protected `Program Files` install would need elevation, in which case the old version is kept and an `update-error.log` is left in the updates staging folder). If a release has no standalone `.exe` asset, the card falls back to **Release page**.
 - **BitTorrent engine:** Blood’s standard library has no BitTorrent stack, so the UI/search/persistence/orchestration are native Blood while the transfer protocol itself runs in bundled [aria2 1.37.0](https://github.com/aria2/aria2) (GPLv2, see `tools/aria2c-COPYING.txt`). This is the one non-Blood component; it is a separate process and can be swapped by implementing the same small RPC worker.
 - Seeding is active only while the app is running. Auto-resume of seeding on launch is intentionally opt-in per item (press Resume).
@@ -117,7 +132,9 @@ Apps on the previous release (v0.2.1+) download the new exe in the background an
 | `app.blood` | App state, event application, net worker (concurrent source fetches), local config helpers |
 | `engine.blood` | aria2 process supervision, JSON-RPC client, transfer polling, seed/download actions |
 | `sources.blood` | HTTP fetching, JSON/RSS parsing and per-source logic for all built-in indexers + custom feeds |
-| `thumb.blood` | Release-title parsing, poster lookup (YTS / Wikipedia / TVmaze), image decode/resize and background thumbnail worker |
+| `thumb.blood` | Release-title parsing, poster lookup (YTS / Wikipedia / TVmaze), generic TMDB image decode/resize and background image/thumbnail worker |
+| `stream.blood` | StreamBERT-style TMDB client, stream-source URL table, Wikidata Kinopoisk lookup, stream library persistence and background worker |
+| `ui_stream.blood` | Stream workspace UI: TMDB setup, Discover, Movies/TV/Anime browse, search, details/cast/episodes/sources, My Library and Settings streaming card |
 | `update.blood` | App version, GitHub Releases checker, semantic-version comparison, background exe download/PE validation and `--apply-update` helper mode |
 | `model.blood` | Data types, magnet/infohash helpers, formatting, filtering/sorting, dedupe, pure unit tests |
 | `storage.blood` | `config.json`, `downloads.json`, `history.json` load/save and torlink-compatible config parsing |
@@ -130,6 +147,7 @@ Apps on the previous release (v0.2.1+) download the new exe in the background an
 ## Credits
 
 - Original [torlink](https://github.com/baairon/torlink) by bairon (MIT): product design, curated sources, ranking/dedupe rules, TUI behaviour and terminology.
+- [StreamBERT](https://github.com/truelockmc/streambert) by truelockmc (GPL-3.0): streaming workspace feature design, TMDB metadata flow, stream-source URL table and library/watchlist model, reimplemented in Blood. See `THIRD-PARTY.md`.
 - [Blood](https://github.com/anomalyco/blood) language, compiler, `pkg/ui`, `pkg/http`, `pkg/tls`, `pkg/image` (Blood 0.0.27).
 - Poster art is fetched at runtime from YTS cover images, Wikipedia and TVmaze; all trademarks and artwork belong to their respective owners.
 - [aria2](https://github.com/aria2/aria2) 1.37.0 (GPLv2) — bundled download engine.

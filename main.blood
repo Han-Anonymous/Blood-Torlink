@@ -404,6 +404,49 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 set_notice(mut s, "Auto-subtitles: ${truncate(why, 70u64)}", 2u64)
             }
         }
+        AppEvent.AiTaskDone { kind, ok, text: _, error } => {
+            s.ai_busy = false
+            s.ai_testing = false
+            s.ai_status_ok = ok
+            if kind == AI_KIND_TEST {
+                if ok {
+                    s.ai_status = "Subscription connected - AI is ready.".clone()
+                    set_notice(mut s, "AI subscription connected - Torlink AI is ready.", 1u64)
+                } else {
+                    s.ai_status = truncate(error.clone(), 160u64)
+                    set_notice(mut s, "AI connection failed: ${truncate(error, 70u64)}", 3u64)
+                }
+            } else if kind == AI_KIND_DAILY {
+                s.ai_daily_tick = s.ticks
+                if ok {
+                    s.ai_suggestions = ai_load_suggestions()
+                    s.ai_status = "Daily AI picks updated: ${s.ai_suggestions.len()} suggestions.".clone()
+                    set_notice(mut s, "AI daily picks updated (${s.ai_suggestions.len()} suggestions).", 1u64)
+                } else {
+                    s.ai_status = truncate(error.clone(), 160u64)
+                    set_notice(mut s, "AI daily picks failed: ${truncate(error, 70u64)}", 3u64)
+                }
+            } else if kind == AI_KIND_METADATA {
+                if ok {
+                    s.local_items = load_local_library()
+                    s.local_loaded = true
+                    s.local_scan_dirty = true
+                    s.ai_status = "AI metadata pass complete - missing fields filled.".clone()
+                    set_notice(mut s, "AI metadata pass complete - Local Library reloaded.", 1u64)
+                } else {
+                    s.ai_status = truncate(error.clone(), 160u64)
+                    set_notice(mut s, "AI metadata pass failed: ${truncate(error, 70u64)}", 3u64)
+                }
+            } else if kind == AI_KIND_ORGANIZE {
+                if ok {
+                    s.ai_status = "AI organize plan saved to ai-organize-plan.tsv.".clone()
+                    set_notice(mut s, "AI organize plan saved to the Torlink data folder.", 1u64)
+                } else {
+                    s.ai_status = truncate(error.clone(), 160u64)
+                    set_notice(mut s, "AI organize plan failed: ${truncate(error, 70u64)}", 3u64)
+                }
+            }
+        }
         AppEvent.StreamKeyChecked { context, ok, key, error } => {
             if context == 0u64 {
                 s.stream_setup_checking = false
@@ -1339,6 +1382,20 @@ fn ai_control_poll(mut s: AppState, eng_sink: std.sync.Sink<EngineReq>) needs { 
         } else if cmd == "set_lang" && f.len() >= 2u64 {
             s.stream_data.lang = f[1u64].clone()
             let _ = save_stream_data(s.stream_data.clone())
+        } else if cmd == "set_ai_provider" && f.len() >= 2u64 {
+            s.config.ai_provider = if f[1u64] == "-" { "".clone() } else { f[1u64].clone() }
+            let _ = save_config(s.config.clone())
+        } else if cmd == "set_ai_model" && f.len() >= 2u64 {
+            s.config.ai_model = if f[1u64] == "-" { "".clone() } else { f[1u64].clone() }
+            s.ai_model_input = s.config.ai_model.clone()
+            let _ = save_config(s.config.clone())
+        } else if cmd == "set_ai_hermes" && f.len() >= 2u64 {
+            s.config.ai_hermes_provider = if f[1u64] == "-" { "".clone() } else { f[1u64].clone() }
+            s.ai_hermes_input = s.config.ai_hermes_provider.clone()
+            let _ = save_config(s.config.clone())
+        } else if cmd == "set_ai_daily" && f.len() >= 2u64 {
+            s.config.ai_daily_suggestions = f[1u64] == "1"
+            let _ = save_config(s.config.clone())
         }
     }
 }
@@ -1352,14 +1409,24 @@ fn handle_msg(
     thumb_sink: std.sync.Sink<ThumbReq>,
     upd_sink: std.sync.Sink<UpdateReq>,
     stream_sink: std.sync.Sink<StreamReq>,
+    ai_sink: std.sync.Sink<AiReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, AppSys, ServeSys, SecretSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, AppSys, ServeSys, SecretSys, AiSys } {
     match move msg {
         Msg.Tick => {
             s.ticks += 1u64
             s.now_secs = now_secs_now()
             drain_events(mut s, evt_ch)
             ai_control_poll(mut s, eng_sink)
+            if !s.ai_busy && !s.config.ai_provider.trim().is_empty() && s.config.ai_daily_suggestions
+                && (s.ai_daily_tick == 0u64 || s.ticks - s.ai_daily_tick >= 3000u64) && ai_daily_due() {
+                if ai_sink.try_send(ai_make_daily_req()) is .Ok(_) {
+                    s.ai_busy = true
+                    s.ai_daily_tick = s.ticks
+                    s.ai_status = "Generating daily AI picks in the background...".clone()
+                    s.ai_status_ok = true
+                }
+            }
             stream_qr_sync(mut s)
             local_tick(mut s, stream_sink)
             schedule_thumbs(mut s, thumb_sink)
@@ -2454,6 +2521,158 @@ fn handle_msg(
                 s.serve_msg_ok = false
             }
         }
+        Msg.CycleAiProvider => {
+            let cur = s.config.ai_provider.trim().clone()
+            if cur.is_empty() { s.config.ai_provider = "opencode".clone() }
+            else if cur == "opencode" { s.config.ai_provider = "hermes".clone() }
+            else { s.config.ai_provider = "".clone() }
+            let _ = save_config(s.config.clone())
+            let lbl = if s.config.ai_provider.is_empty() { "Off".clone() } else if s.config.ai_provider == "opencode" { "OpenCode subscription".clone() } else { "Hermes subscription".clone() }
+            set_notice(mut s, "AI provider: ${lbl}. Press Test connection or Save.", 2u64)
+        }
+        Msg.AiModelChanged(text) => {
+            s.ai_model_input = text
+        }
+        Msg.AiHermesProviderChanged(text) => {
+            s.ai_hermes_input = text
+        }
+        Msg.AiApplyPreset(preset) => {
+            if preset == 0u64 {
+                s.config.ai_provider = "opencode".clone()
+                s.config.ai_model = "opencode-go/deepseek-v4.1-flash".clone()
+                s.config.ai_hermes_provider = "".clone()
+                s.ai_model_input = s.config.ai_model.clone()
+                s.ai_hermes_input = "".clone()
+                set_notice(mut s, "AI preset applied: OpenCode Go subscription. Sign in with OpenCode if needed, then Test.", 2u64)
+            } else if preset == 1u64 {
+                s.config.ai_provider = "hermes".clone()
+                s.config.ai_hermes_provider = "openai-codex".clone()
+                let m = ai_default_openai_model()
+                s.config.ai_model = m.clone()
+                s.ai_model_input = m.clone()
+                s.ai_hermes_input = "openai-codex".clone()
+                set_notice(mut s, "AI preset applied: OpenAI / ChatGPT subscription via Hermes. Sign in with Hermes if needed, then Test.", 2u64)
+            } else if preset == 2u64 {
+                s.config.ai_provider = "hermes".clone()
+                s.config.ai_hermes_provider = "opencode-console".clone()
+                s.config.ai_model = "opencode-go/deepseek-v4.1-flash".clone()
+                s.ai_model_input = s.config.ai_model.clone()
+                s.ai_hermes_input = "opencode-console".clone()
+                set_notice(mut s, "AI preset applied: OpenCode Go via Hermes. Sign in with Hermes if needed, then Test.", 2u64)
+            } else {
+                s.config.ai_provider = "hermes".clone()
+                s.config.ai_hermes_provider = "".clone()
+                s.config.ai_model = "".clone()
+                s.ai_model_input = "".clone()
+                s.ai_hermes_input = "".clone()
+                set_notice(mut s, "AI preset applied: Hermes current subscription and default model.", 2u64)
+            }
+            let _ = save_config(s.config.clone())
+        }
+        Msg.AiSaveSettings => {
+            s.config.ai_model = s.ai_model_input.trim().clone()
+            s.config.ai_hermes_provider = s.ai_hermes_input.trim().clone()
+            if save_config(s.config.clone()) {
+                set_notice(mut s, "AI subscription settings saved (no API keys stored).", 1u64)
+            } else {
+                set_notice(mut s, "Could not save AI settings.", 3u64)
+            }
+        }
+        Msg.AiOpenLogin => {
+            let kind = s.config.ai_provider.trim().clone()
+            if kind.is_empty() {
+                set_notice(mut s, "Choose OpenCode or Hermes subscription first.", 0u64)
+            } else if ai_open_login_flow(kind.clone()) {
+                if kind == "opencode" { set_notice(mut s, "Opened OpenCode login console - sign in there, then press Test connection.", 2u64) }
+                else { set_notice(mut s, "Opened Hermes provider login console - sign in there, then press Test connection.", 2u64) }
+            } else {
+                set_notice(mut s, "Could not find the local bridge for ${kind}. Install it or set its executable path.", 3u64)
+            }
+        }
+        Msg.AiTestConnection => {
+            s.config.ai_model = s.ai_model_input.trim().clone()
+            s.config.ai_hermes_provider = s.ai_hermes_input.trim().clone()
+            let _ = save_config(s.config.clone())
+            if s.config.ai_provider.trim().is_empty() {
+                set_notice(mut s, "Choose an AI provider first (OpenCode or Hermes subscription).", 3u64)
+            } else if s.ai_busy {
+                set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
+            } else if ai_sink.try_send(ai_make_test_req()) is .Ok(_) {
+                s.ai_busy = true
+                s.ai_testing = true
+                s.ai_status = "Testing AI subscription connection...".clone()
+                s.ai_status_ok = true
+                set_notice(mut s, "Testing AI subscription connection...", 2u64)
+            } else {
+                set_notice(mut s, "AI worker unavailable.", 3u64)
+            }
+        }
+        Msg.ToggleAiDaily => {
+            s.config.ai_daily_suggestions = !s.config.ai_daily_suggestions
+            if save_config(s.config.clone()) {
+                if s.config.ai_daily_suggestions { set_notice(mut s, "AI daily background suggestions enabled.", 1u64) }
+                else { set_notice(mut s, "AI daily suggestions disabled.", 0u64) }
+            } else {
+                set_notice(mut s, "Could not save AI daily suggestion setting.", 3u64)
+            }
+        }
+        Msg.AiRunDaily => {
+            if s.config.ai_provider.trim().is_empty() {
+                set_notice(mut s, "Choose an AI subscription provider first.", 3u64)
+            } else if s.ai_busy {
+                set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
+            } else if ai_sink.try_send(ai_make_daily_req()) is .Ok(_) {
+                s.ai_busy = true
+                s.ai_status = "Generating daily AI picks...".clone()
+                s.ai_status_ok = true
+                set_notice(mut s, "Generating daily AI picks in the background...", 2u64)
+            } else {
+                set_notice(mut s, "AI worker unavailable.", 3u64)
+            }
+        }
+        Msg.AiRunMetadata => {
+            if s.config.ai_provider.trim().is_empty() {
+                set_notice(mut s, "Choose an AI subscription provider first.", 3u64)
+            } else if s.ai_busy {
+                set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
+            } else if ai_sink.try_send(ai_make_metadata_req()) is .Ok(_) {
+                s.ai_busy = true
+                s.ai_status = "AI is checking the Local Library for missing metadata...".clone()
+                s.ai_status_ok = true
+                set_notice(mut s, "AI is scanning the Local Library for missing metadata...", 2u64)
+            } else {
+                set_notice(mut s, "AI worker unavailable.", 3u64)
+            }
+        }
+        Msg.AiRunOrganize => {
+            if s.config.ai_provider.trim().is_empty() {
+                set_notice(mut s, "Choose an AI subscription provider first.", 3u64)
+            } else if s.ai_busy {
+                set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
+            } else if ai_sink.try_send(ai_make_organize_req()) is .Ok(_) {
+                s.ai_busy = true
+                s.ai_status = "AI is building an organize plan...".clone()
+                s.ai_status_ok = true
+                set_notice(mut s, "AI is analyzing file names and building an organize plan...", 2u64)
+            } else {
+                set_notice(mut s, "AI worker unavailable.", 3u64)
+            }
+        }
+        Msg.AiSuggestionTorrents(idx) => {
+            if idx < s.ai_suggestions.len() {
+                let sug = s.ai_suggestions[idx].clone()
+                let q = if sug.year > 0u64 { "${sug.title} ${sug.year}".clone() } else { sug.title.clone() }
+                stop_stream_player(mut s)
+                s.stream_ctx_open = false
+                s.workspace = 0u64
+                s.screen = CAT_ALL
+                s.cat = CAT_ALL
+                s.query = q.clone()
+                reset_stream_images(mut s)
+                start_search(mut s, net_sink, q.clone())
+                set_notice(mut s, "AI pick search: ${truncate(q, 46u64)}", 2u64)
+            }
+        }
         Msg.LocalRefresh => {
             s.palette_open = false
             local_rescan(mut s, true, true)
@@ -2548,6 +2767,7 @@ pub fn main() -> u8 {
         ui.desktop.Host.Live,
         ClipboardSys,
         CliSys,
+        AiSys,
         UpdateSys,
         WebPlayer,
         AppSys,
@@ -2582,7 +2802,7 @@ pub fn main() -> u8 {
         if args.len() >= 1u64 {
             let a0 = args[0u64].clone()
             if a0 == "mcp" || a0 == "--mcp" { return ai_mcp_serve() }
-            if a0 == "help" || a0 == "--help" || a0 == "-h" || a0 == "status" || a0 == "search" || a0 == "downloads" || a0 == "library" || a0 == "qr" || a0 == "settings" {
+            if a0 == "help" || a0 == "--help" || a0 == "-h" || a0 == "status" || a0 == "search" || a0 == "downloads" || a0 == "library" || a0 == "qr" || a0 == "settings" || a0 == "ai" {
                 return ai_cli_run(args)
             }
         }
@@ -2609,6 +2829,9 @@ pub fn main() -> u8 {
             let _ = save_serve_cfg(state.serve_cfg.clone())
         }
         state.os_key_input = state.stream_data.os_api_key.clone()
+        state.ai_model_input = state.config.ai_model.clone()
+        state.ai_hermes_input = state.config.ai_hermes_provider.clone()
+        state.ai_suggestions = ai_load_suggestions()
         state.serve_user_input = state.serve_cfg.username.clone()
         state.serve_pass_input = state.serve_cfg.password.clone()
         state.serve_port_input = "${state.serve_cfg.port}"
@@ -2637,6 +2860,8 @@ pub fn main() -> u8 {
         let upd_sink = upd_ch.sink()
         let str_ch = std.sync.Channel.new<StreamReq>(16u64)
         let str_sink = str_ch.sink()
+        let ai_ch = std.sync.Channel.new<AiReq>(16u64)
+        let ai_sink = ai_ch.sink()
         let evt_ch = std.sync.Channel.unbounded<AppEvent>()
         let evt_sink = evt_ch.sink()
 
@@ -2664,6 +2889,11 @@ pub fn main() -> u8 {
             let stream_task = fork {
                 let ws = evt_sink.share()
                 stream_worker(str_ch, ws, meta_cache_dir_path.clone(), data_dir_path.clone())
+                0u8
+            }
+            let ai_task = fork {
+                let ws = evt_sink.share()
+                ai_worker(ai_ch, ws)
                 0u8
             }
 
@@ -2700,7 +2930,7 @@ pub fn main() -> u8 {
                     },
                     |_wid, s, mut v| { draw_app(s, mut v) },
                     |mut s, move msg, mut cmds| {
-                        handle_msg(mut s, move msg, mut cmds, net_sink, eng_sink, thumb_sink, upd_sink, str_sink, evt_ch)
+                        handle_msg(mut s, move msg, mut cmds, net_sink, eng_sink, thumb_sink, upd_sink, str_sink, ai_sink, evt_ch)
                     },
                 )
                 flush_thumb_work(mut state, mut r)
@@ -2728,6 +2958,11 @@ pub fn main() -> u8 {
             std.sync.Sink.close(str_sink)
             std.sync.Sink.release(move str_sink)
             let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move stream_task)
+            let _ = ai_sink.try_send(AiReq.Shutdown)
+            std.sync.Sink.close(ai_sink)
+            std.sync.Sink.release(move ai_sink)
+            let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move ai_task)
+            std.sync.Channel.release(move ai_ch)
             std.sync.Channel.release(move eng_ch)
             std.sync.Channel.release(move net_ch)
             std.sync.Channel.release(move thumb_ch)

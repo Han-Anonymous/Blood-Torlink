@@ -112,3 +112,20 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified isolated-profile CLI and MCP: status, library list/filter, library scan/organize, qr PNG, settings get/set queue, downloads add validation, live torrent search, MCP initialize/tools/list/tools/call/resources/read, console launcher exit codes and piped stdio.
 - Verification baseline: `blood check`, `blood test` (28/28), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.10.0**.
+
+---
+
+# v0.11.0 - AI subscriptions + built-in AI features
+
+- [x] AI provider settings in `config.json`: `aiProvider`, `aiModel`, `aiHermesProvider`, `aiDailySuggestions`; Settings → AI Assistant card with presets (OpenCode Go, OpenAI/ChatGPT via Hermes, OpenCode via Hermes, Hermes default), provider cycle, model/provider fields, Save, Test connection, Sign in console, daily toggle.
+- [x] Subscription-native bridges: native `torlink_ai_find_bridge` detects local OpenCode CLI / Hermes Agent; `torlink_ai_exec` runs prompts with timeout + captured stdout/stderr; `torlink_ai_open_login` opens the OpenCode auth / Hermes model login console. No provider tokens/API keys stored by Torlink.
+- [x] Background AI worker (`ai_worker.blood`, separate channel/thread, prepared requests so worker only uses shareable services) + events; OpenCode formats parsed from JSON stream, Hermes plain output; errors/timeouts surfaced.
+- [x] Daily AI picks background job: generates `ai-suggestions.tsv` + `ai-daily.state` once per 24h (UI Tick + `--prefetch` when enabled, unmetered prefetch path), displayed on Discover and Local Library as AI picks cards with one-click torrent search.
+- [x] AI metadata fill: detects Local Library items missing metadata, asks AI for canonical title/year/type/series/season/episode/genres/overview, writes `ai-metadata.tsv`; `local_library.blood` merges AI fallback metadata when TMDB metadata is absent.
+- [x] AI organize plan: analyzes messy/ambiguous media filenames and saves non-destructive plan to `ai-organize-plan.tsv`.
+- [x] CLI `ai status|test|ask|suggestions|fix-metadata|organize-plan`; settings keys `ai.provider`, `ai.model`, `ai.hermesProvider`, `ai.dailySuggestions`; GUI control queue commands for AI settings.
+- [x] MCP tools `ai_status`, `ai_ask`, `ai_daily_suggestions`, `ai_fix_metadata`, `ai_organize_plan` + resource `torlink://ai-suggestions`.
+- [x] Docs: `docs/AI.md` AI subscription configuration, features and future AI ideas; README AI section updated.
+- Verified isolated profile with OpenCode subscription bridge: `ai test` -> OK, `ai ask` -> PONG, `ai suggestions --refresh` -> 5 valid picks, `ai fix-metadata` -> 2/2 items filled and merged into `library list`, `ai organize-plan`, bridge detection paths. (Hermes openai-codex bridge verified directly with matching args; isolated LOCALAPPDATA uses empty Hermes config by design.)
+- Verification baseline: `blood check`, `blood test` (28/28), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.11.0**.

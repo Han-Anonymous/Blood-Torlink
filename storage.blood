@@ -15,6 +15,10 @@ pub struct Config {
     pub indexers: Vec<IndexerCfg> = [],
     pub close_to_tray: bool = false,
     pub sequential_download: bool = true,
+    pub ai_provider: str = "",
+    pub ai_model: str = "",
+    pub ai_hermes_provider: str = "",
+    pub ai_daily_suggestions: bool = false,
 }
 
 pub fn local_app_data() -> str needs { std.sys.Env } {
@@ -172,6 +176,10 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
         indexers: cfg_read_indexers(root),
         close_to_tray: cfg_read_bool(root, "closeToTray", false),
         sequential_download: cfg_read_bool(root, "sequentialDownload", true),
+        ai_provider: cfg_read_str(root, "aiProvider"),
+        ai_model: cfg_read_str(root, "aiModel"),
+        ai_hermes_provider: cfg_read_str(root, "aiHermesProvider"),
+        ai_daily_suggestions: cfg_read_bool(root, "aiDailySuggestions", false),
     }
 }
 
@@ -194,7 +202,11 @@ pub fn config_to_json(cfg: Config) -> str {
     }
     out.push("]}")
     out.push(",\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }}")
-    out.push(",\"sequentialDownload\":${if cfg.sequential_download { "true" } else { "false" }}}")
+    out.push(",\"sequentialDownload\":${if cfg.sequential_download { "true" } else { "false" }}")
+    out.push(",\"aiProvider\":${jstr(cfg.ai_provider)}")
+    out.push(",\"aiModel\":${jstr(cfg.ai_model)}")
+    out.push(",\"aiHermesProvider\":${jstr(cfg.ai_hermes_provider)}")
+    out.push(",\"aiDailySuggestions\":${if cfg.ai_daily_suggestions { "true" } else { "false" }}}")
     out
 }
 

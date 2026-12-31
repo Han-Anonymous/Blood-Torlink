@@ -1787,6 +1787,85 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_ai_settings_card(s: AppState, mut v: ui.View<Msg>) {
+    let small_st = ts(mut v, 11.0, ui.FACE_REGULAR, c_faint())
+    let lbl_st = ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text())
+    let card = card_style(mut v)
+    let provider = s.config.ai_provider.trim().clone()
+    let prov_label = if provider.is_empty() { "Off".clone() } else if provider == "opencode" { "OpenCode subscription".clone() } else { "Hermes subscription".clone() }
+    let prov_ok = !provider.is_empty()
+    v.col("card_ai", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
+        card_header(mut v, "ai_head", "sparkles", "AI Assistant (subscription)", "Use an existing OpenAI, OpenCode Go or Hermes subscription through the local OpenCode/Hermes login - no API keys are stored by Torlink.")
+        v.row("ai_status_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if prov_ok { icon_pill(mut v, "ai_prov_pill", "checkmark.circle.fill", prov_label.clone(), c_good(), 10.0) }
+            else { icon_pill(mut v, "ai_prov_pill", "pause.circle", "AI off", c_faint(), 10.0) }
+            if s.config.ai_daily_suggestions {
+                icon_pill(mut v, "ai_daily_pill", "calendar", "Daily picks on", c_accent2(), 10.0)
+            } else {
+                icon_pill(mut v, "ai_daily_pill", "calendar", "Daily picks off", c_faint(), 10.0)
+            }
+            if s.ai_suggestions.len() > 0u64 {
+                icon_pill(mut v, "ai_sugg_pill", "star.fill", "${s.ai_suggestions.len()} AI picks saved", c_warn(), 10.0)
+            }
+            if s.ai_busy {
+                ui.kit.spinner(mut v, "ai_spin", 15.0, c_warn())
+                let bt = if s.ai_testing { "Testing subscription...".clone() } else { s.ai_status.clone() }
+                v.text("ai_busy_txt", truncate(bt, 50u64), ts(mut v, 11.0, ui.FACE_MEDIUM, c_warn()))
+            }
+            v.space()
+            action_button(mut v, "ai_login_btn", "key", "Sign in...", .Hug, 32.0, 1u64, .AiOpenLogin)
+            action_button(mut v, "ai_test_btn", "bolt.fill", if s.ai_testing { "Testing..." } else { "Test connection" }, .Hug, 32.0, 0u64, .AiTestConnection)
+        }
+        if !s.ai_status.is_empty() {
+            let sc = if s.ai_status_ok { c_good() } else { c_bad() }
+            v.row("ai_msg_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.system_symbol("ai_msg_ic", if s.ai_status_ok { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 14.0, 11.5, 1u8, ui.IconTint.Color { color: sc })
+                v.text("ai_msg", truncate(s.ai_status.clone(), 130u64), ts(mut v, 11.5, ui.FACE_MEDIUM, sc))
+            }
+        }
+        v.text("ai_preset_lbl", "Subscription presets (no API key needed)", lbl_st)
+        v.row("ai_presets_a", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            action_button(mut v, "ai_preset_oc", "play.circle", "OpenCode Go", .Hug, 32.0, if provider == "opencode" { 4u64 } else { 1u64 }, .AiApplyPreset(0u64))
+            action_button(mut v, "ai_preset_oa", "sparkles", "OpenAI / ChatGPT", .Hug, 32.0, 1u64, .AiApplyPreset(1u64))
+            action_button(mut v, "ai_preset_oh", "globe", "OpenCode via Hermes", .Hug, 32.0, 1u64, .AiApplyPreset(2u64))
+            action_button(mut v, "ai_preset_hd", "info.circle", "Hermes default", .Hug, 32.0, 1u64, .AiApplyPreset(3u64))
+        }
+        v.row("ai_provider_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("ai_prov_lbl", "Provider", lbl_st)
+            action_button(mut v, "ai_prov_cycle", "arrow.clockwise", prov_label.clone(), .Fixed { pt: 190.0 }, 34.0, if prov_ok { 4u64 } else { 1u64 }, .CycleAiProvider)
+            let hint = if provider == "opencode" { "Uses the OpenCode CLI login (e.g. OpenCode Go / Personal).".clone() } else if provider == "hermes" { "Uses Hermes Agent login: OpenAI Codex/ChatGPT, OpenCode Console, etc.".clone() } else { "Click to choose OpenCode or Hermes subscription.".clone() }
+            v.text("ai_prov_hint", hint, small_st)
+            v.space()
+            action_button(mut v, "ai_save_btn", "checkmark", "Save", .Hug, 34.0, 0u64, .AiSaveSettings)
+        }
+        v.row("ai_model_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("ai_model_lbl", "Model", lbl_st)
+            let f_st = field_style(mut v)
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            let model_ph = if provider == "hermes" { "Blank = Hermes default model (e.g. gpt-6.3-astra or opencode-go/deepseek-v4.1-flash)" } else { "opencode-go/deepseek-v4.1-flash" }
+            v.field("ai_model_field", model_ph, s.ai_model_input.clone(), spec, |move text| Msg.AiModelChanged(text))
+        }
+        if provider == "hermes" {
+            v.row("ai_hp_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("ai_hp_lbl", "Hermes provider", lbl_st)
+                let f_st = field_style(mut v)
+                let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+                v.field("ai_hermes_field", "Blank = Hermes default, or openai-codex / opencode-console", s.ai_hermes_input.clone(), spec, |move text| Msg.AiHermesProviderChanged(text))
+            }
+        }
+        v.text("ai_sub_help", "OpenCode Go preset: provider=opencode, model=opencode-go/deepseek-v4.1-flash. OpenAI/ChatGPT preset: Hermes provider=openai-codex with the first cached OpenAI model. Sign in opens the OpenCode/Hermes login console; tokens stay in those apps. Torlink never receives or stores provider keys.", small_st)
+        v.rect("ai_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_border()) }) })
+        v.text("ai_tools_lbl", "AI-powered background tasks", lbl_st)
+        v.row("ai_tools_a", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            action_button(mut v, "ai_daily_btn", if s.config.ai_daily_suggestions { "checkmark.circle.fill" } else { "calendar" }, if s.config.ai_daily_suggestions { "Daily picks enabled" } else { "Daily picks disabled" }, .Hug, 32.0, if s.config.ai_daily_suggestions { 4u64 } else { 1u64 }, .ToggleAiDaily)
+            action_button(mut v, "ai_run_daily", "sparkles", "Generate daily picks", .Hug, 32.0, 1u64, .AiRunDaily)
+            action_button(mut v, "ai_run_meta", "info.circle", "AI metadata fill", .Hug, 32.0, 1u64, .AiRunMetadata)
+            action_button(mut v, "ai_run_org", "folder", "AI organize plan", .Hug, 32.0, 1u64, .AiRunOrganize)
+        }
+        v.text("ai_task_help", "Daily picks: background suggestions (also refreshed by the daily prefetch task) shown on Discover and Local Library. AI metadata fill: infers missing titles/years/genres/overviews from filenames for Local Library items without TMDB data. AI organize plan: writes clean path/name suggestions to ai-organize-plan.tsv without moving files. AI tools are also exposed via torlink-cli ai ... and the MCP server.", small_st)
+    }
+}
+
 fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let title_st = ts(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
     let sub_st = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
@@ -1798,12 +1877,13 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let show_serve = f.is_empty() || local_contains_ci("streamyfin server jellyfin tailscale qr pair client lan password port access".clone(), f.clone())
     let show_stream = f.is_empty() || local_contains_ci("streaming tmdb api key metadata language source webview player".clone(), f.clone())
     let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles opensubtitles organize organizer rescan theater player".clone(), f.clone())
+    let show_ai = f.is_empty() || local_contains_ci("ai assistant subscription opencode hermes openai chatgpt model metadata organize suggestions daily automations".clone(), f.clone())
     let show_folder = f.is_empty() || local_contains_ci("download folder path directory browse save".clone(), f.clone())
     let show_trackers = f.is_empty() || local_contains_ci("trackers announce magnet".clone(), f.clone())
     let show_sources = f.is_empty() || local_contains_ci("search sources indexers custom rss".clone(), f.clone())
     let show_engine = f.is_empty() || local_contains_ci("engine aria2 seeding rpc data cache sequential priority".clone(), f.clone())
     let show_about = f.is_empty() || local_contains_ci("about version credits info".clone(), f.clone())
-    let any_card = show_updates || show_app || show_serve || show_stream || show_local || show_folder || show_trackers || show_sources || show_engine || show_about
+    let any_card = show_updates || show_app || show_serve || show_stream || show_local || show_ai || show_folder || show_trackers || show_sources || show_engine || show_about
     v.col("settings_screen", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
         v.row("set_head", ui.Box { h: .Hug, align: .Center, gap: 11.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
             icon_tile(mut v, "set_head_ic", "gearshape", c_accent().scale_alpha(0.13), c_accent2(), 40.0, 11.0)
@@ -1832,6 +1912,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
             if show_app { draw_app_system_card(s, mut v) }
             if show_serve { draw_streamyfin_card(s, mut v) }
             if show_stream { draw_stream_settings_card(s, mut v) }
+            if show_ai { draw_ai_settings_card(s, mut v) }
             if show_local { draw_local_settings_card(s, mut v) }
             if show_folder {
                 v.col("card_folder", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>

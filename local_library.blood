@@ -54,6 +54,44 @@ struct LocalSubRow {
     path: str = "",
 }
 
+struct LocalAiMetaRow {
+    id: str = "",
+    title: str = "",
+    year: u64 = 0u64,
+    media_type: str = "",
+    series_name: str = "",
+    season: u64 = 0u64,
+    episode: u64 = 0u64,
+    genres: str = "",
+    overview: str = "",
+}
+
+fn local_load_ai_meta() -> Vec<LocalAiMetaRow> needs { std.sys.Env, std.sys.Fs } {
+    let rows: Vec<LocalAiMetaRow> = []
+    let text = match local_read_text(ai_metadata_path()) {
+        .Some(t) => t,
+        .None => return rows,
+    }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 9u64 { continue }
+        let id = f[0u64].clone()
+        if id.len() != 32u64 { continue }
+        rows.push(LocalAiMetaRow {
+            id,
+            title: f[1u64].clone(),
+            year: parse_u64_loose(f[2u64].clone()),
+            media_type: f[3u64].clone(),
+            series_name: f[4u64].clone(),
+            season: parse_u64_loose(f[5u64].clone()),
+            episode: parse_u64_loose(f[6u64].clone()),
+            genres: f[7u64].clone(),
+            overview: f[8u64].clone(),
+        })
+    }
+    rows
+}
+
 pub fn local_library_tsv_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\serve-library.tsv".clone()
 }
@@ -95,6 +133,7 @@ pub fn load_local_library() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } 
         .None => return items,
     }
     let meta_rows = serve_load_meta_rows(data_dir())
+    let ai_meta_rows = local_load_ai_meta()
     let states: Vec<LocalStateRow> = []
     if local_read_text(local_state_tsv_path()) is .Some(st) {
         for line in st.lines() {
@@ -142,6 +181,7 @@ pub fn load_local_library() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } 
         it.container = f[9u64].clone()
         it.size = parse_u64_loose(f[10u64].clone())
         let meta_key = if kind == "episode" { it.series_id.clone() } else { it.id.clone() }
+        let matched_tmdb = false
         for m in meta_rows {
             if m.id != meta_key { continue }
             if !m.title.is_empty() {
@@ -161,7 +201,25 @@ pub fn load_local_library() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } 
             }
             if !m.poster.is_empty() { it.poster = m.poster.clone() }
             if !m.backdrop.is_empty() { it.backdrop = m.backdrop.clone() }
+            matched_tmdb = true
             break
+        }
+        if !matched_tmdb {
+            for ar in ai_meta_rows.clone() {
+                if ar.id != it.id { continue }
+                if kind == "episode" {
+                    if !ar.series_name.is_empty() { it.series_name = ar.series_name.clone() }
+                    if ar.season > 0u64 { it.season = ar.season }
+                    if ar.episode > 0u64 { it.episode = ar.episode }
+                    if !ar.title.is_empty() { it.name = ar.title.clone() }
+                } else if !ar.title.is_empty() {
+                    it.title = ar.title.clone()
+                }
+                if ar.year > 0u64 { it.year = ar.year }
+                if !ar.genres.is_empty() { it.genres = ar.genres.clone() }
+                if !ar.overview.is_empty() { it.overview = ar.overview.clone() }
+                break
+            }
         }
         if it.title.is_empty() { it.title = it.base_name.clone() }
         if kind == "episode" && it.series_name.is_empty() { it.series_name = "Unknown Series".clone() }

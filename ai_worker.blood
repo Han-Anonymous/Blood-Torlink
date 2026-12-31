@@ -1,0 +1,628 @@
+/// AI subscription bridge worker: uses the locally signed-in OpenCode or Hermes
+/// Agent as the model backend (no provider API keys are stored by Torlink).
+/// Runs background tasks for connection tests, daily picks, metadata filling
+/// and organize-plan suggestions.
+namespace torlink
+
+pub shareable extern service AiSys {
+    fn find_bridge(kind: [u8], mut out: [u8]) -> i32 = "torlink_ai_find_bridge"
+    fn exec(exe: [u8], args: [u8], mut out: [u8], mut err: [u8], timeout_ms: i32) -> i32 = "torlink_ai_exec"
+    fn open_login(kind: [u8]) -> i32 = "torlink_ai_open_login"
+}
+
+pub const AI_KIND_TEST: u64 = 0u64
+pub const AI_KIND_DAILY: u64 = 1u64
+pub const AI_KIND_METADATA: u64 = 2u64
+pub const AI_KIND_ORGANIZE: u64 = 3u64
+pub const AI_KIND_ASK: u64 = 4u64
+
+pub enum AiReq {
+    Test { cfg: Config },
+    Daily { cfg: Config, context: str, suggestions_path: str, state_path: str },
+    Metadata { cfg: Config, gaps: Vec<LocalItem>, metadata_path: str },
+    Organize { cfg: Config, candidates: Vec<LocalItem>, plan_path: str },
+    Shutdown,
+}
+
+@derive(Eq, Show)
+pub struct AiSuggestion {
+    pub title: str = "",
+    pub year: u64 = 0u64,
+    pub media_type: str = "movie",
+    pub reason: str = "",
+}
+
+struct AiExecResult {
+    code: i32 = -1,
+    out: str = "",
+    err: str = "",
+}
+
+fn ai_now_secs() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let ns = wall.ns
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000_000u64 }
+}
+
+pub fn ai_suggestions_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-suggestions.tsv".clone()
+}
+
+pub fn ai_daily_state_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-daily.state".clone()
+}
+
+pub fn ai_metadata_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-metadata.tsv".clone()
+}
+
+pub fn ai_organize_plan_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-organize-plan.tsv".clone()
+}
+
+fn ai_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn ai_datetime_touch(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let (folder, _file) = local_split_path(path.clone())
+    if folder != "." && !folder.is_empty() {
+        match (try std.sys.Fs.make_dir_all(folder)) {
+            .Ok(_) => (),
+            .Err(_) => return false,
+        }
+    }
+    match (try std.sys.write_text(path, text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn ai_find_bridge_path(kind: str) -> str needs { AiSys } {
+    let kb: Vec<u8> = std.bytes.of_str(kind.clone())
+    let buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+    let dst = buf.slice_mut(0u64, 2048u64)
+    let n = AiSys.find_bridge(kb.view_of(), mut dst)
+    if n <= 0 { return "".clone() }
+    match (try std.text.from_utf8(buf.slice(0u64, n.to_u64()))) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+}
+
+pub fn ai_open_login_flow(kind: str) -> bool needs { AiSys } {
+    let kb: Vec<u8> = std.bytes.of_str(kind.clone())
+    AiSys.open_login(kb.view_of()) == 1
+}
+
+fn ai_buf_to_str(buf: Vec<u8>) -> str {
+    let view = buf.view_of()
+    let n = 0u64
+    while n < view.len() {
+        if view[n] == 0u8 { break }
+        n += 1u64
+    }
+    if n == 0u64 { return "".clone() }
+    match (try std.text.from_utf8(buf.slice(0u64, n))) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+}
+
+fn ai_clean_arg(s: str) -> str {
+    s.replace("\"", "'")
+        .replace("\\", "/")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+        .trim()
+        .clone()
+}
+
+fn ai_exec_bridge(exe: str, args: str, timeout_ms: i32) -> AiExecResult needs { AiSys } {
+    let eb: Vec<u8> = std.bytes.of_str(exe.clone())
+    let ab: Vec<u8> = std.bytes.of_str(args.clone())
+    let ob: Vec<u8> = Vec.filled(262144u64, 0u8)
+    let rb: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let od = ob.slice_mut(0u64, 262144u64)
+    let rd = rb.slice_mut(0u64, 65536u64)
+    let code = AiSys.exec(eb.view_of(), ab.view_of(), mut od, mut rd, timeout_ms)
+    AiExecResult { code, out: ai_buf_to_str(ob), err: ai_buf_to_str(rb) }
+}
+
+fn ai_parse_opencode(out: str) -> str {
+    let text = ""
+    for line in out.lines() {
+        let t = line.trim()
+        if !t.starts_with("{") { continue }
+        let raw: Vec<u8> = std.bytes.of_str(t.clone())
+        let c = std.json.Cursor.new(raw)
+        let kind = match (try c.opt_str("type")) {
+            .Ok(.Some(v)) => v,
+            _ => continue,
+        }
+        if kind != "text" { continue }
+        let part = match (try c.get_field("part")) {
+            .Ok(.Some(v)) => v,
+            _ => continue,
+        }
+        match (try part.opt_str("text")) {
+            .Ok(.Some(txt)) => text.push(txt),
+            _ => (),
+        }
+    }
+    if text.is_empty() { return out.trim().clone() }
+    text
+}
+
+pub fn ai_bridge_call(cfg: Config, prompt: str, timeout_ms: i32) -> Result<str, str> needs { AiSys } {
+    let provider = ai_lower(cfg.ai_provider.clone())
+    if provider.is_empty() {
+        return .Err("AI provider is not configured. Choose OpenCode or Hermes subscription in Settings > AI.".clone())
+    }
+    let clean = ai_clean_arg(prompt.clone())
+    if clean.is_empty() { return .Err("AI prompt is empty.".clone()) }
+    if provider == "opencode" {
+        let exe = ai_find_bridge_path("opencode".clone())
+        if exe.is_empty() {
+            return .Err("OpenCode CLI was not found. Install OpenCode or sign in once with OpenCode, then retry.".clone())
+        }
+        let model = if cfg.ai_model.trim().is_empty() {
+            "opencode-go/deepseek-v4.1-flash".clone()
+        } else {
+            ai_clean_arg(cfg.ai_model.clone())
+        }
+        let args = "run --model \"${model}\" --format json \"${clean}\"".clone()
+        let res = ai_exec_bridge(exe, args, timeout_ms)
+        if res.code == -2 { return .Err("OpenCode timed out. Check your subscription connection and retry.".clone()) }
+        if res.code == -1 { return .Err("Could not start OpenCode CLI.".clone()) }
+        if res.code != 0 {
+            let detail = if !res.err.trim().is_empty() { res.err.trim().clone() } else { res.out.trim().clone() }
+            return .Err("OpenCode error: ${truncate(detail, 220u64)}")
+        }
+        let text = ai_parse_opencode(res.out)
+        if text.trim().is_empty() { return .Err("OpenCode returned an empty response.".clone()) }
+        return .Ok(text.trim().clone())
+    }
+    if provider == "hermes" {
+        let exe = ai_find_bridge_path("hermes".clone())
+        if exe.is_empty() {
+            return .Err("Hermes Agent was not found. Install Hermes or use the OpenCode subscription option.".clone())
+        }
+        let args = ""
+        let hp = ai_clean_arg(cfg.ai_hermes_provider.clone())
+        if !hp.is_empty() { args.push("--provider \"${hp}\" ") }
+        let model = ai_clean_arg(cfg.ai_model.clone())
+        if !model.is_empty() { args.push("-m \"${model}\" ") }
+        args.push("-z \"${clean}\"")
+        let res = ai_exec_bridge(exe, args, timeout_ms)
+        if res.code == -2 { return .Err("Hermes timed out. Check your subscription login and retry.".clone()) }
+        if res.code == -1 { return .Err("Could not start Hermes Agent.".clone()) }
+        if res.code != 0 {
+            let detail = if !res.err.trim().is_empty() { res.err.trim().clone() } else { res.out.trim().clone() }
+            return .Err("Hermes error: ${truncate(detail, 220u64)}")
+        }
+        let text = res.out.trim().clone()
+        if text.is_empty() { return .Err("Hermes returned an empty response.".clone()) }
+        return .Ok(text)
+    }
+    .Err("Unsupported AI provider: ${provider}".clone())
+}
+
+fn ai_clean_field(s: str) -> str {
+    s.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim().clone()
+}
+
+fn ai_extract_json_array(text: str) -> str {
+    let b = std.bytes.of_str(text.clone())
+    let start = b.len()
+    let end = b.len()
+    for i in 0..b.len() {
+        if b[i] == 91u8 { start = i; break }
+    }
+    if start >= b.len() { return "".clone() }
+    let i = b.len()
+    while i > 0u64 {
+        let k = i - 1u64
+        if b[k] == 93u8 { end = k + 1u64; break }
+        i -= 1u64
+    }
+    if end <= start || end > b.len() { return "".clone() }
+    match (try std.text.from_utf8(b.slice(start, end))) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+}
+
+pub fn ai_load_suggestions() -> Vec<AiSuggestion> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<AiSuggestion> = []
+    let text = match ai_read_opt(ai_suggestions_path()) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 4u64 { continue }
+        let title = ai_clean_field(f[0u64].clone())
+        if title.is_empty() { continue }
+        out.push(AiSuggestion {
+            title,
+            year: parse_u64_loose(f[1u64].clone()),
+            media_type: if ai_lower(f[2u64].clone()) == "tv" { "tv".clone() } else { "movie".clone() },
+            reason: ai_clean_field(f[3u64].clone()),
+        })
+    }
+    out
+}
+
+pub fn ai_daily_due() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let last = match ai_read_opt(ai_daily_state_path()) {
+        .Some(t) => parse_u64_loose(t.trim().clone()),
+        .None => 0u64,
+    }
+    if last == 0u64 { return true }
+    ai_now_secs() >= last + 86_400u64
+}
+
+fn ai_library_context() -> str needs { std.sys.Env, std.sys.Fs } {
+    let lines = ""
+    let items = load_local_library()
+    let n = if items.len() < 40u64 { items.len() } else { 40u64 }
+    for i in 0..n {
+        let it = items[i].clone()
+        let label = if it.kind == "episode" {
+            "${it.series_name} S${it.season}E${it.episode} ${it.name}"
+        } else {
+            "${it.title}"
+        }
+        lines.push("- ${ai_clean_field(label)} (${it.year}) [${it.kind}] genres:${ai_clean_field(it.genres)}\n")
+    }
+    if lines.is_empty() { lines.push("- (library is empty)\n") }
+    let history = load_history()
+    let hn = if history.len() < 20u64 { history.len() } else { 20u64 }
+    if hn > 0u64 {
+        lines.push("Recently downloaded:\n")
+        for i in 0..hn {
+            lines.push("- ${ai_clean_field(history[i].name.clone())}\n")
+        }
+    }
+    lines
+}
+
+fn ai_task_test_cfg(cfg: Config) -> Result<str, str> needs { AiSys } {
+    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI provider first (OpenCode or Hermes subscription).".clone()) }
+    let prompt = "You are the Torlink Desktop AI connection test. Reply with exactly OK and nothing else. Do not call any tools."
+    let reply = ai_bridge_call(cfg.clone(), prompt.clone(), 60000i32)?
+    let provider = cfg.ai_provider.clone()
+    let model = if cfg.ai_model.trim().is_empty() { "(default model)".clone() } else { cfg.ai_model.clone() }
+    let out = "{\"ok\":true,\"provider\":${jstr(provider)},\"model\":${jstr(model)},\"reply\":${jstr(truncate(reply.trim().clone(), 80u64))}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_task_test() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
+    ai_task_test_cfg(load_config())
+}
+
+fn ai_suggestions_json(list: Vec<AiSuggestion>) -> str {
+    let out = "["
+    for i in 0..list.len() {
+        if i > 0u64 { out.push(",") }
+        let s = list[i].clone()
+        out.push("{\"title\":${jstr(s.title.clone())},\"year\":${s.year},\"mediaType\":${jstr(s.media_type.clone())},\"reason\":${jstr(s.reason.clone())}}")
+    }
+    out.push("]")
+    out
+}
+
+fn ai_task_daily_core(cfg: Config, ctx: str, suggestions_path: str, state_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, AiSys } {
+    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
+    let prompt = "You are Torlink Desktop's media assistant. Based on this user's local library and download history, suggest 5 movies or TV shows to download or watch next. Do not call tools and do not modify files. Reply ONLY with a JSON array of objects with keys title (string), year (number), mediaType ('movie' or 'tv'), reason (short string). No markdown fences.\n\nLibrary and history:\n${ctx}"
+    let reply = ai_bridge_call(cfg.clone(), prompt, 120000i32)?
+    let arr = ai_extract_json_array(reply.clone())
+    if arr.is_empty() { return .Err("AI returned suggestions in an unexpected format.".clone()) }
+    let raw: Vec<u8> = std.bytes.of_str(arr.clone())
+    let cur = std.json.Cursor.new(raw)
+    let suggestions: Vec<AiSuggestion> = []
+    loop {
+        let el = match (try cur.next_elem()) {
+            .Ok(.Some(v)) => v,
+            _ => break,
+        }
+        let title = ai_clean_field(ai_arg_str_opt(el, "title"))
+        if title.is_empty() { continue }
+        let year = match (try el.opt_u64("year")) {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => match (try el.opt_str("year")) { .Ok(.Some(s)) => parse_u64_loose(s), _ => 0u64 },
+            .Err(_) => 0u64,
+        }
+        let mt = ai_lower(ai_arg_str_opt(el, "mediaType"))
+        let media_type = if mt == "tv" || mt == "series" || mt == "show" { "tv".clone() } else { "movie".clone() }
+        let reason = ai_clean_field(ai_arg_str_opt(el, "reason"))
+        suggestions.push(AiSuggestion { title, year, media_type, reason })
+        if suggestions.len() >= 8u64 { break }
+    }
+    if suggestions.is_empty() { return .Err("AI returned no usable suggestions.".clone()) }
+    let tsv = ""
+    for s in suggestions.clone() {
+        tsv.push("${ai_clean_field(s.title.clone())}\t${s.year}\t${ai_clean_field(s.media_type.clone())}\t${ai_clean_field(s.reason.clone())}\n")
+    }
+    if !ai_datetime_touch(suggestions_path.clone(), tsv) {
+        return .Err("Could not save AI suggestions.".clone())
+    }
+    let _ = ai_datetime_touch(state_path, "${ai_now_secs()}".clone())
+    let out = "{\"ok\":true,\"count\":${suggestions.len()},\"suggestions\":${ai_suggestions_json(suggestions.clone())}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_task_daily() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AiSys } {
+    let cfg = load_config()
+    ai_task_daily_core(cfg, ai_library_context(), ai_suggestions_path(), ai_daily_state_path())
+}
+
+pub fn ai_task_ask(prompt: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
+    let cfg = load_config()
+    let p = prompt.trim().clone()
+    if p.is_empty() { return .Err("Prompt is required.".clone()) }
+    let reply = ai_bridge_call(cfg.clone(), p, 120000i32)?
+    let out = "{\"ok\":true,\"provider\":${jstr(cfg.ai_provider.clone())},\"model\":${jstr(cfg.ai_model.clone())},\"reply\":${jstr(reply)}}".clone()
+    .Ok(out)
+}
+
+fn ai_arg_str_opt(c: std.json.Cursor, key: str) -> str {
+    match (try c.opt_str(key)) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => match (try c.opt_u64(key)) {
+            .Ok(.Some(n)) => "${n}",
+            _ => "".clone(),
+        },
+        .Err(_) => "".clone(),
+    }
+}
+
+fn ai_missing_meta(it: LocalItem) -> bool {
+    it.poster.is_empty() && it.rating_text.is_empty() && it.genres.is_empty()
+        && it.overview.is_empty() && it.runtime_ticks == 0u64
+}
+
+fn ai_task_metadata_core(cfg: Config, gaps: Vec<LocalItem>, metadata_path: str) -> Result<str, str> needs { std.sys.Fs, AiSys } {
+    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
+    let list = ""
+    for it in gaps.clone() {
+        let base = clean_text(it.base_name.clone())
+        let series = clean_text(it.series_name.clone())
+        list.push("{\"id\":\"${it.id}\",\"kind\":\"${it.kind}\",\"fileName\":\"${ai_clean_field(base)}\",\"title\":\"${ai_clean_field(it.title.clone())}\",\"seriesName\":\"${ai_clean_field(series)}\",\"season\":${it.season},\"episode\":${it.episode}}\n")
+    }
+    let prompt = "You are Torlink Desktop's library metadata assistant. For each item, infer the canonical movie or TV metadata from its filename and path. Do not call tools and do not modify files. Reply ONLY with a JSON array of objects with keys id (same id string), title (string), year (number), mediaType ('movie' or 'episode'), seriesName (string, empty for movies), season (number), episode (number), genres (comma separated string), overview (short string). No markdown fences.\n\nItems:\n${list}"
+    let reply = ai_bridge_call(cfg.clone(), prompt, 120000i32)?
+    let arr = ai_extract_json_array(reply.clone())
+    if arr.is_empty() { return .Err("AI returned metadata in an unexpected format.".clone()) }
+    let raw: Vec<u8> = std.bytes.of_str(arr.clone())
+    let cur = std.json.Cursor.new(raw)
+    let tsv = ""
+    let filled = 0u64
+    loop {
+        let el = match (try cur.next_elem()) {
+            .Ok(.Some(v)) => v,
+            _ => break,
+        }
+        let id = ai_clean_field(ai_arg_str_opt(el, "id"))
+        if id.len() != 32u64 { continue }
+        let title = ai_clean_field(ai_arg_str_opt(el, "title"))
+        if title.is_empty() { continue }
+        let year = match (try el.opt_u64("year")) {
+            .Ok(.Some(v)) => v,
+            .Ok(.None) => match (try el.opt_str("year")) { .Ok(.Some(s)) => parse_u64_loose(s), _ => 0u64 },
+            .Err(_) => 0u64,
+        }
+        let mt = ai_lower(ai_arg_str_opt(el, "mediaType"))
+        let media_type = if mt == "episode" || mt == "tv" || mt == "series" { "episode".clone() } else { "movie".clone() }
+        let series = ai_clean_field(ai_arg_str_opt(el, "seriesName"))
+        let season = match (try el.opt_u64("season")) { .Ok(.Some(v)) => v, _ => 0u64 }
+        let episode = match (try el.opt_u64("episode")) { .Ok(.Some(v)) => v, _ => 0u64 }
+        let genres = ai_clean_field(ai_arg_str_opt(el, "genres"))
+        let overview = ai_clean_field(ai_arg_str_opt(el, "overview"))
+        tsv.push("${id}\t${title}\t${year}\t${media_type}\t${series}\t${season}\t${episode}\t${genres}\t${overview}\n")
+        filled += 1u64
+    }
+    if filled == 0u64 { return .Err("AI returned no usable metadata rows.".clone()) }
+    if !ai_datetime_touch(metadata_path.clone(), tsv) {
+        return .Err("Could not save AI metadata suggestions.".clone())
+    }
+    let out = "{\"ok\":true,\"missing\":${gaps.len()},\"filled\":${filled},\"metadataFile\":${jstr(metadata_path.clone())}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_task_metadata() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
+    let cfg = load_config()
+    let items = load_local_library()
+    let gaps: Vec<LocalItem> = []
+    for it in items {
+        if ai_missing_meta(it.clone()) && gaps.len() < 20u64 { gaps.push(it.clone()) }
+    }
+    if gaps.is_empty() {
+        let out = "{\"ok\":true,\"missing\":0,\"filled\":0,\"message\":\"No missing metadata found in the Local Library.\"}".clone()
+        return .Ok(out)
+    }
+    ai_task_metadata_core(cfg, gaps, ai_metadata_path())
+}
+
+fn ai_task_organize_core(cfg: Config, candidates: Vec<LocalItem>, plan_path: str) -> Result<str, str> needs { std.sys.Fs, AiSys } {
+    if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
+    let list = ""
+    for it in candidates.clone() {
+        list.push("{\"source\":\"${ai_clean_field(it.path.clone())}\",\"fileName\":\"${ai_clean_field(it.base_name.clone())}\",\"kind\":\"${it.kind}\",\"ext\":\"${ai_clean_field(it.container.clone())}\",\"title\":\"${ai_clean_field(it.title.clone())}\",\"year\":${it.year},\"season\":${it.season},\"episode\":${it.episode}}\n")
+    }
+    let prompt = "You are Torlink Desktop's media organizer planner. For each media file propose a clean library folder path and canonical metadata, without touching files. Do not call tools. Reply ONLY with a JSON array of objects with keys source (exact source string), title (string), year (number), mediaType ('movie' or 'episode'), seriesName (string), season (number), episode (number), episodeTitle (string), suggestedRelativePath (string like 'Movies/Title (Year)/Title (Year).mp4' or 'TV Shows/Show (Year)/Season 01/Show - S01E01 - Episode.mkv'). No markdown fences.\n\nFiles:\n${list}"
+    let reply = ai_bridge_call(cfg.clone(), prompt, 120000i32)?
+    let arr = ai_extract_json_array(reply.clone())
+    if arr.is_empty() { return .Err("AI returned an organize plan in an unexpected format.".clone()) }
+    let raw: Vec<u8> = std.bytes.of_str(arr.clone())
+    let cur = std.json.Cursor.new(raw)
+    let tsv = ""
+    let planned = 0u64
+    loop {
+        let el = match (try cur.next_elem()) {
+            .Ok(.Some(v)) => v,
+            _ => break,
+        }
+        let source = ai_clean_field(ai_arg_str_opt(el, "source"))
+        let title = ai_clean_field(ai_arg_str_opt(el, "title"))
+        let rel = ai_clean_field(ai_arg_str_opt(el, "suggestedRelativePath"))
+        if source.is_empty() || title.is_empty() || rel.is_empty() { continue }
+        let year = match (try el.opt_u64("year")) { .Ok(.Some(v)) => v, _ => 0u64 }
+        let mt = ai_lower(ai_arg_str_opt(el, "mediaType"))
+        let media_type = if mt == "episode" || mt == "tv" { "episode".clone() } else { "movie".clone() }
+        let series = ai_clean_field(ai_arg_str_opt(el, "seriesName"))
+        let season = match (try el.opt_u64("season")) { .Ok(.Some(v)) => v, _ => 0u64 }
+        let episode = match (try el.opt_u64("episode")) { .Ok(.Some(v)) => v, _ => 0u64 }
+        let epname = ai_clean_field(ai_arg_str_opt(el, "episodeTitle"))
+        tsv.push("${source}\t${media_type}\t${title}\t${year}\t${series}\t${season}\t${episode}\t${epname}\t${rel}\n")
+        planned += 1u64
+    }
+    if planned == 0u64 { return .Err("AI returned no usable organize plan.".clone()) }
+    if !ai_datetime_touch(plan_path.clone(), tsv) {
+        return .Err("Could not save the AI organize plan.".clone())
+    }
+    let out = "{\"ok\":true,\"planned\":${planned},\"candidates\":${candidates.len()},\"planFile\":${jstr(plan_path)}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_task_organize() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
+    let cfg = load_config()
+    let items = load_local_library()
+    let candidates: Vec<LocalItem> = []
+    for it in items {
+        if it.kind != "movie" && it.kind != "episode" { continue }
+        let messy = it.base_name.contains(".") || it.year == 0u64 || ai_missing_meta(it.clone())
+        if messy && candidates.len() < 15u64 { candidates.push(it.clone()) }
+    }
+    if candidates.is_empty() {
+        let out = "{\"ok\":true,\"planned\":0,\"message\":\"No ambiguous media files need organizing.\"}".clone()
+        return .Ok(out)
+    }
+    ai_task_organize_core(cfg, candidates, ai_organize_plan_path())
+}
+
+pub fn ai_default_openai_model() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = "${local_app_data()}\\hermes\\provider_models_cache.json".clone()
+    let text = match ai_read_opt(path) {
+        .Some(t) => t,
+        .None => return "gpt-6.3-astra".clone(),
+    }
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw)
+    let prov = match (try cur.get_field("openai-codex")) {
+        .Ok(.Some(v)) => v,
+        _ => return "gpt-6.3-astra".clone(),
+    }
+    let models = match (try prov.get_field("models")) {
+        .Ok(.Some(v)) => v,
+        _ => return "gpt-6.3-astra".clone(),
+    }
+    match (try models.next_elem()) {
+        .Ok(.Some(el)) => match (try el.as_str()) {
+            .Ok(m) => if m.is_empty() { "gpt-6.3-astra".clone() } else { m.trim().clone() },
+            .Err(_) => "gpt-6.3-astra".clone(),
+        },
+        _ => "gpt-6.3-astra".clone(),
+    }
+}
+
+pub fn ai_suggestions_result(refresh: bool) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AiSys } {
+    if refresh { return ai_task_daily() }
+    let list = ai_load_suggestions()
+    let out = "{\"ok\":true,\"count\":${list.len()},\"suggestions\":${ai_suggestions_json(list)}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_provider_status() -> str needs { std.sys.Env, std.sys.Fs, AiSys } {
+    let cfg = load_config()
+    let oc = ai_find_bridge_path("opencode".clone())
+    let hm = ai_find_bridge_path("hermes".clone())
+    let suggestions = ai_load_suggestions()
+    let out = "{\"ok\":true,\"provider\":${jstr(cfg.ai_provider.clone())},\"model\":${jstr(cfg.ai_model.clone())},\"hermesProvider\":${jstr(cfg.ai_hermes_provider.clone())},\"dailySuggestions\":${if cfg.ai_daily_suggestions { "true" } else { "false" }},\"bridges\":{\"opencode\":${jstr(oc.clone())},\"hermes\":${jstr(hm.clone())}},\"suggestions\":${suggestions.len()}}".clone()
+    out
+}
+
+// Request builders run on the UI/config thread (need Env/Fs) so the AI worker
+// only needs shareable services.
+pub fn ai_make_test_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
+    AiReq.Test { cfg: load_config() }
+}
+
+pub fn ai_make_daily_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
+    AiReq.Daily { cfg: load_config(), context: ai_library_context(), suggestions_path: ai_suggestions_path(), state_path: ai_daily_state_path() }
+}
+
+pub fn ai_make_metadata_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
+    let cfg = load_config()
+    let items = load_local_library()
+    let gaps: Vec<LocalItem> = []
+    for it in items {
+        if ai_missing_meta(it.clone()) && gaps.len() < 20u64 { gaps.push(it.clone()) }
+    }
+    AiReq.Metadata { cfg, gaps, metadata_path: ai_metadata_path() }
+}
+
+pub fn ai_make_organize_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
+    let cfg = load_config()
+    let items = load_local_library()
+    let candidates: Vec<LocalItem> = []
+    for it in items {
+        if it.kind != "movie" && it.kind != "episode" { continue }
+        let messy = it.base_name.contains(".") || it.year == 0u64 || ai_missing_meta(it.clone())
+        if messy && candidates.len() < 15u64 { candidates.push(it.clone()) }
+    }
+    AiReq.Organize { cfg, candidates, plan_path: ai_organize_plan_path() }
+}
+
+pub fn ai_worker(reqs: std.sync.Channel<AiReq>, move evts: std.sync.Sink<AppEvent>) needs { std.sys.Fs, std.sys.Clock, AiSys } {
+    defer std.sync.Sink.release(move evts)
+    let running = true
+    while running {
+        let req = match (try reqs.recv()) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        match move req {
+            AiReq.Shutdown => break,
+            AiReq.Test { cfg } => {
+                match ai_task_test_cfg(cfg) {
+                    .Ok(text) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_TEST, ok: true, text, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_TEST, ok: false, text: "".clone(), error }) }
+                }
+            }
+            AiReq.Daily { cfg, context, suggestions_path, state_path } => {
+                match ai_task_daily_core(cfg, context, suggestions_path, state_path) {
+                    .Ok(text) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_DAILY, ok: true, text, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_DAILY, ok: false, text: "".clone(), error }) }
+                }
+            }
+            AiReq.Metadata { cfg, gaps, metadata_path } => {
+                if gaps.is_empty() {
+                    let text = "{\"ok\":true,\"missing\":0,\"filled\":0,\"message\":\"No missing metadata found in the Local Library.\"}".clone()
+                    let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_METADATA, ok: true, text, error: "".clone() })
+                } else {
+                    match ai_task_metadata_core(cfg, gaps, metadata_path) {
+                        .Ok(text) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_METADATA, ok: true, text, error: "".clone() }) }
+                        .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_METADATA, ok: false, text: "".clone(), error }) }
+                    }
+                }
+            }
+            AiReq.Organize { cfg, candidates, plan_path } => {
+                if candidates.is_empty() {
+                    let text = "{\"ok\":true,\"planned\":0,\"message\":\"No ambiguous media files need organizing.\"}".clone()
+                    let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_ORGANIZE, ok: true, text, error: "".clone() })
+                } else {
+                    match ai_task_organize_core(cfg, candidates, plan_path) {
+                        .Ok(text) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_ORGANIZE, ok: true, text, error: "".clone() }) }
+                        .Err(error) => { let _ = evts.send(AppEvent.AiTaskDone { kind: AI_KIND_ORGANIZE, ok: false, text: "".clone(), error }) }
+                    }
+                }
+            }
+        }
+    }
+}

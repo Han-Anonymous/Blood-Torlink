@@ -112,6 +112,62 @@ Use command `torlink-cli.exe` with argument `mcp` (stdio transport). The server 
 
 The MCP server supports `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, and `prompts/list`.
 
+## AI subscription providers (no API keys)
+
+Torlink can use an existing AI **subscription login** through local bridges — Torlink never stores provider tokens or asks for API keys.
+
+Settings → **AI Assistant (subscription)** offers:
+
+| Preset / provider | How it works | Example model |
+|---|---|---|
+| **OpenCode Go** (`opencode`) | Runs prompts through the local OpenCode CLI (`opencode run --model ... --format json`), reusing the OpenCode login (OpenCode Personal / OpenCode Go). | `opencode-go/deepseek-v4.1-flash` |
+| **OpenAI / ChatGPT** (`hermes` + provider `openai-codex`) | Runs prompts through Hermes Agent, which uses its OpenAI Codex / ChatGPT subscription OAuth login. | First cached `openai-codex` model (e.g. `gpt-6.3-astra`); editable |
+| **OpenCode via Hermes** (`hermes` + provider `opencode-console`) | Uses Hermes's OpenCode Console provider login. | `opencode-go/deepseek-v4.1-flash` |
+| **Hermes default** | Uses whatever provider/model Hermes Agent is already configured with. | blank |
+
+- **Sign in...** opens the OpenCode (`opencode auth login`) or Hermes (`hermes model`) login console in a new terminal. Complete the browser/device sign-in there; Torlink just invokes the local bridge afterward.
+- **Test connection** sends a tiny prompt and reports the result.
+- **OpenCode/Hermes tokens remain in those apps** (OpenCode's service/auth store or `%LOCALAPPDATA%\hermes\auth.json`); Torlink stores only provider/model names in `config.json`.
+
+### AI CLI & MCP commands
+
+```powershell
+torlink-cli ai status
+torlink-cli ai test
+torlink-cli ai ask "Which two titles in my library pair well for a movie night?"
+torlink-cli ai suggestions --refresh
+torlink-cli ai fix-metadata
+torlink-cli ai organize-plan
+torlink-cli settings set ai.provider opencode          # or hermes / off
+torlink-cli settings set ai.model opencode-go/deepseek-v4.1-flash
+torlink-cli settings set ai.hermesProvider openai-codex
+torlink-cli settings set ai.dailySuggestions true
+```
+
+MCP also exposes `ai_status`, `ai_ask`, `ai_daily_suggestions`, `ai_fix_metadata`, `ai_organize_plan`, and resource `torlink://ai-suggestions`.
+
+### AI-powered app features
+
+- **Daily AI picks** (`ai-suggestions.tsv`): background task (when enabled + provider configured) generates up to 5 movie/TV suggestions from library + download history. Also runs in `--prefetch` when due (once per 24h); shown on Discover and Local Library as *AI picks for you* with one-click **Find torrent**.
+- **AI metadata fill** (`ai-metadata.tsv`): finds Local Library items missing TMDB metadata (title/year/genres/overview) and asks AI to infer canonical metadata from filenames; `load_local_library` merges these rows as fallback when no TMDB metadata exists.
+- **AI organize plan** (`ai-organize-plan.tsv`): asks AI for clean title/year/season/episode metadata and destination paths for messy/ambiguous filenames. Non-destructive preview plan; does not move or rename files.
+- **Ask AI**: natural-language queries from CLI/MCP using the configured subscription.
+- **Connection test / login flow**: one-click bridge test and sign-in console launcher.
+
+### Future AI ideas
+
+- Natural-language library assistant (“find that sci-fi movie from 2016 with the desert planet”, “what is unfinished?”) using local library + progress + history context.
+- AI-assisted subtitle search/translation and forced-track naming; match sidecar tracks to audio languages.
+- Missing poster/thumbnail pipeline: AI suggests canonical title/year/TMDB id, then a TMDB lookup downloads real artwork; generate fallback AI-tagged covers for unmatched items.
+- Smart organizer apply queue: preview AI plan, then hardlink/rename safely with confirmation and rollback log.
+- Duplicate and quality detection: flag duplicate movies/episodes, prefer 4K/HDR/HEVC, suggest cleanup without deleting.
+- Episode completion gaps: detect missing seasons/episodes and auto-search torrents for the exact gaps.
+- Natural-language search query expansion for torrent indexers: “best 1080p x265 release” → query variants and source ranking.
+- Personalized home rows and mood collections generated nightly (movie night, family, short films, anime).
+- AI download triage: auto-tag/track shows, pause low-priority downloads, choose sequential order for immediate watching.
+- AI notifications: daily digest with new picks, completed downloads, missing subtitles and storage warnings.
+- Voice/command palette: “play my next episode”, “find a comedy under 2 hours”, “show my library gaps”.
+
 ## Safety and AI-native behavior
 
 - **Secrets stay protected**: keys remain DPAPI-protected in `stream.json` / `serve.json`; CLI/MCP outputs only `*Configured` booleans.

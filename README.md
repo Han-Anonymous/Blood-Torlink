@@ -110,6 +110,8 @@ Torlink is AI-ready out of the box with a shared local control layer exposed two
 
 `torlink-cli.exe` is a tiny console launcher that forwards stdio and exit codes to `torlink.exe`, so PowerShell/agent shells wait properly and see exit codes. Outputs are compact JSON, secrets are always redacted (keys stay DPAPI-protected), write actions queue to the running desktop app (launched automatically if needed), and calls are logged to `%LOCALAPPDATA%\torlink\data\ai-audit.log`. See [docs/AI.md](docs/AI.md) for examples, MCP configuration and safety details.
 
+Torlink also supports **AI subscriptions without API keys**: configure Settings → **AI Assistant (subscription)** with **OpenCode** (OpenCode Go / Personal login) or **Hermes** (OpenAI Codex/ChatGPT or OpenCode Console subscription). Torlink invokes the local bridge and never stores provider tokens. Once connected: daily AI picks in the background (`--prefetch` aware), AI metadata fill for missing library metadata, AI organize plans for messy filenames, ask-AI via CLI/MCP, and a Test connection + Sign in flow.
+
 ## Notes & known limits
 
 - **Bittorrented** currently answers `HTTP 401` from its API without credentials; the app reports it as offline while the other seven sources work. The source is kept so it starts working again if the upstream API reopens.

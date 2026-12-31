@@ -130,6 +130,7 @@ pub enum AppEvent {
     StreamSeasonLoaded { ok: bool, tv_id: u64, season: u64, episodes: Vec<TmdbEpisode>, error: str },
 ServeMetaDone { ok: bool, count: u64 },
 SubtitleFetched { ok: bool, item_id: str, path: str, error: str },
+AiTaskDone { kind: u64, ok: bool, text: str, error: str },
 }
 
 // ---------------- aria2 JSON-RPC ----------------

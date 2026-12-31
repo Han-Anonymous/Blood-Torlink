@@ -497,3 +497,253 @@ __declspec(dllexport) int32_t torlink_launch_gui(void) {
     return 1;
 }
 
+/* ---------------- AI subscription bridge helpers (OpenCode / Hermes) ---------------- */
+
+static int ai_path_utf8(const wchar_t *path, uint8_t *out, size_t cap) {
+    if (!path || !path[0] || !out || cap == 0) return 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, path, -1, (char *)out, (int)cap, NULL, NULL);
+    if (n <= 0) return 0;
+    return n - 1;
+}
+
+static int ai_try_file(const wchar_t *cand, uint8_t *out, size_t cap) {
+    if (!cand || !cand[0]) return 0;
+    if (GetFileAttributesW(cand) == INVALID_FILE_ATTRIBUTES) return 0;
+    return ai_path_utf8(cand, out, cap);
+}
+
+static int ai_search_path(const wchar_t *name, uint8_t *out, size_t cap) {
+    wchar_t found[4096];
+    DWORD n = SearchPathW(NULL, name, NULL, 4096, found, NULL);
+    if (n == 0 || n >= 4096) return 0;
+    return ai_try_file(found, out, cap);
+}
+
+__declspec(dllexport) int32_t torlink_ai_find_bridge(const uint8_t *kind, size_t kind_len,
+                                                      uint8_t *out, size_t out_cap) {
+    if (!kind || kind_len == 0 || !out || out_cap == 0) return 0;
+    char k[32];
+    size_t kn = kind_len < 31 ? kind_len : 31;
+    memcpy(k, kind, kn);
+    k[kn] = 0;
+    if (_stricmp(k, "opencode") == 0) {
+        if (ai_search_path(L"opencode-cli.exe", out, out_cap) > 0) return (int32_t)strlen((char *)out);
+        if (ai_search_path(L"opencode.exe", out, out_cap) > 0) return (int32_t)strlen((char *)out);
+        wchar_t appdata[2048];
+        DWORD an = GetEnvironmentVariableW(L"APPDATA", appdata, 2048);
+        if (an > 0 && an < 2048) {
+            wchar_t root[2300];
+            swprintf(root, 2300, L"%ls\\rune-opencode.stable\\cli", appdata);
+            wchar_t pat[2400];
+            swprintf(pat, 2400, L"%ls\\*", root);
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW(pat, &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                wchar_t best[512];
+                best[0] = 0;
+                do {
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+                    if (fd.cFileName[0] == L'.') continue;
+                    if (wcscmp(fd.cFileName, best) > 0) wcscpy(best, fd.cFileName);
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+                if (best[0]) {
+                    wchar_t cand[2600];
+                    swprintf(cand, 2600, L"%ls\\%ls\\opencode-cli.exe", root, best);
+                    if (ai_try_file(cand, out, out_cap) > 0) return (int32_t)strlen((char *)out);
+                }
+            }
+        }
+        wchar_t local[2048];
+        DWORD ln = GetEnvironmentVariableW(L"LOCALAPPDATA", local, 2048);
+        if (ln > 0 && ln < 2048) {
+            wchar_t cand[2300];
+            swprintf(cand, 2300, L"%ls\\Programs\\opencode\\opencode.exe", local);
+            if (ai_try_file(cand, out, out_cap) > 0) return (int32_t)strlen((char *)out);
+            swprintf(cand, 2300, L"%ls\\Programs\\OpenCode\\opencode.exe", local);
+            if (ai_try_file(cand, out, out_cap) > 0) return (int32_t)strlen((char *)out);
+        }
+        wchar_t home[2048];
+        DWORD hn = GetEnvironmentVariableW(L"USERPROFILE", home, 2048);
+        if (hn > 0 && hn < 2048) {
+            wchar_t cand[2300];
+            swprintf(cand, 2300, L"%ls\\.local\\bin\\opencode.exe", home);
+            if (ai_try_file(cand, out, out_cap) > 0) return (int32_t)strlen((char *)out);
+        }
+        return 0;
+    }
+    if (_stricmp(k, "hermes") == 0) {
+        if (ai_search_path(L"hermes.exe", out, out_cap) > 0) return (int32_t)strlen((char *)out);
+        if (ai_search_path(L"hermes-agent.exe", out, out_cap) > 0) return (int32_t)strlen((char *)out);
+        wchar_t local[2048];
+        DWORD ln = GetEnvironmentVariableW(L"LOCALAPPDATA", local, 2048);
+        if (ln > 0 && ln < 2048) {
+            const wchar_t *rels[] = {
+                L"Microsoft\\WindowsApps\\hermes.exe",
+                L"Programs\\Hermes\\hermes.exe",
+                L"Programs\\Hermes Agent\\hermes.exe",
+                L"hermes\\bin\\hermes.exe",
+            };
+            for (int i = 0; i < 4; i++) {
+                wchar_t cand[2300];
+                swprintf(cand, 2300, L"%ls\\%ls", local, rels[i]);
+                if (ai_try_file(cand, out, out_cap) > 0) return (int32_t)strlen((char *)out);
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+typedef struct {
+    HANDLE h;
+    uint8_t *buf;
+    size_t cap;
+} AiPipeReader;
+
+static DWORD WINAPI ai_pipe_reader(LPVOID arg) {
+    AiPipeReader *r = (AiPipeReader *)arg;
+    size_t len = 0;
+    for (;;) {
+        if (len + 1 >= r->cap) {
+            uint8_t sink[4096];
+            DWORD got = 0;
+            if (!ReadFile(r->h, sink, sizeof(sink), &got, NULL) || got == 0) break;
+            continue;
+        }
+        DWORD want = (DWORD)((r->cap - 1 - len) > 8192 ? 8192 : (r->cap - 1 - len));
+        DWORD got = 0;
+        if (!ReadFile(r->h, r->buf + len, want, &got, NULL) || got == 0) break;
+        len += got;
+    }
+    if (r->cap > 0) r->buf[len] = 0;
+    return 0;
+}
+
+__declspec(dllexport) int32_t torlink_ai_exec(const uint8_t *exe, size_t exe_len,
+                                               const uint8_t *args, size_t args_len,
+                                               uint8_t *out, size_t out_cap,
+                                               uint8_t *err, size_t err_cap,
+                                               int32_t timeout_ms) {
+    if (!exe || exe_len == 0 || !out || out_cap == 0 || !err || err_cap == 0) return -1;
+    if (out_cap > 0) out[0] = 0;
+    if (err_cap > 0) err[0] = 0;
+    if (timeout_ms <= 0 || timeout_ms > 600000) timeout_ms = 90000;
+    int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)exe, (int)exe_len, NULL, 0);
+    if (wn <= 0) return -1;
+    wchar_t *wexe = (wchar_t *)malloc(((size_t)wn + 1) * sizeof(wchar_t));
+    if (!wexe) return -1;
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)exe, (int)exe_len, wexe, wn);
+    wexe[wn] = 0;
+    wchar_t *wargs = NULL;
+    if (args && args_len > 0) {
+        int an = MultiByteToWideChar(CP_UTF8, 0, (const char *)args, (int)args_len, NULL, 0);
+        if (an > 0) {
+            wargs = (wchar_t *)malloc(((size_t)an + 1) * sizeof(wchar_t));
+            if (wargs) {
+                MultiByteToWideChar(CP_UTF8, 0, (const char *)args, (int)args_len, wargs, an);
+                wargs[an] = 0;
+            }
+        }
+    }
+    size_t cmd_cap = wcslen(wexe) + (wargs ? wcslen(wargs) : 0) + 32;
+    wchar_t *cmd = (wchar_t *)malloc(cmd_cap * sizeof(wchar_t));
+    if (!cmd) { free(wexe); free(wargs); return -1; }
+    if (wargs && wargs[0]) swprintf(cmd, cmd_cap, L"\"%ls\" %ls", wexe, wargs);
+    else swprintf(cmd, cmd_cap, L"\"%ls\"", wexe);
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE out_r = NULL, out_w = NULL, err_r = NULL, err_w = NULL;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&err_r, &err_w, &sa, 0)) {
+        if (out_r) CloseHandle(out_r);
+        if (out_w) CloseHandle(out_w);
+        if (err_r) CloseHandle(err_r);
+        if (err_w) CloseHandle(err_w);
+        free(cmd); free(wexe); free(wargs);
+        return -1;
+    }
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = out_w;
+    si.hStdError = err_w;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(out_w);
+    CloseHandle(err_w);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    free(cmd);
+    free(wargs);
+    if (!ok) {
+        CloseHandle(out_r);
+        CloseHandle(err_r);
+        free(wexe);
+        return -1;
+    }
+    AiPipeReader ro;
+    ro.h = out_r; ro.buf = out; ro.cap = out_cap;
+    AiPipeReader re;
+    re.h = err_r; re.buf = err; re.cap = err_cap;
+    HANDLE tho = CreateThread(NULL, 0, ai_pipe_reader, &ro, 0, NULL);
+    HANDLE the = CreateThread(NULL, 0, ai_pipe_reader, &re, 0, NULL);
+    DWORD wr = WaitForSingleObject(pi.hProcess, (DWORD)timeout_ms);
+    int32_t result = 0;
+    if (wr == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 3000);
+        result = -2;
+    } else {
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        result = (int32_t)code;
+    }
+    if (tho) { WaitForSingleObject(tho, 3000); CloseHandle(tho); }
+    if (the) { WaitForSingleObject(the, 3000); CloseHandle(the); }
+    CloseHandle(out_r);
+    CloseHandle(err_r);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    free(wexe);
+    if (out_cap > 0 && out[0] == 0) out[0] = 0;
+    if (err_cap > 0 && err[0] == 0) err[0] = 0;
+    return result;
+}
+
+__declspec(dllexport) int32_t torlink_ai_open_login(const uint8_t *kind, size_t kind_len) {
+    uint8_t path[2048];
+    int n = torlink_ai_find_bridge(kind, kind_len, path, sizeof(path));
+    if (n <= 0) return 0;
+    char k[32];
+    size_t kn = kind_len < 31 ? kind_len : 31;
+    memcpy(k, kind, kn);
+    k[kn] = 0;
+    int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, n, NULL, 0);
+    if (wn <= 0) return 0;
+    wchar_t wexe[2048];
+    if (wn >= 2048) return 0;
+    MultiByteToWideChar(CP_UTF8, 0, (const char *)path, n, wexe, wn);
+    wexe[wn] = 0;
+    wchar_t inner[4096];
+    if (_stricmp(k, "opencode") == 0) swprintf(inner, 4096, L"\"%ls\" auth login", wexe);
+    else swprintf(inner, 4096, L"\"%ls\" model", wexe);
+    wchar_t cmd[4300];
+    swprintf(cmd, 4300, L"cmd.exe /k \"%ls\"", inner);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, NULL, &si, &pi)) return 0;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+

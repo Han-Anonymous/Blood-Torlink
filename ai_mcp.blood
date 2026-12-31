@@ -43,16 +43,21 @@ fn ai_mcp_tools_json() -> str {
     out.push("{\"name\":\"library_play\",\"description\":\"Open a Local Library item in Torlink's embedded theater player (launches or uses the desktop app).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]},\"annotations\":{\"readOnlyHint\":false}},")
     out.push("{\"name\":\"movie_qr\",\"description\":\"Build the embedded stream player URL and QR PNG for a TMDB movie or TV title so a phone can scan and watch.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"mediaType\":{\"type\":\"string\",\"enum\":[\"movie\",\"tv\"]},\"tmdbId\":{\"type\":\"integer\"},\"title\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"}},\"required\":[\"mediaType\",\"tmdbId\"]},\"annotations\":{\"readOnlyHint\":true}},")
     out.push("{\"name\":\"get_settings\",\"description\":\"Read Torlink configuration with secrets redacted.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},")
-    out.push("{\"name\":\"set_setting\",\"description\":\"Change a safe setting: sequentialDownload, stream.source or stream.lang.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"key\",\"value\"]},\"annotations\":{\"readOnlyHint\":false}}")
+    out.push("{\"name\":\"set_setting\",\"description\":\"Change a safe Torlink setting (including AI provider/model/dailySuggestions).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"key\",\"value\"]},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"ai_status\",\"description\":\"Check the configured AI subscription provider and detected local OpenCode/Hermes bridges.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"ai_ask\",\"description\":\"Ask the configured AI subscription provider a question (no API key, uses local OpenCode/Hermes login).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"}},\"required\":[\"prompt\"]},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"ai_daily_suggestions\",\"description\":\"Read or generate (refresh=true) AI daily movie/TV suggestions from library and download history.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"refresh\":{\"type\":\"boolean\"}}},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"ai_fix_metadata\",\"description\":\"Ask AI to infer titles/years/genres/overviews for Local Library items with missing metadata and save suggestions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"ai_organize_plan\",\"description\":\"Ask AI to propose clean library paths and metadata for ambiguously named media files (saved as a plan, no files moved).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}}")
     out.push("]}")
     out
 }
 
 fn ai_mcp_resources_json() -> str {
-    "{\"resources\":[{\"uri\":\"torlink://status\",\"name\":\"Torlink status\",\"description\":\"App, library, downloads and server status\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://library\",\"name\":\"Local Library\",\"description\":\"Scanned local movies and episodes\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://downloads\",\"name\":\"Downloads\",\"description\":\"Active downloads and history\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://settings\",\"name\":\"Settings\",\"description\":\"Redacted Torlink configuration\",\"mimeType\":\"application/json\"}]}".clone()
+    "{\"resources\":[{\"uri\":\"torlink://status\",\"name\":\"Torlink status\",\"description\":\"App, library, downloads and server status\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://library\",\"name\":\"Local Library\",\"description\":\"Scanned local movies and episodes\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://downloads\",\"name\":\"Downloads\",\"description\":\"Active downloads and history\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://settings\",\"name\":\"Settings\",\"description\":\"Redacted Torlink configuration\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-suggestions\",\"name\":\"AI suggestions\",\"description\":\"Latest AI daily movie/TV picks\",\"mimeType\":\"application/json\"}]}".clone()
 }
 
-fn ai_tool_invoke(name: str, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AppSys, ServeSys, SecretSys, CliSys, http.Client, std.tasks.Tasks } {
+fn ai_tool_invoke(name: str, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, AiSys, http.Client, std.tasks.Tasks } {
     if name == "status" { return ai_core_status() }
     if name == "search_torrents" {
         let q = ai_arg_str(args, "query", "".clone())
@@ -98,18 +103,36 @@ fn ai_tool_invoke(name: str, args: std.json.Cursor) -> Result<str, str> needs { 
         let v = ai_arg_str(args, "value", "".clone())
         return ai_core_settings_set(k, v)
     }
+    if name == "ai_status" {
+        return .Ok(ai_provider_status())
+    }
+    if name == "ai_ask" {
+        let prompt = ai_arg_str(args, "prompt", "".clone())
+        return ai_task_ask(prompt)
+    }
+    if name == "ai_daily_suggestions" {
+        let refresh = ai_arg_bool(args, "refresh", false)
+        return ai_suggestions_result(refresh)
+    }
+    if name == "ai_fix_metadata" {
+        return ai_task_metadata()
+    }
+    if name == "ai_organize_plan" {
+        return ai_task_organize()
+    }
     .Err("Unknown tool: ${name}")
 }
 
-fn ai_mcp_read_resource(uri: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AppSys, SecretSys, CliSys } {
+fn ai_mcp_read_resource(uri: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys, CliSys, AiSys } {
     if uri == "torlink://status" { return ai_core_status() }
     if uri == "torlink://library" { return ai_core_library_list("".clone(), "".clone(), 100u64) }
     if uri == "torlink://downloads" { return ai_core_downloads_list() }
     if uri == "torlink://settings" { return ai_core_settings_get() }
+    if uri == "torlink://ai-suggestions" { return ai_suggestions_result(false) }
     .Err("Unknown resource: ${uri}")
 }
 
-fn ai_mcp_call_tool(name: str, args: std.json.Cursor) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, http.Client, std.tasks.Tasks } {
+fn ai_mcp_call_tool(name: str, args: std.json.Cursor) -> (str, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, AiSys, http.Client, std.tasks.Tasks } {
     ai_audit("mcp".clone(), name.clone())
     match ai_tool_invoke(name.clone(), args) {
         .Ok(text) => (text, false),
@@ -117,7 +140,7 @@ fn ai_mcp_call_tool(name: str, args: std.json.Cursor) -> (str, bool) needs { std
     }
 }
 
-fn ai_mcp_handle(line: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, http.Client, std.tasks.Tasks } {
+fn ai_mcp_handle(line: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, AiSys, http.Client, std.tasks.Tasks } {
     if line.trim().is_empty() { return "".clone() }
     let raw: Vec<u8> = std.bytes.of_str(line.clone())
     let root = std.json.Cursor.new(raw)
@@ -186,7 +209,7 @@ fn ai_mcp_handle(line: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Cloc
     ai_mcp_error(id_json, -32601, "Method not found: ${method}")
 }
 
-pub fn ai_mcp_serve() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, http.Client, std.tasks.Tasks } {
+pub fn ai_mcp_serve() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, AiSys, http.Client, std.tasks.Tasks } {
     let buf: Vec<u8> = Vec.filled(131072u64, 0u8)
     let running = true
     while running {

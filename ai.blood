@@ -486,7 +486,7 @@ pub fn ai_core_settings_get() -> Result<str, str> needs { std.sys.Env, std.sys.F
     let cfg = load_config()
     let sdata = load_stream_data()
     let scfg = load_serve_cfg()
-    let out = "{\"ok\":true,\"config\":{\"downloadDir\":${jstr(cfg.download_dir.clone())},\"sequentialDownload\":${if cfg.sequential_download { "true" } else { "false" }},\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }},\"trackers\":${cfg.trackers.len()}},\"stream\":{\"tmdbKeyConfigured\":${if sdata.api_key.is_empty() { "false" } else { "true" }},\"openSubtitlesKeyConfigured\":${if sdata.os_api_key.is_empty() { "false" } else { "true" }},\"language\":${jstr(sdata.lang.clone())},\"source\":${jstr(sdata.source.clone())}},\"server\":{\"enabled\":${if scfg.enabled { "true" } else { "false" }},\"port\":${scfg.port},\"username\":${jstr(scfg.username.clone())},\"passwordConfigured\":true,\"allowLan\":${if scfg.allow_lan { "true" } else { "false" }},\"serverName\":${jstr(scfg.server_name.clone())},\"mediaDir\":${jstr(scfg.media_dir.clone())},\"libraryDir\":${jstr(scfg.library_dir.clone())}}}".clone()
+    let out = "{\"ok\":true,\"config\":{\"downloadDir\":${jstr(cfg.download_dir.clone())},\"sequentialDownload\":${if cfg.sequential_download { "true" } else { "false" }},\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }},\"trackers\":${cfg.trackers.len()}},\"stream\":{\"tmdbKeyConfigured\":${if sdata.api_key.is_empty() { "false" } else { "true" }},\"openSubtitlesKeyConfigured\":${if sdata.os_api_key.is_empty() { "false" } else { "true" }},\"language\":${jstr(sdata.lang.clone())},\"source\":${jstr(sdata.source.clone())}},\"server\":{\"enabled\":${if scfg.enabled { "true" } else { "false" }},\"port\":${scfg.port},\"username\":${jstr(scfg.username.clone())},\"passwordConfigured\":true,\"allowLan\":${if scfg.allow_lan { "true" } else { "false" }},\"serverName\":${jstr(scfg.server_name.clone())},\"mediaDir\":${jstr(scfg.media_dir.clone())},\"libraryDir\":${jstr(scfg.library_dir.clone())}},\"ai\":{\"provider\":${jstr(cfg.ai_provider.clone())},\"model\":${jstr(cfg.ai_model.clone())},\"hermesProvider\":${jstr(cfg.ai_hermes_provider.clone())},\"dailySuggestions\":${if cfg.ai_daily_suggestions { "true" } else { "false" }}}}".clone()
     .Ok(out)
 }
 
@@ -549,7 +549,75 @@ pub fn ai_core_settings_set(key: str, value: str) -> Result<str, str> needs { st
         let out = "{\"ok\":true,\"key\":\"stream.lang\",\"value\":${jstr(lang.clone())},\"queued\":${if gui { "true" } else { "false" }}}".clone()
         return .Ok(out)
     }
-    .Err("Unsupported setting key. Allowed: sequentialDownload, stream.source, stream.lang.".clone())
+    if k == "ai.provider" {
+        let raw = ai_lower(v.clone())
+        let prov = if raw == "opencode" { "opencode".clone() } else if raw == "hermes" { "hermes".clone() } else if raw == "off" || raw == "disabled" || raw == "none" { "".clone() } else { return .Err("AI provider must be off, opencode or hermes.".clone()) }
+        let gui = CliSys.ui_running() != 0
+        if gui {
+            let queued = if prov.is_empty() { "-".clone() } else { prov.clone() }
+            if !ai_queue_command("set_ai_provider\t${queued.clone()}") { return .Err("Could not write the AI command queue.".clone()) }
+        } else {
+            let cfg = load_config()
+            cfg.ai_provider = prov.clone()
+            if !save_config(cfg.clone()) { return .Err("Could not save config.json.".clone()) }
+        }
+        let out = "{\"ok\":true,\"key\":\"ai.provider\",\"value\":${jstr(prov.clone())},\"queued\":${if gui { "true" } else { "false" }}}".clone()
+        return .Ok(out)
+    }
+    if k == "ai.model" {
+        let model = v.clone()
+        let gui = CliSys.ui_running() != 0
+        if gui {
+            let queued = if model.is_empty() { "-".clone() } else { model.clone() }
+            if !ai_queue_command("set_ai_model\t${queued.clone()}") { return .Err("Could not write the AI command queue.".clone()) }
+        } else {
+            let cfg = load_config()
+            cfg.ai_model = model.clone()
+            if !save_config(cfg.clone()) { return .Err("Could not save config.json.".clone()) }
+        }
+        let out = "{\"ok\":true,\"key\":\"ai.model\",\"value\":${jstr(model.clone())},\"queued\":${if gui { "true" } else { "false" }}}".clone()
+        return .Ok(out)
+    }
+    if k == "ai.hermesProvider" {
+        let hp = v.clone()
+        let gui = CliSys.ui_running() != 0
+        if gui {
+            let queued = if hp.is_empty() { "-".clone() } else { hp.clone() }
+            if !ai_queue_command("set_ai_hermes\t${queued.clone()}") { return .Err("Could not write the AI command queue.".clone()) }
+        } else {
+            let cfg = load_config()
+            cfg.ai_hermes_provider = hp.clone()
+            if !save_config(cfg.clone()) { return .Err("Could not save config.json.".clone()) }
+        }
+        let out = "{\"ok\":true,\"key\":\"ai.hermesProvider\",\"value\":${jstr(hp.clone())},\"queued\":${if gui { "true" } else { "false" }}}".clone()
+        return .Ok(out)
+    }
+    if k == "ai.dailySuggestions" {
+        let b = match ai_parse_bool(v.clone()) {
+            .Some(x) => x,
+            .None => return .Err("Value must be true or false.".clone()),
+        }
+        let gui = CliSys.ui_running() != 0
+        if gui {
+            if !ai_queue_command("set_ai_daily\t${if b { "1" } else { "0" }}") { return .Err("Could not write the AI command queue.".clone()) }
+        } else {
+            let cfg = load_config()
+            cfg.ai_daily_suggestions = b
+            if !save_config(cfg.clone()) { return .Err("Could not save config.json.".clone()) }
+        }
+        let out = "{\"ok\":true,\"key\":\"ai.dailySuggestions\",\"value\":${if b { "true" } else { "false" }},\"queued\":${if gui { "true" } else { "false" }}}".clone()
+        return .Ok(out)
+    }
+    .Err("Unsupported setting key. Allowed: sequentialDownload, stream.source, stream.lang, ai.provider, ai.model, ai.hermesProvider, ai.dailySuggestions.".clone())
+}
+
+fn ai_join_from(pos: Vec<str>, start: u64) -> str {
+    let out = ""
+    for i in start..pos.len() {
+        if i > start { out.push(" ") }
+        out.push(pos[i].clone())
+    }
+    out
 }
 
 fn ai_cli_help() -> str {
@@ -566,14 +634,19 @@ fn ai_cli_help() -> str {
     h.push("  torlink library play <id>\n")
     h.push("  torlink qr play <movie|tv> <tmdb-id> [--title T] [--source S] [--out PNG]\n")
     h.push("  torlink settings get\n")
-    h.push("  torlink settings set <sequentialDownload|stream.source|stream.lang> <value>\n")
+    h.push("  torlink settings set <sequentialDownload|stream.source|stream.lang|ai.provider|ai.model|ai.hermesProvider|ai.dailySuggestions> <value>\n")
+    h.push("  torlink ai status|test\n")
+    h.push("  torlink ai ask <prompt>\n")
+    h.push("  torlink ai suggestions [--refresh]\n")
+    h.push("  torlink ai fix-metadata\n")
+    h.push("  torlink ai organize-plan\n")
     h.push("  torlink mcp            Run the MCP stdio server (JSON-RPC 2.0)\n")
     h.push("  torlink help           Show this help\n\n")
     h.push("All commands output compact JSON. Secrets are never returned. Write actions queue to the desktop app (launched if needed).\n")
     h
 }
 
-pub fn ai_cli_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, http.Client, std.tasks.Tasks } {
+pub fn ai_cli_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, AiSys, http.Client, std.tasks.Tasks } {
     let pos = ai_positionals(args.clone())
     if pos.is_empty() {
         let _ = ai_write_out(ai_cli_help())
@@ -642,6 +715,25 @@ pub fn ai_cli_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             let src = match ai_flag_value(args.clone(), "--source".clone()) { .Some(v) => v, .None => "".clone() }
             let out = match ai_flag_value(args.clone(), "--out".clone()) { .Some(v) => v, .None => "".clone() }
             ai_core_movie_qr(mt, tmid, title, src, out)
+        }
+    } else if cmd == "ai" {
+        let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "status".clone() }
+        if sub == "status" {
+            .Ok(ai_provider_status())
+        } else if sub == "test" {
+            ai_task_test()
+        } else if sub == "ask" {
+            let prompt = ai_join_from(pos.clone(), 2u64)
+            ai_task_ask(prompt)
+        } else if sub == "suggestions" {
+            let refresh = ai_has_flag(args.clone(), "--refresh".clone())
+            ai_suggestions_result(refresh)
+        } else if sub == "fix-metadata" {
+            ai_task_metadata()
+        } else if sub == "organize-plan" {
+            ai_task_organize()
+        } else {
+            .Err("Unknown ai subcommand. Use status, test, ask, suggestions, fix-metadata or organize-plan.".clone())
         }
     } else if cmd == "settings" {
         let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "get".clone() }

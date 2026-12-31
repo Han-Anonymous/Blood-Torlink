@@ -447,6 +447,41 @@ fn draw_stream_row(s: AppState, title: str, sub: str, symbol: str, items: Vec<St
     }
 }
 
+fn draw_ai_picks(s: AppState, mut v: ui.View<Msg>) {
+    if s.ai_suggestions.len() == 0u64 { return }
+    let n = if s.ai_suggestions.len() < 4u64 { s.ai_suggestions.len() } else { 4u64 }
+    stream_section_title(mut v, "ai_picks_title", "sparkles", "AI picks for you".clone(), "Daily suggestions from your AI subscription".clone())
+    v.row("ai_picks_row", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        for i in 0..n {
+            let sug = s.ai_suggestions[i].clone()
+            let st = v.style(ui.Style {
+                bg: .Some(c_card()),
+                hover_bg: .Some(c_card_hover()),
+                border_w: 1.0,
+                border: .Some(c_border()),
+                hover_border: .Some(c_accent2().scale_alpha(0.55)),
+                radius: 11.0,
+                pad: ui.Insets.xy(10.0, 8.0),
+                animate: true,
+            })
+            v.col("ai_pick_${i}", ui.Box { w: .Fixed { pt: 196.0 }, h: .Hug, gap: 4.0, style: st }) { mut v =>
+                v.row("ai_pick_top_${i}", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    let yr = if sug.year > 0u64 { " (${sug.year})".clone() } else { "".clone() }
+                    v.text("t", truncate("${sug.title}${yr}", 24u64), ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
+                    v.space()
+                    if sug.media_type == "tv" { icon_pill(mut v, "k", "display", "TV", c_accent2(), 8.5) }
+                    else { icon_pill(mut v, "k", "video.fill", "Movie", c_good(), 8.5) }
+                }
+                let reason = if sug.reason.is_empty() { "Recommended by AI".clone() } else { sug.reason.clone() }
+                v.text("r", truncate(reason, 62u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                v.spacer("sp", .Fill, .Fixed { pt: 2.0 })
+                action_button(mut v, "ai_pick_btn_${i}", "magnifyingglass", "Find torrent", .Hug, 26.0, 3u64, .AiSuggestionTorrents(i))
+            }
+        }
+    }
+    v.spacer("ai_picks_gap", .Fill, .Fixed { pt: 4.0 })
+}
+
 fn draw_stream_home(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
     let sub = if s.stream_loading { "Loading trending titles..." } else { "Trending this week from TMDB  ·  ${s.stream_data.lang}" }
@@ -477,6 +512,7 @@ fn draw_stream_home(s: AppState, mut v: ui.View<Msg>) {
                 if s.stream_trending_movies.len() > 0u64 {
                     draw_stream_hero(s, mut v)
                 }
+                draw_ai_picks(s, mut v)
                 draw_stream_row(s, "Recommended for you".clone(), "Popular picks and your watch history".clone(), "sparkles", s.stream_recommended.clone(), "rec", mut v)
                 draw_stream_row(s, "Trending Movies".clone(), "This week".clone(), "video.fill", s.stream_trending_movies.clone(), "trm", mut v)
                 draw_stream_row(s, "Trending TV Shows".clone(), "This week".clone(), "display", s.stream_trending_tv.clone(), "trt", mut v)
@@ -684,6 +720,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         v.scroll("ll_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            draw_ai_picks(s, mut v)
             if s.local_items.len() == 0u64 {
                 let ec = card_style(mut v)
                 v.col("ll_empty", ui.Box { h: .Hug, gap: 10.0, align: .Center, style: ec }) { mut v =>

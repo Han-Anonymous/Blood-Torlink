@@ -24,7 +24,7 @@ fn prefetch_collect_backdrops(mut out: Vec<str>, list: Vec<StreamMedia>, max: u6
 }
 
 /// Entry point for `--prefetch` (optionally followed by `--force` to ignore metered status).
-pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys } {
+pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys, AiSys } {
     let meta_dir = meta_cache_dir()
     let image_dir = image_cache_dir()
     let cost = AppSys.net_cost()
@@ -71,6 +71,10 @@ pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sy
         let _ = thumb_prefetch_url(image_dir.clone(), url, 640u32, 360u32)
     }
     let _ = serve_enrich_metadata(key.clone(), lang.clone(), meta_dir.clone(), data_dir())
+    let acfg = load_config()
+    if !acfg.ai_provider.trim().is_empty() && acfg.ai_daily_suggestions && ai_daily_due() {
+        let _ = ai_task_daily()
+    }
     let _ = prefetch_update_stage()
     0u8
 }

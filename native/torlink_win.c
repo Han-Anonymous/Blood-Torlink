@@ -232,19 +232,45 @@ __declspec(dllexport) int32_t torlink_update_swap(
                 result = 2;
             } else {
                 Sleep(120);
-                if (MoveFileExW(self_w, target_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                BOOL moved = MoveFileExW(self_w, target_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                DWORD err = moved ? 0 : GetLastError();
+                wchar_t old_w[4200];
+                old_w[0] = L'\0';
+                if (!moved) {
+                    /* A background --serve or --prefetch process may still be running the
+                     * installed exe. Windows blocks replacing a running image, but allows
+                     * renaming it aside on the same volume; then move the new exe in. */
+                    swprintf(old_w, 4200, L"%ls.old", target_w);
+                    if (GetFileAttributesW(old_w) != INVALID_FILE_ATTRIBUTES && !DeleteFileW(old_w)) {
+                        swprintf(old_w, 4200, L"%ls.old2", target_w);
+                        DeleteFileW(old_w);
+                    }
+                    if (GetFileAttributesW(target_w) != INVALID_FILE_ATTRIBUTES &&
+                        MoveFileExW(target_w, old_w, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                        if (MoveFileExW(self_w, target_w, MOVEFILE_WRITE_THROUGH)) {
+                            moved = TRUE;
+                        } else {
+                            err = GetLastError();
+                            MoveFileExW(old_w, target_w, MOVEFILE_REPLACE_EXISTING);
+                            old_w[0] = L'\0';
+                        }
+                    } else {
+                        err = GetLastError();
+                    }
+                }
+                if (moved) {
                     wchar_t logpath[4096];
                     if (swprintf(logpath, 4096, L"%ls\\update-error.log", stage_w) > 0) DeleteFileW(logpath);
                     wchar_t infopath[4096];
                     if (swprintf(infopath, 4096, L"%ls\\stage.json", stage_w) > 0) DeleteFileW(infopath);
                     RemoveDirectoryW(stage_w);
+                    if (old_w[0] != L'\0') DeleteFileW(old_w);
                     if (relaunch != 0) {
                         result = torlink_launch_exe(target_w) ? 1 : 3;
                     } else {
                         result = 1;
                     }
                 } else {
-                    DWORD err = GetLastError();
                     wchar_t msg[512];
                     swprintf(msg, 512, L"Could not replace %ls (Win32 error %lu).", target_w, (unsigned long)err);
                     torlink_write_update_log(stage_w, msg);

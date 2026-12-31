@@ -188,3 +188,13 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified isolated flow: HEVC 10-bit clip transcoded to H.264 yuv420p + AAC stereo with new progress-enabled remux worker and auto-played; app stayed alive; output valid.
 - Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.2**.
+
+---
+
+# v0.12.3 - Auto-update replacement fix when background server is running
+
+- Root cause: installed app 0.12.0 kept showing update because staged 0.12.2 helper could not replace `torlink.exe` (Win32 error 5). The background `torlink.exe --serve` process runs from the installed exe path and locks the image, so `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING)` failed on every exit, leaving the staged update stuck and the update banner visible.
+- Fix in `torlink_update_swap` (`native/torlink_win.c`): if direct replace fails, rename the running target exe to `torlink.exe.old` on the same volume (Windows permits renaming a running image), move the staged exe into place, keep the old process alive, and delete `.old` when possible (cleaned on a later update if still locked). `.old2` fallback if `.old` itself is locked.
+- Verified with a live running target process: staged helper replaced target exe while old process stayed alive; target hash matched new build, no update-error.log, exit code 0.
+- Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.3**.

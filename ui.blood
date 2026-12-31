@@ -1344,7 +1344,8 @@ fn draw_update_card(s: AppState, mut v: ui.View<Msg>) {
                     let ready_msg = "v${s.update_ready_version} was downloaded, verified and is ready to install. It installs automatically the next time Torlink closes - no manual download or leftover files."
                     v.text("cu_ready_txt", ready_msg, ts(mut v, 12.0, ui.FACE_MEDIUM, c_good()))
                 } else if s.update_downloading {
-                    let dl_msg = "Downloading v${s.update_release.version} (${format_bytes(s.update_release.asset_size)}) in the background. Installation will be automatic."
+                    let dl_size = if s.update_release.asset_size > 0u64 { " (${format_bytes(s.update_release.asset_size)})".clone() } else { "".clone() }
+                    let dl_msg = "Downloading v${s.update_release.version}${dl_size} in the background. Installation will be automatic."
                     v.row("cu_dl_row", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                         ui.kit.spinner(mut v, "cu_dl_spin", 14.0, c_accent2())
                         v.text("cu_dl_txt", dl_msg, ts(mut v, 12.0, ui.FACE_MEDIUM, c_accent2()))
@@ -1367,7 +1368,8 @@ fn draw_update_card(s: AppState, mut v: ui.View<Msg>) {
                         action_button(mut v, "cu_retry", "arrow.clockwise", "Retry update", .Hug, 34.0, 0u64, .RetryUpdateDownload)
                         action_button(mut v, "cu_open", "arrow.up.right.square", "Release page", .Hug, 34.0, 1u64, .OpenUpdatePage)
                         if s.update_release.asset_is_exe {
-                            let asset_txt = "Asset: ${s.update_release.asset_name} (${format_bytes(s.update_release.asset_size)})".clone()
+                            let asset_sz = if s.update_release.asset_size > 0u64 { " (${format_bytes(s.update_release.asset_size)})".clone() } else { "".clone() }
+                            let asset_txt = "Asset: ${s.update_release.asset_name}${asset_sz}".clone()
                             v.text("cu_asset", truncate(asset_txt, 64u64), small_st)
                         }
                     } else {

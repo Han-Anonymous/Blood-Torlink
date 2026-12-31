@@ -1,10 +1,11 @@
 /// Update checking and unattended self-updates via public GitHub Releases for Torlink Desktop.
 namespace torlink
 
-pub const APP_VERSION: str = "0.12.6"
+pub const APP_VERSION: str = "0.12.7"
 pub const UPDATE_REPO: str = "Han-Anonymous/Blood-Torlink"
 pub const RELEASES_PAGE_URL: str = "https://github.com/Han-Anonymous/Blood-Torlink/releases"
 pub const LATEST_RELEASE_API: str = "https://api.github.com/repos/Han-Anonymous/Blood-Torlink/releases/latest"
+pub const LATEST_RELEASE_FEED: str = "https://github.com/Han-Anonymous/Blood-Torlink/releases.atom"
 pub const MPV_LATEST_URL: str = "https://github.com/Han-Anonymous/Blood-Torlink/releases/latest/download/mpv.exe"
 
 pub extern service UpdateSys {
@@ -135,19 +136,23 @@ pub fn release_date(published_at: str) -> str {
     t[0u64..10u64].clone()
 }
 
-fn update_get_text(url: str) -> Result<str, str> needs { http.Client } {
+fn update_get_text_with(url: str, accept: str, api_version: str) -> Result<str, str> needs { http.Client } {
     let raw_req = http.ClientRequest.get(url)
     let h1 = match (try raw_req.with_header("User-Agent", USER_AGENT)) {
         .Ok(r) => r,
         .Err(_) => return .Err("bad request header"),
     }
-    let h2 = match (try h1.with_header("Accept", "application/vnd.github+json")) {
+    let h2 = match (try h1.with_header("Accept", accept)) {
         .Ok(r) => r,
         .Err(_) => return .Err("bad request header"),
     }
-    let h3 = match (try h2.with_header("X-GitHub-Api-Version", "2022-11-28")) {
-        .Ok(r) => r,
-        .Err(_) => return .Err("bad request header"),
+    let h3 = if api_version.is_empty() {
+        h2
+    } else {
+        match (try h2.with_header("X-GitHub-Api-Version", api_version)) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("bad request header"),
+        }
     }
     let req = h3
         .with_timeout(http.ClientTimeout { total_ms: 15_000u64, connect_ms: 8_000u64, headers_ms: 12_000u64, idle_ms: 12_000u64 })
@@ -166,9 +171,149 @@ fn update_get_text(url: str) -> Result<str, str> needs { http.Client } {
     }
 }
 
-/// Queries the latest public GitHub Release. An empty `UpdateRelease.version` means
-/// the repository has no published releases yet.
+fn update_get_text(url: str) -> Result<str, str> needs { http.Client } {
+    update_get_text_with(url, "application/vnd.github+json".clone(), "2022-11-28".clone())
+}
+
+fn update_get_feed_text(url: str) -> Result<str, str> needs { http.Client } {
+    update_get_text_with(url, "application/atom+xml, application/xml;q=0.9, */*;q=0.8".clone(), "".clone())
+}
+
+fn update_find(text: str, needle: str) -> i64 {
+    let tb = std.bytes.of_str(text.clone())
+    let nb = std.bytes.of_str(needle.clone())
+    if nb.len() == 0u64 { return 0i64 }
+    if nb.len() > tb.len() { return -1i64 }
+    for i in 0..(tb.len() - nb.len() + 1u64) {
+        let ok = true
+        for j in 0..nb.len() {
+            if tb[i + j] != nb[j] { ok = false; break }
+        }
+        if ok { return i.to_i64() }
+    }
+    -1i64
+}
+
+fn update_between(text: str, open: str, close: str) -> str {
+    let a = update_find(text.clone(), open.clone())
+    if a < 0i64 { return "".clone() }
+    let start = a.to_u64() + open.len()
+    if start >= text.len() { return "".clone() }
+    let rest = text[start..text.len()].clone()
+    let b = update_find(rest.clone(), close.clone())
+    if b < 0i64 { return "".clone() }
+    rest[0u64..b.to_u64()].clone()
+}
+
+fn atom_element(block: str, tag: str) -> str {
+    let open = "<${tag}".clone()
+    let a = update_find(block.clone(), open.clone())
+    if a < 0i64 { return "".clone() }
+    let rest = block[a.to_u64()..block.len()].clone()
+    let gt = update_find(rest.clone(), ">".clone())
+    if gt < 0i64 { return "".clone() }
+    let start = gt.to_u64() + 1u64
+    if start >= rest.len() { return "".clone() }
+    let tail = rest[start..rest.len()].clone()
+    let close = "</${tag}>".clone()
+    let b = update_find(tail.clone(), close.clone())
+    if b < 0i64 { return "".clone() }
+    tail[0u64..b.to_u64()].clone()
+}
+
+fn xml_unescape(s: str) -> str {
+    let out = s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&apos;", "'")
+    out.replace("&amp;", "&").clone()
+}
+
+fn html_to_text(html: str) -> str {
+    let s = html.clone()
+        .replace("</h2>", "\n").replace("</h3>", "\n").replace("</h4>", "\n")
+        .replace("</p>", "\n").replace("</li>", "\n").replace("</div>", "\n")
+        .replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let rest = s[i..s.len()].clone()
+        let lt = update_find(rest.clone(), "<".clone())
+        if lt < 0i64 {
+            out.push(rest)
+            break
+        }
+        let a = i + lt.to_u64()
+        if a > i { out.push(s[i..a].clone()) }
+        let tag_rest = s[a..s.len()].clone()
+        let gt = update_find(tag_rest.clone(), ">".clone())
+        if gt < 0i64 { break }
+        let end = a + gt.to_u64() + 1u64
+        let low = std.text.ascii_lower_str(s[a..end].clone())
+        if low.starts_with("<p") || low.starts_with("<li") || low.starts_with("<h") || low.starts_with("<div") || low.starts_with("<tr") {
+            out.push("\n")
+        }
+        i = end
+    }
+    xml_unescape(out.trim().clone())
+}
+
+pub fn parse_release_feed(feed: str) -> Result<UpdateRelease, str> {
+    let entry = update_between(feed.clone(), "<entry>".clone(), "</entry>".clone())
+    if entry.is_empty() { return .Ok(UpdateRelease {}) }
+    let marker = "releases/tag/".clone()
+    let mi = update_find(entry.clone(), marker.clone())
+    if mi < 0i64 { return .Err("unsupported release feed".clone()) }
+    let mrest = entry[(mi.to_u64() + marker.len())..entry.len()].clone()
+    let q = update_find(mrest.clone(), "\"".clone())
+    if q <= 0i64 { return .Err("unsupported release feed".clone()) }
+    let tag = mrest[0u64..q.to_u64()].trim().clone()
+    let version = normalize_version_tag(tag.clone())
+    if version.is_empty() { return .Err("unsupported release tag".clone()) }
+    let raw_title = xml_unescape(atom_element(entry.clone(), "title".clone()))
+    let name = if raw_title.is_empty() { "Torlink Desktop v${version}".clone() } else { raw_title }
+    let updated = atom_element(entry.clone(), "updated".clone())
+    let content = atom_element(entry.clone(), "content".clone())
+    let notes = html_to_text(xml_unescape(content))
+    let url = "https://github.com/${UPDATE_REPO}/releases/tag/${tag}".clone()
+    let asset_name = "Blood-Torlink-${version}-win64.exe".clone()
+    let asset_url = "https://github.com/${UPDATE_REPO}/releases/download/${tag}/${asset_name}".clone()
+    .Ok(UpdateRelease {
+        version,
+        tag,
+        name,
+        url,
+        notes,
+        published_at: updated,
+        asset_name,
+        asset_size: 0u64,
+        asset_url,
+        asset_digest: "".clone(),
+        asset_is_exe: true,
+    })
+}
+
+fn check_latest_release_feed() -> Result<UpdateRelease, str> needs { http.Client } {
+    let text = match update_get_feed_text(LATEST_RELEASE_FEED.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    parse_release_feed(text)
+}
+
+/// Queries the latest public GitHub Release. Uses the non-rate-limited public
+/// releases Atom feed first (the GitHub REST API allows only 60 unauthenticated
+/// requests per hour per IP and answers HTTP 403 when exhausted), falling back
+/// to the API only if the feed request/parse fails. An empty
+/// `UpdateRelease.version` means the repository has no published releases yet.
 pub fn check_latest_release() -> Result<UpdateRelease, str> needs { http.Client } {
+    match check_latest_release_feed() {
+        .Ok(r) => .Ok(r),
+        .Err(feed_err) => match check_latest_release_api() {
+            .Ok(r) => .Ok(r),
+            .Err(_) => .Err(feed_err),
+        },
+    }
+}
+
+fn check_latest_release_api() -> Result<UpdateRelease, str> needs { http.Client } {
     let text = match update_get_text(LATEST_RELEASE_API.clone()) {
         .Ok(t) => t,
         .Err(e) => {
@@ -473,6 +618,24 @@ pub fn update_worker(reqs: std.sync.Channel<UpdateReq>, move evts: std.sync.Sink
             }
         }
     }
+}
+
+test "release feed parses latest entry" {
+    let feed = "<?xml version=\"1.0\"?><feed><entry><id>tag:github.com,2008:Repository/1/v1.2.3</id><updated>2026-01-02T03:04:05Z</updated><link rel=\"alternate\" type=\"text/html\" href=\"https://github.com/Han-Anonymous/Blood-Torlink/releases/tag/v1.2.3\"/><title>Torlink Desktop v1.2.3</title><content type=\"html\">&lt;h2&gt;Title&lt;/h2&gt;&lt;p&gt;Fixed things &amp;amp; more&lt;/p&gt;</content></entry></feed>"
+    let r = match parse_release_feed(feed.clone()) {
+        .Ok(v) => v,
+        .Err(_) => UpdateRelease {},
+    }
+    assert r.version == "1.2.3"
+    assert r.tag == "v1.2.3"
+    assert r.name == "Torlink Desktop v1.2.3"
+    assert r.published_at == "2026-01-02T03:04:05Z"
+    assert r.url == "https://github.com/Han-Anonymous/Blood-Torlink/releases/tag/v1.2.3"
+    assert r.asset_is_exe
+    assert r.asset_name == "Blood-Torlink-1.2.3-win64.exe"
+    assert r.asset_url == "https://github.com/Han-Anonymous/Blood-Torlink/releases/download/v1.2.3/Blood-Torlink-1.2.3-win64.exe"
+    assert r.notes.contains("Title")
+    assert r.notes.contains("Fixed things & more")
 }
 
 test "update versions compare numerically" {

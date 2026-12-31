@@ -232,3 +232,16 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified isolated: OSC hidden at startup after idle, shown on mouse move, hidden after 1s idle, hidden when cursor leaves and shown on re-entry; Space toggled pause both ways; Right/Left seeked about +10s/-10s; app stayed alive; status shows "Playing in native player".
 - Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.6**.
+
+---
+
+# v0.12.7 - Update check without GitHub API rate limits (HTTP 403 fix)
+
+- [x] Root cause: update checks used the unauthenticated GitHub REST API (`api.github.com/.../releases/latest`), which allows only 60 requests/hour per IP and returns HTTP 403 when exhausted (shared IPs/background prefetch make this likely). The app surfaced this as `Update check failed: HTTP 403`.
+- [x] Switched the primary update check to the public GitHub Releases Atom feed (`https://github.com/Han-Anonymous/Blood-Torlink/releases.atom`), which is not subject to the REST API rate limit. The parser extracts the latest tag, title, release URL, publish date and release notes; the standalone Windows executable asset URL is derived from the release tag (`releases/download/<tag>/Blood-Torlink-<version>-win64.exe`).
+- [x] GitHub REST API remains only as a fallback when the Atom feed request/parse fails. Auto-update/download/self-replace works with feed metadata (asset size/digest optional: size check and digest verification are skipped when absent, PE/signature checks still apply).
+- [x] Update UI omits unknown asset size instead of showing `0 B`.
+- [x] Added unit test for Atom feed parsing and asset URL construction.
+- Verified live check against the current release: Settings -> Updates shows "Installed: v0.12.6 - Latest release: v0.12.6 - You're up to date" (checked just now) with no API call.
+- Verification baseline: `blood check`, `blood test` (30/30), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.7**.

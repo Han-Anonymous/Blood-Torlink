@@ -176,3 +176,15 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified: probe returns needsTranscode=true for HEVC Main 10 MKV; end-to-end isolated GUI flow auto-transcoded a 3s HEVC clip to H.264 yuv420p + AAC stereo and stayed alive; manual ffmpeg transcode verified same output.
 - Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.1**.
+
+---
+
+# v0.12.2 - FFmpeg progress, external player menu, GPU transcode
+
+- [x] Live remux/transcode progress: native `torlink_ffmpeg_progress` (active/done/failed/percent/outSec/durSec/speed/fps/eta/mode) fed by FFmpeg `-progress pipe:1`; Local Library row shows progress bar, percent, mode (remux / GPU transcode / CPU transcode), speed, elapsed/total time and ETA.
+- [x] GPU acceleration: transcode path auto-detects `h264_nvenc`, `h264_qsv`, `h264_amf`, `h264_mf`; tries GPU encoder first and falls back to CPU libx264 on failure; remux stream-copy path needs no GPU. Failure logs kept at `<cache>.log`.
+- [x] Right-click Local Library card context menu: Play in Torlink theater, Open in external video player (`ShellExecuteW`), Open containing folder, Copy file path; Esc/backdrop close; hint in Local Library toolbar.
+- [x] Prevent concurrent remux jobs; cleanup old legacy cache; failure notice includes log path.
+- Verified isolated flow: HEVC 10-bit clip transcoded to H.264 yuv420p + AAC stereo with new progress-enabled remux worker and auto-played; app stayed alive; output valid.
+- Verification baseline: `blood check`, `blood test` (29/29), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.2**.

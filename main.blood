@@ -1032,6 +1032,10 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
 }
 
 fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, ServeSys, AppSys } {
+    if !s.local_pending_id.is_empty() {
+        set_notice(mut s, "FFmpeg is still preparing another video - wait for it to finish.", 2u64)
+        return
+    }
     stop_stream_player(mut s)
     let needs_tx = local_media_needs_transcode(it.path.clone())
     if local_ext_playable(it.container.clone()) && !needs_tx {
@@ -1071,8 +1075,34 @@ fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.
     s.local_pending_id = it.id.clone()
     s.local_pending_out = out
     s.local_pending_started = s.ticks
+    s.local_pending_pct = 0u64
+    s.local_pending_speed = 0u64
+    s.local_pending_out_sec = 0u64
+    s.local_pending_dur_sec = 0u64
+    s.local_pending_eta = 0u64
+    s.local_pending_mode = 0u64
+    s.local_progress_tick = 0u64
     let mode_txt = if needs_tx { "transcoding to H.264 MP4" } else { "remuxing to faststart MP4" }
     set_notice(mut s, "FFmpeg ${mode_txt} for ${truncate(local_item_label(it), 36u64)} - playback starts automatically when ready...", 2u64)
+}
+
+fn local_poll_ffmpeg_progress(mut s: AppState) needs { AppSys } {
+    let buf: Vec<u8> = Vec.filled(128u64, 0u8)
+    let dst = buf.slice_mut(0u64, 128u64)
+    let n = AppSys.ffmpeg_progress(mut dst)
+    if n <= 0 { return }
+    let text = match (try std.text.from_utf8(buf.slice(0u64, n.to_u64()))) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let f = text.split("\t")
+    if f.len() < 10u64 { return }
+    s.local_pending_pct = parse_u64_loose(f[3u64].clone())
+    s.local_pending_out_sec = parse_u64_loose(f[4u64].clone())
+    s.local_pending_dur_sec = parse_u64_loose(f[5u64].clone())
+    s.local_pending_speed = parse_u64_loose(f[6u64].clone())
+    s.local_pending_eta = parse_u64_loose(f[8u64].clone())
+    s.local_pending_mode = parse_u64_loose(f[9u64].clone())
 }
 
 fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs, AppSys, ServeSys, WebPlayer } {
@@ -1098,6 +1128,10 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
         local_rescan(mut s, true, false)
     }
     if !s.local_pending_id.is_empty() {
+        if s.local_progress_tick == 0u64 || s.ticks - s.local_progress_tick >= 2u64 {
+            s.local_progress_tick = s.ticks
+            local_poll_ffmpeg_progress(mut s)
+        }
         let out = s.local_pending_out.clone()
         if std.sys.Fs.exists(out.clone()) ?? false {
             let id = s.local_pending_id.clone()
@@ -1115,9 +1149,11 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
             let failed = std.sys.Fs.exists("${out}.failed".clone()) ?? false
             let timed_out = s.local_pending_started > 0u64 && s.ticks - s.local_pending_started > 18000u64
             if failed || timed_out {
+                let log_path = "${out}.log".clone()
                 s.local_pending_id = "".clone()
                 s.local_pending_out = "".clone()
-                set_notice(mut s, "FFmpeg remux failed or timed out for this file - try another file or install a full FFmpeg build.", 3u64)
+                let extra = if std.sys.Fs.exists(log_path.clone()) ?? false { " See ${truncate(log_path, 60u64)}" } else { "" }
+                set_notice(mut s, "FFmpeg preparation failed for this file.${extra}", 3u64)
             }
         }
     }
@@ -1984,6 +2020,7 @@ fn handle_msg(
         Msg.SetWorkspace(w) => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.local_ctx_open = false
             s.palette_open = false
             reset_stream_images(mut s)
             if w == 1u64 {
@@ -2006,6 +2043,7 @@ fn handle_msg(
         Msg.PickStreamView(view) => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.local_ctx_open = false
             s.palette_open = false
             s.workspace = 1u64
             s.screen = CAT_STREAM
@@ -3026,7 +3064,42 @@ fn handle_msg(
         }
         Msg.LocalPlay(it) => {
             s.palette_open = false
+            s.local_ctx_open = false
             local_play_item(mut s, it)
+        }
+        Msg.LocalCardMenu { item, x, y } => {
+            s.local_ctx_item = item
+            s.local_ctx_x = x
+            s.local_ctx_y = y
+            s.local_ctx_open = true
+        }
+        Msg.LocalContextClose => {
+            s.local_ctx_open = false
+        }
+        Msg.LocalOpenExternal(it) => {
+            s.local_ctx_open = false
+            let pb: Vec<u8> = std.bytes.of_str(it.path.clone())
+            if AppSys.open_external(pb.view_of()) == 1 {
+                set_notice(mut s, "Opened in external video player: ${truncate(local_item_label(it), 46u64)}", 1u64)
+            } else {
+                set_notice(mut s, "Could not open the external video player for this file.", 3u64)
+            }
+        }
+        Msg.LocalOpenFolder(it) => {
+            s.local_ctx_open = false
+            let (folder, _file) = local_split_path(it.path.clone())
+            match reveal_dir(folder) {
+                .Ok(_) => set_notice(mut s, "Opened containing folder.", 0u64),
+                .Err(e) => set_notice(mut s, "Could not open folder: ${truncate(e, 60u64)}", 3u64),
+            }
+        }
+        Msg.LocalCopyPath(it) => {
+            s.local_ctx_open = false
+            if copy_text(it.path.clone()) {
+                set_notice(mut s, "Copied file path to clipboard.", 1u64)
+            } else {
+                set_notice(mut s, "Could not write to the clipboard.", 3u64)
+            }
         }
         Msg.LocalFilterChanged(text) => {
             s.local_filter = text

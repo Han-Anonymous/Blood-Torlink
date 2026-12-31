@@ -307,6 +307,8 @@ pub extern service AppSys {
     fn ffmpeg_remux(input: [u8], output: [u8]) -> i32 = "torlink_ffmpeg_remux"
     fn ffmpeg_audio_langs(input: [u8], mut out: [u8]) -> i32 = "torlink_probe_audio_langs"
     fn media_needs_transcode(input: [u8]) -> i32 = "torlink_media_needs_transcode"
+    fn ffmpeg_progress(mut out: [u8]) -> i32 = "torlink_ffmpeg_progress"
+    fn open_external(path: [u8]) -> i32 = "torlink_open_external"
 }
 
 pub fn notify_user(title: str, body: str) -> bool needs { AppSys } {

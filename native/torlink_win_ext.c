@@ -16,6 +16,7 @@
 #include <shellapi.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -358,9 +359,7 @@ static int ffmpeg_capture_info(const wchar_t *ff, const wchar_t *input, char *bu
     return (int)len;
 }
 
-static int media_needs_transcode_w(const wchar_t *ff, const wchar_t *input) {
-    char buf[32768];
-    if (ffmpeg_capture_info(ff, input, buf, sizeof(buf)) <= 0) return 2;
+static int media_needs_transcode_buf(const char *buf) {
     const char *v = strstr(buf, "Video: ");
     if (!v) return 2;
     v += 7;
@@ -393,6 +392,29 @@ static int media_needs_transcode_w(const wchar_t *ff, const wchar_t *input) {
     return compatible ? 0 : 1;
 }
 
+static int64_t media_parse_duration_ms(const char *buf) {
+    const char *d = strstr(buf, "Duration: ");
+    if (!d) return 0;
+    d += 10;
+    int h = 0, m = 0;
+    double sec = 0.0;
+    if (sscanf(d, "%d:%d:%lf", &h, &m, &sec) != 3) return 0;
+    if (h < 0 || m < 0 || sec < 0.0) return 0;
+    return ((int64_t)h * 3600 + (int64_t)m * 60) * 1000 + (int64_t)(sec * 1000.0);
+}
+
+static int media_probe_w(const wchar_t *ff, const wchar_t *input, int64_t *duration_ms) {
+    char buf[32768];
+    if (duration_ms) *duration_ms = 0;
+    if (ffmpeg_capture_info(ff, input, buf, sizeof(buf)) <= 0) return 2;
+    if (duration_ms) *duration_ms = media_parse_duration_ms(buf);
+    return media_needs_transcode_buf(buf);
+}
+
+static int media_needs_transcode_w(const wchar_t *ff, const wchar_t *input) {
+    return media_probe_w(ff, input, NULL);
+}
+
 __declspec(dllexport) int32_t torlink_media_needs_transcode(const uint8_t *input, size_t input_len) {
     if (!input || input_len == 0) return 2;
     wchar_t ff[4096];
@@ -404,6 +426,201 @@ __declspec(dllexport) int32_t torlink_media_needs_transcode(const uint8_t *input
     return media_needs_transcode_w(ff, win);
 }
 
+/* ---------------- remux/transcode progress ---------------- */
+
+static volatile LONG g_rm_active = 0;
+static volatile LONG g_rm_done = 0;
+static volatile LONG g_rm_failed = 0;
+static volatile LONG g_rm_percent = 0;
+static volatile LONG g_rm_out_sec = 0;
+static volatile LONG g_rm_dur_sec = 0;
+static volatile LONG g_rm_speed_x100 = 0;
+static volatile LONG g_rm_fps_x10 = 0;
+static volatile LONG g_rm_eta_sec = 0;
+static volatile LONG g_rm_mode = 0; /* 0 copy, 1 CPU x264, 2 GPU encoder */
+
+static void remux_progress_reset(void) {
+    InterlockedExchange(&g_rm_active, 1);
+    InterlockedExchange(&g_rm_done, 0);
+    InterlockedExchange(&g_rm_failed, 0);
+    InterlockedExchange(&g_rm_percent, 0);
+    InterlockedExchange(&g_rm_out_sec, 0);
+    InterlockedExchange(&g_rm_speed_x100, 0);
+    InterlockedExchange(&g_rm_fps_x10, 0);
+    InterlockedExchange(&g_rm_eta_sec, 0);
+}
+
+__declspec(dllexport) int32_t torlink_ffmpeg_progress(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    int n = snprintf((char *)out, cap, "%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld\t%ld",
+                     (long)g_rm_active, (long)g_rm_done, (long)g_rm_failed,
+                     (long)g_rm_percent, (long)g_rm_out_sec, (long)g_rm_dur_sec,
+                     (long)g_rm_speed_x100, (long)g_rm_fps_x10, (long)g_rm_eta_sec,
+                     (long)g_rm_mode);
+    return n > 0 ? n : 0;
+}
+
+typedef struct {
+    HANDLE h;
+    int dur_sec;
+} RemuxProgressReader;
+
+static void remux_progress_line(const char *line, int dur_sec) {
+    if (strncmp(line, "out_time_us=", 12) == 0 || strncmp(line, "out_time_ms=", 12) == 0) {
+        long long us = atoll(line + 12);
+        long sec = (long)(us / 1000000LL);
+        if (sec >= 0) InterlockedExchange(&g_rm_out_sec, sec);
+    } else if (strncmp(line, "speed=", 6) == 0) {
+        double sp = atof(line + 6);
+        if (sp > 0.0 && sp < 1000.0) InterlockedExchange(&g_rm_speed_x100, (LONG)(sp * 100.0));
+    } else if (strncmp(line, "fps=", 4) == 0) {
+        double fps = atof(line + 4);
+        if (fps > 0.0 && fps < 1000.0) InterlockedExchange(&g_rm_fps_x10, (LONG)(fps * 10.0));
+    }
+    if (dur_sec > 0) {
+        long out = (long)g_rm_out_sec;
+        long pct = out * 100L / dur_sec;
+        if (pct < 0) pct = 0;
+        if (pct > 99) pct = 99;
+        InterlockedExchange(&g_rm_percent, pct);
+        long spx = (long)g_rm_speed_x100;
+        if (spx > 0) {
+            double sp = (double)spx / 100.0;
+            long rem = dur_sec - out;
+            if (rem < 0) rem = 0;
+            long eta = (long)((double)rem / sp);
+            InterlockedExchange(&g_rm_eta_sec, eta);
+        }
+    }
+}
+
+static DWORD WINAPI remux_progress_thread(LPVOID arg) {
+    RemuxProgressReader *r = (RemuxProgressReader *)arg;
+    char chunk[4096];
+    char line[1024];
+    size_t ll = 0;
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(r->h, chunk, sizeof(chunk), &got, NULL) || got == 0) break;
+        for (DWORD i = 0; i < got; i++) {
+            char c = chunk[i];
+            if (c == '\r') continue;
+            if (c == '\n') {
+                line[ll] = 0;
+                if (ll > 0) remux_progress_line(line, r->dur_sec);
+                ll = 0;
+            } else if (ll + 1 < sizeof(line)) {
+                line[ll++] = c;
+            }
+        }
+    }
+    if (ll > 0) {
+        line[ll] = 0;
+        remux_progress_line(line, r->dur_sec);
+    }
+    return 0;
+}
+
+static int ffmpeg_has_encoder(const wchar_t *ff, const char *name) {
+    wchar_t cmd[4200];
+    swprintf(cmd, 4200, L"\"%ls\" -hide_banner -encoders", ff);
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return 0;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    BOOL ok = CreateProcessW(ff, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) { CloseHandle(rd); return 0; }
+    WaitForSingleObject(pi.hProcess, 6000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    char buf[32768];
+    size_t len = 0;
+    for (;;) {
+        DWORD got = 0;
+        if (len + 1 >= sizeof(buf)) break;
+        if (!ReadFile(rd, buf + len, (DWORD)(sizeof(buf) - 1 - len), &got, NULL) || got == 0) break;
+        len += got;
+    }
+    CloseHandle(rd);
+    buf[len] = 0;
+    return strstr(buf, name) != NULL;
+}
+
+static const wchar_t *ffmpeg_pick_hw_encoder(const wchar_t *ff) {
+    if (ffmpeg_has_encoder(ff, "h264_nvenc")) return L"h264_nvenc";
+    if (ffmpeg_has_encoder(ff, "h264_qsv")) return L"h264_qsv";
+    if (ffmpeg_has_encoder(ff, "h264_amf")) return L"h264_amf";
+    if (ffmpeg_has_encoder(ff, "h264_mf")) return L"h264_mf";
+    return NULL;
+}
+
+static int remux_run_attempt(const wchar_t *ff, const wchar_t *cmd, const wchar_t *temp, const wchar_t *logp, int dur_sec, LONG mode) {
+    DeleteFileW(temp);
+    DeleteFileW(logp);
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE out_r = NULL, out_w = NULL;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) return 0;
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    HANDLE logh = CreateFileW(logp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul;
+    si.hStdOutput = out_w;
+    si.hStdError = (logh != INVALID_HANDLE_VALUE) ? logh : out_w;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    BOOL ok = CreateProcessW(NULL, (LPWSTR)cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(out_w);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) {
+        CloseHandle(out_r);
+        if (logh != INVALID_HANDLE_VALUE) CloseHandle(logh);
+        return 0;
+    }
+    InterlockedExchange(&g_rm_mode, mode);
+    InterlockedExchange(&g_rm_out_sec, 0);
+    InterlockedExchange(&g_rm_percent, 0);
+    InterlockedExchange(&g_rm_speed_x100, 0);
+    InterlockedExchange(&g_rm_fps_x10, 0);
+    InterlockedExchange(&g_rm_eta_sec, 0);
+    RemuxProgressReader rd;
+    rd.h = out_r;
+    rd.dur_sec = dur_sec;
+    HANDLE rth = CreateThread(NULL, 0, remux_progress_thread, &rd, 0, NULL);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (rth) { WaitForSingleObject(rth, 4000); CloseHandle(rth); }
+    CloseHandle(out_r);
+    if (logh != INVALID_HANDLE_VALUE) CloseHandle(logh);
+    int result = (code == 0 && GetFileAttributesW(temp) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+    if (!result) DeleteFileW(temp);
+    return result;
+}
+
 static DWORD WINAPI remux_thread_proc(LPVOID arg) {
     RemuxJob *job = (RemuxJob *)arg;
     wchar_t temp[2200], failed[2200], logp[2200], cmd[9000];
@@ -413,51 +630,66 @@ static DWORD WINAPI remux_thread_proc(LPVOID arg) {
     DeleteFileW(failed);
     DeleteFileW(temp);
     DeleteFileW(logp);
-    int transcode = media_needs_transcode_w(job->ffmpeg, job->input);
+    int64_t dur_ms = 0;
+    int transcode = media_probe_w(job->ffmpeg, job->input, &dur_ms);
+    int dur_sec = (int)(dur_ms / 1000);
+    if (dur_sec < 0) dur_sec = 0;
+    InterlockedExchange(&g_rm_dur_sec, dur_sec);
+    remux_progress_reset();
+    int ok = 0;
     if (transcode == 0) {
         swprintf(cmd, 9000,
-                 L"\"%ls\" -y -hide_banner -loglevel error -i \"%ls\" -map 0:v:0? -map 0:a:0? -sn -dn -c:v copy -c:a aac -b:a 192k -ac 2 -movflags +faststart \"%ls\"",
+                 L"\"%ls\" -y -hide_banner -loglevel error -nostats -progress pipe:1 -i \"%ls\" -map 0:v:0? -map 0:a:0? -sn -dn -c:v copy -c:a aac -b:a 192k -ac 2 -movflags +faststart \"%ls\"",
                  job->ffmpeg, job->input, temp);
+        ok = remux_run_attempt(job->ffmpeg, cmd, temp, logp, dur_sec, 0);
     } else {
-        swprintf(cmd, 9000,
-                 L"\"%ls\" -y -hide_banner -loglevel error -i \"%ls\" -map 0:v:0? -map 0:a:0? -sn -dn -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -profile:v high -c:a aac -b:a 192k -ac 2 -movflags +faststart \"%ls\"",
-                 job->ffmpeg, job->input, temp);
-    }
-    SECURITY_ATTRIBUTES sa;
-    ZeroMemory(&sa, sizeof(sa));
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE logh = CreateFileW(logp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    STARTUPINFOW si;
-    memset(&si, 0, sizeof(si));
-    si.cb = sizeof(si);
-    if (logh != INVALID_HANDLE_VALUE) {
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = nul;
-        si.hStdOutput = logh;
-        si.hStdError = logh;
-    }
-    PROCESS_INFORMATION pi;
-    memset(&pi, 0, sizeof(pi));
-    int ok = 0;
-    if (CreateProcessW(NULL, cmd, NULL, NULL, logh != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        DWORD code = 1;
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        if (code == 0 && GetFileAttributesW(temp) != INVALID_FILE_ATTRIBUTES) {
-            if (MoveFileExW(temp, job->output, MOVEFILE_REPLACE_EXISTING)) ok = 1;
+        const wchar_t *hw = ffmpeg_pick_hw_encoder(job->ffmpeg);
+        if (hw != NULL) {
+            if (wcscmp(hw, L"h264_nvenc") == 0) {
+                swprintf(cmd, 9000,
+                         L"\"%ls\" -y -hide_banner -loglevel error -nostats -progress pipe:1 -i \"%ls\" -map 0:v:0? -map 0:a:0? -sn -dn -c:v h264_nvenc -preset p4 -tune hq -rc vbr -cq 23 -b:v 0 -pix_fmt yuv420p -c:a aac -b:a 192k -ac 2 -movflags +faststart \"%ls\"",
+                         job->ffmpeg, job->input, temp);
+            } else if (wcscmp(hw, L"h264_qsv") == 0) {
+                swprintf(cmd, 9000,
+                         L"\"%ls\" -y -hide_banner -loglevel error -nostats -progress pipe:1 -i \"%ls\" -map 0:v:0? -map 0:a:0? -sn -dn -c:v h264_qsv -global_quality 23 -pix_fmt nv12 -c:a aac -b:a 192k -ac 2 -movflags +faststart \"%ls\"",
+                         job->ffmpeg, job->input, temp);
+            } else if (wcscmp(hw, L"h264_amf") == 0) {
+                swprintf(cmd, 9000,
+                         L"\"%ls\" -y -hide_banner -loglevel error -nostats -progress pipe:1 -i \"%ls\" -map 0:v:0? -map 0:a:0? -sn -dn -c:v h264_amf -quality balanced -rc cqp -qp_i 23 -qp_p 23 -pix_fmt yuv420p -c:a aac -b:a 192k -ac 2 -movflags +faststart \"%ls\"",
+                         job->ffmpeg, job->input, temp);
+            } else {
+                swprintf(cmd, 9000,
+                         L"\"%ls\" -y -hide_banner -loglevel error -nostats -progress pipe:1 -i \"%ls\" -map 0:v:0? -map 0:a:0? -sn -dn -c:v h264_mf -rate_control quality -quality 70 -pix_fmt yuv420p -c:a aac -b:a 192k -ac 2 -movflags +faststart \"%ls\"",
+                         job->ffmpeg, job->input, temp);
+            }
+            ok = remux_run_attempt(job->ffmpeg, cmd, temp, logp, dur_sec, 2);
+            if (!ok) DeleteFileW(logp);
         }
-        if (!ok) DeleteFileW(temp);
+        if (!ok) {
+            swprintf(cmd, 9000,
+                     L"\"%ls\" -y -hide_banner -loglevel error -nostats -progress pipe:1 -i \"%ls\" -map 0:v:0? -map 0:a:0? -sn -dn -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p -profile:v high -c:a aac -b:a 192k -ac 2 -movflags +faststart \"%ls\"",
+                     job->ffmpeg, job->input, temp);
+            ok = remux_run_attempt(job->ffmpeg, cmd, temp, logp, dur_sec, 1);
+        }
     }
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (logh != INVALID_HANDLE_VALUE) CloseHandle(logh);
-    if (ok) DeleteFileW(logp);
+    if (ok) {
+        if (MoveFileExW(temp, job->output, MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(logp);
+            InterlockedExchange(&g_rm_percent, 100);
+            InterlockedExchange(&g_rm_active, 0);
+            InterlockedExchange(&g_rm_done, 1);
+            InterlockedExchange(&g_rm_failed, 0);
+        } else {
+            DeleteFileW(temp);
+            ok = 0;
+        }
+    }
     if (!ok) {
         HANDLE h = CreateFileW(failed, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        InterlockedExchange(&g_rm_active, 0);
+        InterlockedExchange(&g_rm_done, 0);
+        InterlockedExchange(&g_rm_failed, 1);
     }
     free(job);
     return 0;
@@ -478,10 +710,22 @@ __declspec(dllexport) int32_t torlink_ffmpeg_remux(const uint8_t *input, size_t 
     if (!find_ffmpeg_w(job->ffmpeg, 4096)) { free(job); return 0; }
     wcsncpy(job->input, win, 2047);
     wcsncpy(job->output, wout, 2047);
+    remux_progress_reset();
     HANDLE th = CreateThread(NULL, 0, remux_thread_proc, job, 0, NULL);
     if (!th) { free(job); return 0; }
     CloseHandle(th);
     return 1;
+}
+
+__declspec(dllexport) int32_t torlink_open_external(const uint8_t *path, size_t path_len) {
+    if (!path || path_len == 0) return 0;
+    wchar_t wpath[2048];
+    int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)path, (int)path_len, wpath, 2047);
+    if (n <= 0) return 0;
+    wpath[n] = 0;
+    if (GetFileAttributesW(wpath) == INVALID_FILE_ATTRIBUTES) return 0;
+    HINSTANCE r = ShellExecuteW(NULL, L"open", wpath, NULL, NULL, SW_SHOWNORMAL);
+    return ((INT_PTR)r > 32) ? 1 : 0;
 }
 
 /* ---------------- AI CLI / MCP stdio helpers ---------------- */

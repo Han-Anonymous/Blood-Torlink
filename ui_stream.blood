@@ -690,6 +690,75 @@ fn local_card(s: AppState, it: LocalItem, width: f32, key: str, mut v: ui.View<M
             v.row("tone_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(tone), corners: .Circle }) }) { mut _v => }
         }
     }
+    v.on_input_masked(ui.InputMask.of(.Down), |move ev| -> ui.Reply<Msg> {
+        match ev.kind {
+            ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(Msg.LocalCardMenu {
+                item: it.clone(),
+                x: ev.rect.x + ev.x,
+                y: ev.rect.y + ev.y,
+            }),
+            _ => ui.Reply.Pass,
+        }
+    })
+}
+
+pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
+    if !s.local_ctx_open { return }
+    let it = s.local_ctx_item.clone()
+    if it.id.is_empty() { return }
+    let tone = if it.kind == "episode" { ui.Color.srgb(96u8, 165u8, 250u8, 1.0) } else { ui.Color.srgb(52u8, 211u8, 153u8, 1.0) }
+    let vp = v.vp()
+    let menu_w = 286.0
+    let est_h = 268.0
+    let max_x = if vp.w - menu_w - 10.0 > 10.0 { vp.w - menu_w - 10.0 } else { 10.0 }
+    let max_y = if vp.h - est_h - 10.0 > 10.0 { vp.h - est_h - 10.0 } else { 10.0 }
+    let mx = s.local_ctx_x.clamp(10.0, max_x)
+    let my = s.local_ctx_y.clamp(10.0, max_y)
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("local_ctx_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.LocalContextClose)
+        let bd_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(5u8, 4u8, 10u8, 0.30)) })
+        v.col("lctx_backdrop", ui.Box { w: .Fill, h: .Fill, style: bd_st }) { mut v =>
+            v.on_click(Msg.LocalContextClose)
+        }
+        v.col("lctx_pos", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("lctx_top", .Fill, .Fixed { pt: my })
+            v.row("lctx_mid", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.spacer("lctx_left", .Fixed { pt: mx }, .Fixed { pt: 1.0 })
+                let top = ui.Color.over_srgb(c_panel(), tone, 0.16)
+                let menu_st = v.style(ui.Style {
+                    overlay: true,
+                    blocks_input: true,
+                    bg: .Some(c_panel()),
+                    gradient: .Some(ui.Gradient { from: top, to: c_panel(), vertical: true, rim_alpha: 0.40 }),
+                    border_w: 1.0,
+                    border: .Some(tone.scale_alpha(0.58)),
+                    radius: 14.0,
+                    pad: ui.Insets.all(7.0),
+                    shadow_blur: 28.0,
+                    shadow_dy: 10.0,
+                    shadow_alpha: 0.55,
+                    animate: true,
+                })
+                v.col("lctx_menu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+                    v.row("lctx_head", ui.Box { h: .Hug, align: .Center, gap: 9.0, pad: ui.Insets.xy(4.0, 4.0) }) { mut v =>
+                        stream_poster_box(s, it.poster.clone(), 38.0, 57.0, 6.0, "lctx_poster", mut v)
+                        v.col("lctx_head_info", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("lctx_title", truncate(local_item_label(it.clone()), 30u64), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                            let sub = "${it.container}  /  ${local_item_subtitle(it.clone())}".clone()
+                            v.text("lctx_meta", truncate(sub, 32u64), ts(mut v, 10.0, ui.FACE_MEDIUM, c_muted()))
+                        }
+                    }
+                    let sep_st = v.style(ui.Style { bg: .Some(c_border()) })
+                    v.rect("lctx_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                    ctx_item(mut v, "lctx_play", "play.circle", c_accent2(), "Play in Torlink theater", "".clone(), .LocalPlay(it.clone()))
+                    ctx_item(mut v, "lctx_ext", "arrow.up.right.square", c_good(), "Open in external video player", "Default app".clone(), .LocalOpenExternal(it.clone()))
+                    ctx_item(mut v, "lctx_folder", "folder", c_warn(), "Open containing folder", "".clone(), .LocalOpenFolder(it.clone()))
+                    ctx_item(mut v, "lctx_copy", "doc.on.doc", c_accent2(), "Copy file path", "".clone(), .LocalCopyPath(it.clone()))
+                }
+            }
+        }
+    }
 }
 
 fn local_grid(s: AppState, items: Vec<LocalItem>, prefix: str, mut v: ui.View<Msg>) {
@@ -742,6 +811,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
             if !s.local_filter.is_empty() {
                 action_button(mut v, "ll_clear_filter", "xmark", "Clear", .Hug, 32.0, 3u64, .LocalFilterChanged("".clone()))
             }
+            v.text("ll_ctx_hint", "Right-click a card: external player / folder".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             v.space()
             if s.local_ffmpeg {
                 icon_pill(mut v, "ll_ff_pill", "checkmark.circle.fill", "FFmpeg ready", c_good(), 10.0)
@@ -758,7 +828,22 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
         if !s.local_pending_id.is_empty() {
             v.row("ll_remux_row", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
                 ui.kit.spinner(mut v, "ll_remux_spin", 15.0, c_warn())
-                v.text("ll_remux_txt", "FFmpeg is preparing your video (remux or H.264 transcode to MP4) - playback will start automatically when ready.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_warn()))
+                let mode_txt = if s.local_pending_mode == 2u64 { "GPU transcode".clone() } else if s.local_pending_mode == 1u64 { "CPU transcode".clone() } else { "FFmpeg remux".clone() }
+                v.col("ll_remux_col", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+                    let pct = if s.local_pending_pct > 100u64 { 100u64 } else { s.local_pending_pct }
+                    let head = "Preparing video - ${mode_txt}  -  ${pct}%".clone()
+                    v.text("ll_remux_txt", head, ts(mut v, 11.5, ui.FACE_MEDIUM, c_warn()))
+                    let pfrac: f32 = pct.to_f32() / 100.0
+                    v.row("ll_remux_prog_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        ui.kit.progress_bar(mut v, "ll_remux_prog", pfrac, 320.0, .Dark)
+                        let sp = s.local_pending_speed.to_f32() / 100.0
+                        let out_s = s.local_pending_out_sec
+                        let dur_s = s.local_pending_dur_sec
+                        let eta_s = s.local_pending_eta
+                        let detail = "${format_clock_ms(out_s * 1000u64)} / ${format_clock_ms(dur_s * 1000u64)}  -  ${sp}x  -  ETA ${format_clock_ms(eta_s * 1000u64)}".clone()
+                        v.text("ll_remux_detail", detail, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                    }
+                }
             }
         }
         v.scroll("ll_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>

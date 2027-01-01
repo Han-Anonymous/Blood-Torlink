@@ -422,7 +422,34 @@ try {
         Start-Sleep -Milliseconds 300
     }
     Assert $aliasHistMerged "aliases/search-history additive merge did not converge"
-    Write-Host 'ok: settings, state, watchlist and saved-search/alias/history additive merges + tombstones converged'
+    # Large watch-history union (> 8 KB, beyond the old fixed sync record limit).
+    $waBuild = ''
+    $wbBuild = ''
+    for ($i = 0; $i -lt 150; $i++) {
+        $waBuild += "$(1798900000 + $i)`tstart`titema$i`tmovie`t$i`tBulkA-$i`t`t0`t0`tlocal`tTorlink`tDesktop`t0`t600`t0`t0`tDrama`n"
+        $wbBuild += "$(1798910000 + $i)`tstart`titemB$i`tmovie`t$i`tBulkB-$i`t`t0`t0`tlocal`tTorlink`tDesktop`t0`t600`t0`t0`tDrama`n"
+    }
+    [IO.File]::WriteAllText((Get-ProfileFile 'a' 'data\watch-history.tsv'), $waBuild)
+    [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\watch-history.tsv'), $wbBuild)
+    $deadline = [DateTime]::UtcNow.AddSeconds(35)
+    $whMerged = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $waPath = Get-ProfileFile 'a' 'data\watch-history.tsv'
+        $wbPath = Get-ProfileFile 'b' 'data\watch-history.tsv'
+        $wa = @(Get-Content $waPath -ErrorAction SilentlyContinue | Where-Object { $_ })
+        $wb = @(Get-Content $wbPath -ErrorAction SilentlyContinue | Where-Object { $_ })
+        if ($wa.Count -ge 300 -and $wb.Count -ge 300) {
+            $sa = ($wa | Sort-Object) -join "`n"
+            $sb = ($wb | Sort-Object) -join "`n"
+            if ($sa -eq $sb -and $sa -match 'BulkA-149' -and $sa -match 'BulkB-149') { $whMerged = $true; break }
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $whMerged "large watch-history union did not converge"
+    Assert ((Get-Item (Get-ProfileFile 'a' 'data\watch-history.tsv')).Length -gt 8192) "watch-history test fixture is not large enough"
+    $whRecA = Get-Content (Get-ProfileFile 'a' 'data\peer-sync-records.tsv') | Where-Object { $_ -match '^watch:history\t' } | Select-Object -First 1
+    Assert ($whRecA -and (($whRecA -split "`t")[1].Length -gt 16384)) "watch-history sync record was not stored beyond the old 8 KB limit"
+    Write-Host 'ok: settings, state, watchlist, large watch-history and saved-search/alias/history additive merges converged'
     # Three-machine pairwise mesh: C pairs with A and B, syncs library/settings.
     $exp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 600
     [IO.File]::WriteAllText((Get-ProfileFile 'a' 'data\peer-pair.txt'), "PAIR0002`t$exp`n")

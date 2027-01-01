@@ -2060,7 +2060,13 @@ fn draw_machines_settings_card(s: AppState, mut v: ui.View<Msg>) {
     let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
     let small_st = ts(mut v, 11.0, ui.FACE_REGULAR, c_faint())
     let card = card_style(mut v)
-    let local_name = if s.serve_cfg.server_name.trim().is_empty() { s.serve_cfg.username.clone() } else { s.serve_cfg.server_name.clone() }
+    let local_name = if !s.local_machine_name.trim().is_empty() {
+        s.local_machine_name.clone()
+    } else if s.serve_cfg.server_name.trim().is_empty() {
+        s.serve_cfg.username.clone()
+    } else {
+        s.serve_cfg.server_name.clone()
+    }
     let local_id = if s.serve_cfg.server_id.len() >= 8u64 { s.serve_cfg.server_id[0u64..8u64].clone() } else { s.serve_cfg.server_id.clone() }
     let online = peer_online_count(s.peers.clone())
     v.col("card_machines", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
@@ -2071,6 +2077,13 @@ fn draw_machines_settings_card(s: AppState, mut v: ui.View<Msg>) {
             v.space()
             action_button(mut v, "cm_refresh", "arrow.clockwise", "Refresh", .Hug, 32.0, 1u64, .PeerRefresh)
             action_button(mut v, "cm_sync", "arrow.triangle.2.circlepath", "Sync now", .Hug, 32.0, 1u64, .PeerSyncNow)
+        }
+        v.row("cm_name_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let f_st = field_style(mut v)
+            let spec_name = ui.FieldSpec { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 34.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("cm_machine_name", "Machine name shown to paired PCs", s.peer_machine_name_input.clone(), spec_name, |move text| Msg.PeerMachineNameChanged(text))
+            action_button(mut v, "cm_machine_name_save", "checkmark", "Save name", .Hug, 34.0, 0u64, .PeerMachineNameSave)
+            v.text("cm_name_hint", "Blank uses the computer name; paired PCs update on the next sync.", small_st)
         }
         if !s.peer_msg.is_empty() {
             let mc = if s.peer_msg_ok { c_good() } else { c_bad() }
@@ -2156,6 +2169,15 @@ fn draw_machines_settings_card(s: AppState, mut v: ui.View<Msg>) {
                         v.text("cm_peer_sub", truncate(sub, 96u64), small_st)
                     }
                     v.space()
+                    if s.peer_rename_id == p.id {
+                        let rf_st = field_style(mut v)
+                        let spec_rn = ui.FieldSpec { w: .Fixed { pt: 150.0 }, h: .Fixed { pt: 30.0 }, style: rf_st, font: .Some(ui.Font.sized(11.5, ui.FACE_REGULAR)) }
+                        v.field("cm_rn_field_${i}", "machine name", s.peer_rename_input.clone(), spec_rn, |move text| Msg.PeerRenameChanged(text))
+                        action_button(mut v, "cm_rn_save_${i}", "checkmark", "Save", .Hug, 30.0, 0u64, .PeerRenameSave)
+                        action_button(mut v, "cm_rn_cancel_${i}", "xmark", "Cancel", .Hug, 30.0, 1u64, .PeerRenameCancel)
+                    } else {
+                        action_button(mut v, "cm_rn_${i}", "pencil", "Rename", .Hug, 30.0, 1u64, .PeerRenameStart(p.id.clone()))
+                    }
                     let is_dest = s.download_dest == p.id
                     action_button(mut v, "cm_dest_${i}", if is_dest { "checkmark.circle.fill" } else { "arrow.down.to.line" }, if is_dest { "Download dest" } else { "Set destination" }, .Hug, 30.0, if is_dest { 4u64 } else { 3u64 }, .PeerSetDest(if is_dest { "__local".clone() } else { p.id.clone() }))
                     action_button(mut v, "cm_rem_${i}", "trash", "Remove", .Hug, 30.0, 2u64, .PeerRemove(p.id.clone()))

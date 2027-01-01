@@ -20,7 +20,7 @@ extern int32_t torlink_secret_hmac_hex(const uint8_t *key, size_t key_len,
 
 #define PEER_MAX_RECORDS 4096
 #define PEER_MAX_REC_LEN 512
-#define PEER_MAX_VAL_LEN 8192
+#define PEER_MAX_SYNC_VALUE (4u * 1024u * 1024u)
 
 typedef struct {
     char id[64];
@@ -32,7 +32,7 @@ typedef struct {
 
 typedef struct {
     char key[PEER_MAX_REC_LEN];
-    char value[PEER_MAX_VAL_LEN];
+    char *value;
     int64_t updated_at;
     char origin[64];
     int64_t rev;
@@ -93,6 +93,10 @@ static int peer_status_counts(int *total, int *online) {
 static void peer_machine_name(char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = 0;
+    if (g_cfg.machine_name[0]) {
+        copy_str(out, cap, g_cfg.machine_name);
+        return;
+    }
     if (g_cfg.server_name[0] && strcmp(g_cfg.server_name, "Torlink Stream") != 0) {
         copy_str(out, cap, g_cfg.server_name);
         return;
@@ -657,6 +661,14 @@ static void peer_handle_downloads(Req *r, char segs[TSERVER_MAX_SEGS][256], int 
     (void)who;
 }
 
+static void peer_sync_free(PeerSyncRec *recs, int count) {
+    if (!recs) return;
+    for (int i = 0; i < count; i++) {
+        free(recs[i].value);
+        recs[i].value = NULL;
+    }
+}
+
 static void peer_sync_load(PeerSyncRec *recs, int *count) {
     peer_paths();
     *count = 0;
@@ -671,12 +683,25 @@ static void peer_sync_load(PeerSyncRec *recs, int *count) {
         PeerSyncRec *rec = &recs[(*count)++];
         memset(rec, 0, sizeof(*rec));
         copy_str(rec->key, sizeof(rec->key), f[0]);
-        unsigned char buf[6000];
-        size_t blen = 0;
-        if (peer_hex_decode(f[1], buf, sizeof(buf) - 1, &blen)) {
-            if (blen >= sizeof(rec->value)) blen = sizeof(rec->value) - 1;
-            memcpy(rec->value, buf, blen);
-            rec->value[blen] = 0;
+        size_t hxlen = f[1] ? strlen(f[1]) : 0;
+        if (hxlen > 0 && (hxlen & 1u) == 0 && hxlen / 2u <= PEER_MAX_SYNC_VALUE) {
+            size_t cap = hxlen / 2u;
+            unsigned char *buf = (unsigned char *)malloc(cap + 1u);
+            if (buf) {
+                size_t blen = 0;
+                if (peer_hex_decode(f[1], buf, cap, &blen)) {
+                    rec->value = (char *)malloc(blen + 1u);
+                    if (rec->value) {
+                        if (blen) memcpy(rec->value, buf, blen);
+                        rec->value[blen] = 0;
+                    }
+                }
+                free(buf);
+            }
+        }
+        if (!rec->value) {
+            rec->value = (char *)malloc(1u);
+            if (rec->value) rec->value[0] = 0;
         }
         rec->updated_at = strtoll(f[2], NULL, 10);
         copy_str(rec->origin, sizeof(rec->origin), f[3]);
@@ -693,13 +718,21 @@ static void peer_sync_save(PeerSyncRec *recs, int count) {
     for (int i = 0; i < count; i++) {
         char keyc[PEER_MAX_REC_LEN];
         peer_clean_field(keyc, sizeof(keyc), recs[i].key);
-        char hx[PEER_MAX_VAL_LEN * 2 + 8];
-        peer_hex_encode((const unsigned char *)recs[i].value, strlen(recs[i].value), hx, sizeof(hx));
-        char line[PEER_MAX_VAL_LEN * 2 + 1024];
-        snprintf(line, sizeof(line), "%s\t%s\t%lld\t%s\t%lld\t%d\n",
-                 keyc, hx, (long long)recs[i].updated_at, recs[i].origin,
-                 (long long)recs[i].rev, recs[i].tombstone ? 1 : 0);
-        sb_add(&b, line);
+        const char *val = recs[i].value ? recs[i].value : "";
+        size_t vlen = strlen(val);
+        char *hx = (char *)malloc(vlen * 2u + 1u);
+        if (!hx) continue;
+        peer_hex_encode((const unsigned char *)val, vlen, hx, vlen * 2u + 1u);
+        size_t lcap = PEER_MAX_REC_LEN + vlen * 2u + 512u;
+        char *line = (char *)malloc(lcap);
+        if (line) {
+            snprintf(line, lcap, "%s\t%s\t%lld\t%s\t%lld\t%d\n",
+                     keyc, hx, (long long)recs[i].updated_at, recs[i].origin,
+                     (long long)recs[i].rev, recs[i].tombstone ? 1 : 0);
+            sb_add(&b, line);
+            free(line);
+        }
+        free(hx);
     }
     write_file_atomic_utf8(g_peer_sync_records_path, b.p ? b.p : "", b.n);
     sb_free(&b);
@@ -734,7 +767,7 @@ static void peer_handle_sync(Req *r, const PeerRec *who) {
             first = 0;
             sb_ch(&b, '{');
             sb_kv_str(&b, "key", recs[i].key, 0);
-            sb_kv_str(&b, "value", recs[i].value, 1);
+            sb_kv_str(&b, "value", recs[i].value ? recs[i].value : "", 1);
             sb_kv_ll(&b, "updated_at", (long long)recs[i].updated_at, 1);
             sb_kv_str(&b, "origin", recs[i].origin, 1);
             sb_kv_ll(&b, "rev", (long long)recs[i].rev, 1);
@@ -746,6 +779,7 @@ static void peer_handle_sync(Req *r, const PeerRec *who) {
         sb_ch(&b, '}');
         respond_json(r->sock, 200, &b);
         sb_free(&b);
+        peer_sync_free(recs, n);
         free(recs);
         return;
     }
@@ -783,18 +817,23 @@ static void peer_handle_sync(Req *r, const PeerRec *who) {
                     }
                 }
                 size_t olen = (size_t)(p - start);
-                if (olen == 0 || olen > 7000) break;
-                char obj[7008];
+                if (olen == 0 || olen > PEER_MAX_SYNC_VALUE) break;
+                char *obj = (char *)malloc(olen + 1u);
+                if (!obj) break;
                 memcpy(obj, start, olen);
                 obj[olen] = 0;
-                char key[PEER_MAX_REC_LEN] = "", value[PEER_MAX_VAL_LEN] = "", origin[64] = "";
+                char key[PEER_MAX_REC_LEN] = "", origin[64] = "";
                 int64_t updated_at = 0;
                 int tomb = 0;
                 json_str_value(obj, "key", key, sizeof(key));
-                json_str_value(obj, "value", value, sizeof(value));
                 json_i64_value(obj, "updated_at", &updated_at);
                 json_str_value(obj, "origin", origin, sizeof(origin));
                 json_bool_value(obj, "tombstone", &tomb);
+                char *value = (char *)malloc(olen + 1u);
+                if (!value) { free(obj); break; }
+                value[0] = 0;
+                json_str_value(obj, "value", value, olen + 1u);
+                free(obj);
                 if (key[0]) {
                     if (!origin[0]) copy_str(origin, sizeof(origin), who ? who->id : "remote");
                     int found = -1;
@@ -812,9 +851,11 @@ static void peer_handle_sync(Req *r, const PeerRec *who) {
                             else slot = n++;
                         }
                         if (slot >= 0) {
-                            memset(&recs[slot], 0, sizeof(PeerSyncRec));
+                            free(recs[slot].value);
+                            recs[slot].value = NULL;
                             copy_str(recs[slot].key, sizeof(recs[slot].key), key);
-                            copy_str(recs[slot].value, sizeof(recs[slot].value), value);
+                            recs[slot].value = value;
+                            value = NULL;
                             recs[slot].updated_at = updated_at;
                             copy_str(recs[slot].origin, sizeof(recs[slot].origin), origin);
                             recs[slot].rev = ++maxrev;
@@ -823,6 +864,7 @@ static void peer_handle_sync(Req *r, const PeerRec *who) {
                         }
                     }
                 }
+                free(value);
             }
         }
         if (changed) peer_sync_save(recs, n);
@@ -834,6 +876,7 @@ static void peer_handle_sync(Req *r, const PeerRec *who) {
         sb_ch(&b, '}');
         respond_json(r->sock, 200, &b);
         sb_free(&b);
+        peer_sync_free(recs, n);
         free(recs);
         return;
     }
@@ -848,6 +891,7 @@ static void peer_respond_events(Req *r) {
         int n = 0;
         peer_sync_load(recs, &n);
         for (int i = 0; i < n; i++) if (recs[i].rev > cursor) cursor = recs[i].rev;
+        peer_sync_free(recs, n);
         free(recs);
     }
     SB b;

@@ -3928,6 +3928,66 @@ fn handle_msg(
                 set_notice(mut s, "Could not write the pairing code to the clipboard.", 3u64)
             }
         }
+        Msg.PeerMachineNameChanged(text) => {
+            s.peer_machine_name_input = text
+        }
+        Msg.PeerMachineNameSave => {
+            let clean = truncate(s.peer_machine_name_input.trim().clone(), 48u64)
+            s.serve_cfg.machine_name = clean.clone()
+            if save_serve_cfg(s.serve_cfg.clone()) {
+                s.peer_machine_name_input = clean.clone()
+                s.local_machine_name = peer_machine_name_resolve(clean.clone(), s.serve_cfg.server_name.clone())
+                if clean.is_empty() {
+                    s.peer_msg = "Machine name cleared - using computer/server name.".clone()
+                    set_notice(mut s, "Machine name reset to ${truncate(s.local_machine_name.clone(), 40u64)}.", 1u64)
+                } else {
+                    s.peer_msg = "Machine name saved: ${clean}. Paired PCs update it on the next sync.".clone()
+                    set_notice(mut s, "Machine name saved: ${truncate(clean, 40u64)}", 1u64)
+                }
+                s.peer_msg_ok = true
+            } else {
+                s.peer_msg = "Could not save the machine name.".clone()
+                s.peer_msg_ok = false
+                set_notice(mut s, "Could not save the machine name.", 3u64)
+            }
+        }
+        Msg.PeerRenameStart(id) => {
+            s.peer_rename_id = id.clone()
+            s.peer_rename_input = "".clone()
+            for p in s.peers.clone() {
+                if p.id == id { s.peer_rename_input = p.name.clone(); break }
+            }
+        }
+        Msg.PeerRenameChanged(text) => {
+            s.peer_rename_input = text
+        }
+        Msg.PeerRenameSave => {
+            let id = s.peer_rename_id.clone()
+            let clean = s.peer_rename_input.trim().clone()
+            if id.is_empty() {
+                s.peer_rename_id = "".clone()
+            } else if clean.is_empty() {
+                s.peer_msg = "Enter a name for the paired machine.".clone()
+                s.peer_msg_ok = false
+            } else if peer_rename(id.clone(), clean.clone()) {
+                s.peer_rename_id = "".clone()
+                s.peer_rename_input = "".clone()
+                s.peers = peer_load_peers()
+                s.local_items = local_library_with_peers()
+                s.local_loaded = true
+                s.peer_downloads = peer_load_remote_downloads()
+                s.peer_msg = "Renamed paired machine to ${clean}.".clone()
+                s.peer_msg_ok = true
+                set_notice(mut s, "Renamed paired machine to ${truncate(clean, 40u64)}", 1u64)
+            } else {
+                s.peer_msg = "Could not rename that paired machine.".clone()
+                s.peer_msg_ok = false
+            }
+        }
+        Msg.PeerRenameCancel => {
+            s.peer_rename_id = "".clone()
+            s.peer_rename_input = "".clone()
+        }
         Msg.PeerPairSubmit => {
             let url = s.peer_url_input.trim().clone()
             let code = s.peer_code_input.trim().clone()
@@ -4662,6 +4722,8 @@ pub fn main() -> u8 {
         state.cache_images = cache_image_count()
         state.cache_meta = cache_meta_count()
         state.serve_cfg = load_serve_cfg()
+        state.peer_machine_name_input = state.serve_cfg.machine_name.clone()
+        state.local_machine_name = peer_machine_name_resolve(state.serve_cfg.machine_name.clone(), state.serve_cfg.server_name.clone())
         state.os_key_input = state.stream_data.os_api_key.clone()
         state.ai_model_input = state.config.ai_model.clone()
         state.ai_hermes_input = state.config.ai_hermes_provider.clone()

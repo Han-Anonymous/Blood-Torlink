@@ -574,3 +574,15 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] Added unit coverage for remote-label selection and interop assertions that all three test machines store the other machines' labels (`Machine A`/`Machine B`/`Machine C`), never their own.
 - Verification baseline: `blood check`, `blood test` (51/51), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
 - Release version: **0.12.32**.
+
+---
+
+# v0.12.33 - Large sync records, single server listener, config JSON + machine rename
+
+- [x] **Watch-history / large sync record fix:** native peer sync storage now allocates record values dynamically instead of using the 8 KB `PEER_MAX_VAL_LEN` stack/array buffers; sync GET/POST parse and serialize multi-megabyte record objects. Large watch history (419 lines / 71 KB on Hanzalah-Swift) no longer truncates to an empty record or ping-pongs every 2 seconds. The sync snapshot/apply paths also write the merged append-only watch history back to the local file so both peers converge instead of leaving the authoring side stale.
+- [x] **Single server listener:** `torlink_serve_run` now uses `SO_EXCLUSIVEADDRUSE` on Windows (replacing `SO_REUSEADDR`) and a per-profile exclusive lock file (`serve.lock`) that works across Windows sessions, so a second `--serve` process exits immediately instead of both processes listening on port 8096 and racing the 2-second peer sync loop.
+- [x] **Config JSON:** fixed `config_to_json` to close each custom indexer object with `}`; `load_config` rewrites repaired legacy malformed config back to valid JSON; added config/indexer round-trip and legacy repair tests.
+- [x] **Machines UX:** Settings > Machines now shows each machine's resolved display name, lets you save a custom machine name (persisted in `serve.json` as `machine_name`, advertised to peers on sync), and rename paired machines locally via a Rename inline field. Custom peer labels are stored in `peer-custom-names.tsv` and preserved against automatic machine-name refreshes; cached remote library rows and download cards pick up the new label.
+- [x] Interop test now writes >15 KB disjoint watch histories on A and B and asserts full convergence plus a >16 KB encoded sync record.
+- Verification baseline: `blood check`, `blood test` (54/54), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
+- Release version: **0.12.33**.

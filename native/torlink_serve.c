@@ -60,6 +60,7 @@ typedef struct {
     int allow_lan;
     char server_id[64];
     char server_name[96];
+    char machine_name[96];
     char media_dir[1024];
     char library_dir[1024];
 } ServeCfg;
@@ -632,6 +633,7 @@ static int load_cfg_file(ServeCfg *out) {
     copy_str(out->password, sizeof(out->password), "");
     copy_str(out->server_id, sizeof(out->server_id), "");
     copy_str(out->server_name, sizeof(out->server_name), "Torlink Stream");
+    copy_str(out->machine_name, sizeof(out->machine_name), "");
     out->media_dir[0] = 0;
     char *txt = NULL;
     if (!read_file_utf8(g_cfg_path, &txt, NULL)) return 0;
@@ -645,6 +647,7 @@ static int load_cfg_file(ServeCfg *out) {
     json_bool_value(txt, "allow_lan", &out->allow_lan);
     json_str_value(txt, "server_id", out->server_id, sizeof(out->server_id));
     json_str_value(txt, "server_name", out->server_name, sizeof(out->server_name));
+    json_str_value(txt, "machine_name", out->machine_name, sizeof(out->machine_name));
     free(txt);
     if (out->username[0] == 0) copy_str(out->username, sizeof(out->username), "torlink");
     if (out->server_name[0] == 0) copy_str(out->server_name, sizeof(out->server_name), "Torlink Stream");
@@ -664,6 +667,7 @@ static int cfg_equal(const ServeCfg *a, const ServeCfg *b) {
            a->allow_lan == b->allow_lan &&
            strcmp(a->server_id, b->server_id) == 0 &&
            strcmp(a->server_name, b->server_name) == 0 &&
+           strcmp(a->machine_name, b->machine_name) == 0 &&
            strcmp(a->media_dir, b->media_dir) == 0 &&
            strcmp(a->library_dir, b->library_dir) == 0;
 }
@@ -8300,7 +8304,22 @@ static DWORD WINAPI client_thread_proc(LPVOID arg) {
 }
 
 static HANDLE g_singleton = NULL;
+static HANDLE g_serve_lock = INVALID_HANDLE_VALUE;
 static volatile LONG g_serve_active = 0;
+
+static void serve_release_lock(void) {
+    if (g_serve_lock != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_serve_lock);
+        g_serve_lock = INVALID_HANDLE_VALUE;
+    }
+}
+
+static int serve_acquire_lock(void) {
+    char path[1300];
+    snprintf(path, sizeof(path), "%s\\serve.lock", g_data_dir);
+    g_serve_lock = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    return g_serve_lock != INVALID_HANDLE_VALUE ? 1 : 0;
+}
 
 __declspec(dllexport) int32_t torlink_serve_active(void) {
     return (int32_t)InterlockedCompareExchange(&g_serve_active, 0, 0);
@@ -8315,14 +8334,20 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
     wchar_t mutex_name[128];
     wcscpy(mutex_name, L"Local\\TorlinkServeSingleton");
     wchar_t multi[8];
-    if (GetEnvironmentVariableW(L"TORLINK_MULTI_INSTANCE", multi, 8) > 0 && multi[0] == L'1') {
+    int allow_multi = GetEnvironmentVariableW(L"TORLINK_MULTI_INSTANCE", multi, 8) > 0 && multi[0] == L'1';
+    if (allow_multi) {
         swprintf(mutex_name, 128, L"Local\\TorlinkServeSingleton-%lu", (unsigned long)GetCurrentProcessId());
     }
+    if (!serve_acquire_lock()) return 0;
     g_singleton = CreateMutexW(NULL, TRUE, mutex_name);
-    if (!g_singleton) return 0;
+    if (!g_singleton) {
+        serve_release_lock();
+        return 0;
+    }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(g_singleton);
         g_singleton = NULL;
+        serve_release_lock();
         return 0;
     }
     InitializeCriticalSection(&g_lock);
@@ -8351,6 +8376,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
         ReleaseMutex(g_singleton);
         CloseHandle(g_singleton);
         g_singleton = NULL;
+        serve_release_lock();
         return 1;
     }
     SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -8361,10 +8387,15 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
         ReleaseMutex(g_singleton);
         CloseHandle(g_singleton);
         g_singleton = NULL;
+        serve_release_lock();
         return 1;
     }
     int opt = 1;
+#ifdef SO_EXCLUSIVEADDRUSE
+    setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&opt, sizeof(opt));
+#else
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, sizeof(opt));
+#endif
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
@@ -8380,6 +8411,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
         ReleaseMutex(g_singleton);
         CloseHandle(g_singleton);
         g_singleton = NULL;
+        serve_release_lock();
         return 1;
     }
     g_listen_sock = ls;
@@ -8480,6 +8512,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
     ReleaseMutex(g_singleton);
     CloseHandle(g_singleton);
     g_singleton = NULL;
+    serve_release_lock();
     return 0;
 }
 

@@ -188,12 +188,13 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
     if text.is_empty() || !text.starts_with("{") {
         return Config { download_dir: default_dir, trackers: [], indexers: [] }
     }
-    let text = cfg_repair_legacy(text)
-    let raw: Vec<u8> = std.bytes.of_str(text)
+    let repaired = cfg_repair_legacy(text.clone())
+    let needs_rewrite = repaired != text
+    let raw: Vec<u8> = std.bytes.of_str(repaired)
     let root = std.json.Cursor.new(raw)
     let dir = cfg_read_str(root, "downloadDir")
     let download_dir = if dir.trim().is_empty() { default_dir } else { dir.trim().clone() }
-    Config {
+    let cfg = Config {
         download_dir,
         trackers: cfg_read_str_array(root, "trackers"),
         indexers: cfg_read_indexers(root),
@@ -204,6 +205,8 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
         ai_hermes_provider: cfg_read_str(root, "aiHermesProvider"),
         ai_daily_suggestions: cfg_read_bool(root, "aiDailySuggestions", false),
     }
+    if needs_rewrite { let _ = save_config(cfg.clone()) }
+    cfg
 }
 
 pub fn config_to_json(cfg: Config) -> str {
@@ -221,7 +224,7 @@ pub fn config_to_json(cfg: Config) -> str {
             if k > 0u64 { out.push(",") }
             out.push(jstr(ix.categories[k].clone()))
         }
-        out.push("]")
+        out.push("]}")
     }
     out.push("]")
     out.push(",\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }}")
@@ -504,4 +507,33 @@ test "network cost classification and cache hashing" {
     assert !net_cost_is_unmetered(0xFFFFFFFFu32)
     assert cache_hash_hex("torlink".clone()) == cache_hash_hex("torlink".clone())
     assert cache_hash_hex("a".clone()) != cache_hash_hex("b".clone())
+}
+
+test "config json serializes custom indexers as valid JSON" {
+    let cfg = Config {
+        download_dir: "C:\\Downloads\\torlink".clone(),
+        indexers: [IndexerCfg { name: "Custom".clone(), url: "http://example.test/?q={query}".clone(), categories: ["movies".clone(), "tv".clone()] }],
+        close_to_tray: true,
+        sequential_download: false,
+        ai_provider: "opencode".clone(),
+        ai_model: "model-x".clone(),
+    }
+    let text = config_to_json(cfg)
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw)
+    let ixs = cfg_read_indexers(root)
+    assert ixs.len() == 1u64 && ixs[0u64].name == "Custom" && ixs[0u64].categories.len() == 2u64
+    assert cfg_read_bool(root, "closeToTray", false)
+    assert !cfg_read_bool(root, "sequentialDownload", true)
+    assert cfg_read_str(root, "aiModel") == "model-x"
+}
+
+test "legacy malformed config repair keeps trailing fields" {
+    let legacy = "{\"downloadDir\":\"C:\\\\dl\",\"trackers\":[],\"indexers\":[]},\"closeToTray\":true,\"sequentialDownload\":false,\"aiProvider\":\"opencode\",\"aiModel\":\"m\",\"aiHermesProvider\":\"\",\"aiDailySuggestions\":false}"
+    let repaired = cfg_repair_legacy(legacy.clone())
+    let raw: Vec<u8> = std.bytes.of_str(repaired)
+    let root = std.json.Cursor.new(raw)
+    assert cfg_read_str(root, "downloadDir") == "C:\\dl"
+    assert cfg_read_bool(root, "closeToTray", false)
+    assert cfg_read_str(root, "aiModel") == "m"
 }

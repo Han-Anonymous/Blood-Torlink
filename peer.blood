@@ -112,6 +112,7 @@ pub fn peer_transfers_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer
 pub fn peer_remote_secrets_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-remote-secrets.tsv" }
 pub fn peer_secret_sent_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-secret-sent.tsv" }
 pub fn peer_transfer_cache_dir() -> str needs { std.sys.Env } { "${local_app_data()}\\torlink\\cache\\peer-transfers" }
+pub fn peer_custom_names_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-custom-names.tsv" }
 
 fn peer_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read_text(path)?) } catch {
@@ -172,14 +173,54 @@ pub fn peer_local_id() -> str needs { std.sys.Env, std.sys.Fs, SecretSys } {
     secret_random_hex(32u64)
 }
 
+pub fn peer_machine_name_pick(machine_name: str, server_name: str, computer_name: str) -> str {
+    let mn = machine_name.trim().clone()
+    if !mn.is_empty() { return mn }
+    let sn = server_name.trim().clone()
+    if !sn.is_empty() && sn != "Torlink Stream" { return sn }
+    let cn = computer_name.trim().clone()
+    if cn.is_empty() { "Torlink PC".clone() } else { cn }
+}
+
+pub fn peer_machine_name_resolve(machine_name: str, server_name: str) -> str needs { std.sys.Env } {
+    let computer_name = match std.sys.Env.var("COMPUTERNAME") {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    peer_machine_name_pick(machine_name, server_name, computer_name)
+}
+
 pub fn peer_local_name() -> str needs { std.sys.Env, std.sys.Fs, SecretSys } {
     let cfg = load_serve_cfg()
-    let sn = cfg.server_name.trim().clone()
-    if !sn.is_empty() && sn != "Torlink Stream" { return sn }
-    match std.sys.Env.var("COMPUTERNAME") {
-        .Some(v) => if v.trim().is_empty() { "Torlink PC".clone() } else { v.trim().clone() },
-        .None => "Torlink PC".clone(),
+    peer_machine_name_resolve(cfg.machine_name.clone(), cfg.server_name.clone())
+}
+
+fn peer_custom_name_get(id: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if peer_read_opt(peer_custom_names_path()) is .Some(t) {
+        for line in t.lines() {
+            let f = line.split("\t")
+            if f.len() >= 2u64 && f[0u64] == id { return f[1u64].trim().clone() }
+        }
     }
+    "".clone()
+}
+
+fn peer_custom_name_set(id: str, name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let existing = match peer_read_opt(peer_custom_names_path()) { .Some(t) => t, .None => "".clone() }
+    let out = ""
+    let replaced = false
+    for line in existing.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() >= 2u64 && f[0u64] == id {
+            out.push("${id}\t${name}\n")
+            replaced = true
+        } else if f.len() >= 2u64 {
+            out.push("${line}\n")
+        }
+    }
+    if !replaced { out.push("${id}\t${name}\n") }
+    peer_write_text(peer_custom_names_path(), out)
 }
 
 /// Picks the other machine's label from a pairing response without ever
@@ -231,6 +272,10 @@ pub fn peer_load_peers() -> Vec<PeerInfo> needs { std.sys.Env, std.sys.Fs, Secre
             }
         }
     }
+    for i in 0..out.len() {
+        let cname = peer_custom_name_get(out[i].id.clone())
+        if !cname.is_empty() { out[i].name = cname }
+    }
     out
 }
 
@@ -264,6 +309,74 @@ pub fn peer_save_peer(p: PeerInfo) -> bool needs { std.sys.Env, std.sys.Fs, Secr
     }
     if !replaced { out.push(p.clone()) }
     peer_save_peers(out)
+}
+
+fn peer_library_rename_label(text: str, id: str, new_name: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() >= 21u64 && f[0u64] == id {
+            let rebuilt = ""
+            for i in 0..f.len() {
+                if i > 0u64 { rebuilt.push("\t") }
+                if i == 19u64 { rebuilt.push(new_name.clone()) } else { rebuilt.push(f[i].clone()) }
+            }
+            out.push(rebuilt)
+            out.push("\n")
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn peer_rename_table_label(text: str, id: str, id_col: u64, name_col: u64, new_name: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() > id_col && f.len() > name_col && f[id_col] == id {
+            let rebuilt = ""
+            for i in 0..f.len() {
+                if i > 0u64 { rebuilt.push("\t") }
+                if i == name_col { rebuilt.push(new_name.clone()) } else { rebuilt.push(f[i].clone()) }
+            }
+            out.push(rebuilt)
+            out.push("\n")
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn peer_rename(id: str, new_name: str) -> bool needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let clean = peer_clean(new_name)
+    if id.is_empty() || clean.is_empty() { return false }
+    let exists = false
+    for e in peer_load_peers() {
+        if e.id == id { exists = true; break }
+    }
+    if !exists { return false }
+    if !peer_custom_name_set(id.clone(), clean.clone()) { return false }
+    let peers = peer_load_peers()
+    if !peer_save_peers(peers) { return false }
+    let lib = match peer_read_opt(peer_library_path()) { .Some(t) => t, .None => "".clone() }
+    if !lib.is_empty() {
+        let _ = peer_write_text(peer_library_path(), peer_library_rename_label(lib, id.clone(), clean.clone()))
+    }
+    let dl = match peer_read_opt(peer_downloads_path()) { .Some(t) => t, .None => "".clone() }
+    if !dl.is_empty() {
+        let _ = peer_write_text(peer_downloads_path(), peer_rename_table_label(dl, id.clone(), 0u64, 1u64, clean.clone()))
+    }
+    let tr = match peer_read_opt(peer_transfers_path()) { .Some(t) => t, .None => "".clone() }
+    if !tr.is_empty() {
+        let _ = peer_write_text(peer_transfers_path(), peer_rename_table_label(tr, id, 1u64, 2u64, clean))
+    }
+    true
 }
 
 pub fn peer_remove(id: str) -> bool needs { std.sys.Env, std.sys.Fs, SecretSys } {
@@ -1806,9 +1919,12 @@ fn peer_sync_snapshot_local(recs: Vec<PeerSyncRec>, origin: str, now_ms: u64) ->
         let old = if existing is .Some(i) { out[i].value.clone() } else { "".clone() }
         let merged = peer_union_lines(old.clone(), wh_local.clone())
         if merged != old {
-            let (r2, ch) = peer_sync_set_local(out.clone(), "watch:history", merged, origin.clone(), now_ms)
+            let (r2, ch) = peer_sync_set_local(out.clone(), "watch:history", merged.clone(), origin.clone(), now_ms)
             out = r2
             if ch { changed = true }
+        }
+        if merged != wh_local {
+            let _ = peer_write_text(watch_history_path(), merged)
         }
     }
     let _ = peer_baseline_save(baseline);
@@ -1845,7 +1961,7 @@ fn peer_sync_apply_local(recs: Vec<PeerSyncRec>, origin: str, now: u64) needs { 
     for r in recs.clone() {
         let key = r.key.clone()
         if r.tombstone { continue }
-        if r.origin == origin && !peer_is_collection_key(key.clone()) { continue }
+        if r.origin == origin && !peer_is_collection_key(key.clone()) && key != "watch:history" { continue }
         let val = r.value.clone()
         let handled = true
         if key.starts_with("state:") {
@@ -2044,7 +2160,8 @@ fn peer_sync_with(peer: PeerInfo, local_id: str, recs_in: Vec<PeerSyncRec>, now_
             p.last_sync = now_secs
             if (try std.json.decode<PeerSyncGetResp>(text.clone())) is .Ok(resp) {
                 let remote_name = resp.machine_name.trim().clone()
-                if !remote_name.is_empty() && resp.machine_name != p.name {
+                if !remote_name.is_empty() && remote_name != p.name
+                    && peer_custom_name_get(p.id.clone()).is_empty() {
                     p.name = remote_name
                 }
                 for r in resp.records.clone() {
@@ -2613,4 +2730,19 @@ test "peer pairing labels the remote machine instead of our own name" {
     // Older server echoed the caller's own name in `name`; don't store that.
     assert peer_remote_display_name("HANZALAH-SWIFT".clone(), "Torlink Stream".clone(), "HANZALAH-SWIFT".clone()) == "Torlink Stream"
     assert peer_remote_display_name("".clone(), "".clone(), "A".clone()) == "Torlink PC"
+}
+
+test "peer machine name precedence and custom peer label rewrite" {
+    assert peer_machine_name_pick("My PC".clone(), "Torlink Stream".clone(), "HOST".clone()) == "My PC"
+    assert peer_machine_name_pick("".clone(), "Living Room".clone(), "HOST".clone()) == "Living Room"
+    assert peer_machine_name_pick("".clone(), "Torlink Stream".clone(), "HOST".clone()) == "HOST"
+    assert peer_machine_name_pick("".clone(), "".clone(), "  ".clone()) == "Torlink PC"
+    let row_a = "pid\ta\tcanon\tmovie\tTitle\tbase\tname\t2024\tseries\t0\t0\tmkv\t10\t0\toverview\tgenres\t7.0\ttmdb\tposter\tOLD LABEL\thttp://x\tsubs"
+    let row_b = "pid2\tb\tcanon\tmovie\tOther\tbase\tname\t2025\tseries\t0\t0\tmkv\t10\t0\toverview\tgenres\t7.0\ttmdb\tposter\tOTHER LABEL\thttp://y\tsubs"
+    let txt = "${row_a}\n${row_b}\n".clone()
+    let out = peer_library_rename_label(txt, "pid".clone(), "NEW LABEL".clone())
+    assert out.contains("NEW LABEL")
+    assert !out.contains("OLD LABEL")
+    assert out.contains("OTHER LABEL")
+    assert !out.contains("\tNEW LABEL\thttp://y")
 }

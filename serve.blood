@@ -32,6 +32,7 @@ pub struct ServeCfg {
     pub allow_lan: bool = false,
     pub server_id: str = "",
     pub server_name: str = "Torlink Stream",
+    pub machine_name: str = "",
     pub library_dir: str = "",
 }
 
@@ -163,6 +164,7 @@ fn serve_cfg_to_json(cfg: ServeCfg) -> str needs { std.sys.Env } {
     out.push(",\"allow_lan\":${if cfg.allow_lan { "true" } else { "false" }}")
     out.push(",\"server_id\":${jstr(cfg.server_id)}")
     out.push(",\"server_name\":${jstr(cfg.server_name)}")
+    out.push(",\"machine_name\":${jstr(cfg.machine_name)}")
     out.push(",\"library_dir\":${jstr(serve_library_dir())}}")
     out
 }
@@ -221,6 +223,7 @@ pub fn load_serve_cfg() -> ServeCfg needs { std.sys.Env, std.sys.Fs, SecretSys }
                 cfg.allow_lan = serve_cfg_bool(root, "allow_lan", false)
                 cfg.server_id = ts_str(root, "server_id")
                 cfg.server_name = ts_str(root, "server_name")
+                cfg.machine_name = ts_str(root, "machine_name")
                 let old_lib = ts_str(root, "library_dir")
                 cfg.library_dir = serve_library_dir()
                 if old_lib != cfg.library_dir || text.contains("\"media_dir\"") {

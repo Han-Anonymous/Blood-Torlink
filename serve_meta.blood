@@ -17,6 +17,9 @@ pub struct ServeMetaRow {
     pub media_type: str = "",
     pub tmdb_id: str = "",
     pub people: str = "",
+    pub studios: str = "",
+    pub tagline: str = "",
+    pub version: str = "",
 }
 
 fn serve_meta_art_dir(data_dir_path: str) -> str {
@@ -46,7 +49,7 @@ fn serve_field_or_empty(s: str, max_bytes: u64) -> str {
 }
 
 fn serve_row_to_line(r: ServeMetaRow) -> str {
-    "${r.id}\t${r.title}\t${r.overview}\t${r.year}\t${r.runtime_ticks}\t${r.rating}\t${r.genres}\t${r.poster}\t${r.backdrop}\t${r.media_type}\t${r.tmdb_id}\t${r.people}\n"
+    "${r.id}\t${r.title}\t${r.overview}\t${r.year}\t${r.runtime_ticks}\t${r.rating}\t${r.genres}\t${r.poster}\t${r.backdrop}\t${r.media_type}\t${r.tmdb_id}\t${r.people}\t${r.studios}\t${r.tagline}\t${r.version}\n"
 }
 
 fn serve_write_meta_rows(rows: Vec<ServeMetaRow>, data_dir_path: str) -> bool needs { std.sys.Fs } {
@@ -86,6 +89,9 @@ pub fn serve_load_meta_rows(data_dir_path: str) -> Vec<ServeMetaRow> needs { std
         if f.len() > 9u64 { mut_row.media_type = f[9u64].clone() }
         if f.len() > 10u64 { mut_row.tmdb_id = f[10u64].clone() }
         if f.len() > 11u64 { mut_row.people = f[11u64].clone() }
+        if f.len() > 12u64 { mut_row.studios = f[12u64].clone() }
+        if f.len() > 13u64 { mut_row.tagline = f[13u64].clone() }
+        if f.len() > 14u64 { mut_row.version = f[14u64].clone() }
         rows.push(mut_row)
     }
     rows
@@ -296,6 +302,27 @@ fn serve_row_from_details(id: str, fallback_title: str, fallback_year: u64, medi
         if serve_download_art(url, bp.clone(), art_dir.clone()) { row.backdrop = bp }
     }
     row.people = serve_people_from_details(d.clone(), art_dir.clone())
+    let studios = ""
+    let studio_names: Vec<str> = []
+    for n in d.networks.clone() {
+        let sn = serve_clean_field(n.name.clone()).replace("|", " ").trim().clone()
+        if sn.is_empty() || studio_names.contains(sn.clone()) { continue }
+        if studio_names.len() >= 4u64 { break }
+        studio_names.push(sn)
+    }
+    for c in d.production_companies.clone() {
+        let sn = serve_clean_field(c.name.clone()).replace("|", " ").trim().clone()
+        if sn.is_empty() || studio_names.contains(sn.clone()) { continue }
+        if studio_names.len() >= 5u64 { break }
+        studio_names.push(sn)
+    }
+    for sn in studio_names {
+        if !studios.is_empty() { studios.push("|") }
+        studios.push(sn)
+    }
+    row.studios = truncate(studios, 240u64)
+    row.tagline = serve_field_or_empty(d.tagline.clone(), 200u64)
+    row.version = "2".clone()
     row
 }
 
@@ -331,7 +358,7 @@ pub fn serve_enrich_metadata(key: str, lang: str, meta_dir: str, data_dir_path: 
         let old_tmdb = "".clone()
         if existing >= 0i64 {
             let idx = existing.to_u64()
-            if !rows[idx].people.is_empty() { continue }
+            if !rows[idx].people.is_empty() && rows[idx].version == "2" { continue }
             old_tmdb = rows[idx].tmdb_id.clone()
             if !rows[idx].title.is_empty() { old_title = rows[idx].title.clone() }
             had_tmdb = parse_u64_loose(old_tmdb.clone())
@@ -366,9 +393,14 @@ pub fn serve_enrich_metadata(key: str, lang: str, meta_dir: str, data_dir_path: 
                     row.media_type = media_type.clone()
                     row.year = if cat_year > 0u64 { "${cat_year}" } else { "".clone() }
                     row.people = "checked".clone()
+                    row.version = "2".clone()
                     rows.push(row)
                     let _ = serve_write_meta_rows(rows.clone(), data_dir_path.clone())
                     added += 1u64
+                } else {
+                    let idx = existing.to_u64()
+                    rows[idx].version = "2".clone()
+                    let _ = serve_write_meta_rows(rows.clone(), data_dir_path.clone())
                 }
             }
         }
@@ -394,9 +426,10 @@ pub fn serve_tmdb_enrich_one(id: str, media_type: str, title: str, year: u64, ke
 }
 
 test "serve metadata row line round-trip splitting" {
-    let r = ServeMetaRow { id: "0123456789abcdef0123456789abcdef".clone(), title: "Movie".clone(), media_type: "movie".clone(), people: "abc|Alice|Hero|Actor|1^".clone() }
+    let r = ServeMetaRow { id: "0123456789abcdef0123456789abcdef".clone(), title: "Movie".clone(), media_type: "movie".clone(), people: "abc|Alice|Hero|Actor|1^".clone(), studios: "A24|New Regency".clone(), tagline: "Tag".clone(), version: "2".clone() }
     let line = serve_row_to_line(r)
     let f = line.trim().split("\t")
-    assert f.len() >= 9u64 && f[0u64].len() == 32u64 && f[1u64] == "Movie"
+    assert f.len() >= 15u64 && f[0u64].len() == 32u64 && f[1u64] == "Movie"
     assert f.len() >= 12u64 && f[11u64].contains("Alice")
+    assert f[12u64] == "A24|New Regency" && f[13u64] == "Tag" && f[14u64] == "2"
 }

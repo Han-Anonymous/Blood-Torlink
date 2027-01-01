@@ -864,7 +864,7 @@ fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) 
         }
     }
     if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_SEARCH && !s.stream_submitted.is_empty() {
-        let hits = local_filter_items(s.local_items.clone(), s.stream_submitted.clone())
+        let hits = local_filter_items_with(s.local_items.clone(), s.stream_submitted.clone(), s.search_aliases.clone())
         need_local_list_posters(mut s, thumb_sink, hits, 24u64)
     }
     if s.workspace != 1u64 || s.screen != CAT_STREAM || s.stream_data.api_key.is_empty() { return }
@@ -979,10 +979,13 @@ fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, r
     reset_stream_images(mut s)
     stream_recent_add(mut s.stream_data, q.clone())
     let _ = save_stream_data(s.stream_data.clone())
+    let local_count = local_filter_items_with(s.local_items.clone(), q.clone(), s.search_aliases.clone()).len()
+    search_history_append("stream".clone(), q.clone(), local_count, s.now_secs)
+    s.search_analytics = search_analyze(search_history_load(), s.now_secs)
     if s.stream_data.api_key.is_empty() {
         s.stream_searching = false
         s.stream_search_done = true
-        if local_matches_count(s.local_items.clone(), q.clone()) > 0u64 {
+        if local_count > 0u64 {
             set_notice(mut s, "Showing local library matches - add a TMDB key in Settings for online results.", 0u64)
         } else {
             set_notice(mut s, "Add your TMDB API key in Settings to search TMDB online.", 2u64)
@@ -1814,6 +1817,16 @@ fn handle_msg(
             if s.seerr_req_tick == 0u64 || s.ticks - s.seerr_req_tick >= 100u64 {
                 s.seerr_req_tick = s.ticks
                 s.seerr_requests = load_seerr_requests()
+            }
+            if !s.marlin_token_loaded {
+                s.marlin_token_loaded = true
+                s.marlin_token_input = search_marlin_token_load()
+            }
+            if s.search_tick == 0u64 || s.ticks - s.search_tick >= 50u64 {
+                s.search_tick = s.ticks
+                s.search_aliases = search_load_aliases()
+                s.saved_searches = search_saved_load()
+                s.search_analytics = search_analyze(search_history_load(), s.now_secs)
             }
             if !s.stream_data.api_key.is_empty() && !s.serve_meta_busy
                 && (s.serve_meta_tick == 0u64 || s.ticks - s.serve_meta_tick >= 150u64) {
@@ -3527,6 +3540,10 @@ fn handle_msg(
             s.stats_loaded = true
             s.seerr_requests = load_seerr_requests()
             s.seerr_req_tick = s.ticks
+            s.search_analytics = search_analyze(search_history_load(), s.now_secs)
+            s.search_aliases = search_load_aliases()
+            s.saved_searches = search_saved_load()
+            s.search_tick = s.ticks
             s.stats_last_tick = s.ticks
             let (cols, _changed) = stats_refresh_collections(s.now_secs)
             s.stats_msg = "Watch history refreshed: ${s.stats_events.len()} event(s), ${cols} Streamyfin collection(s).".clone()
@@ -3645,6 +3662,85 @@ fn handle_msg(
             s.ai_answer = "".clone()
             s.ai_answer_prompt = "".clone()
             set_notice(mut s, "AI chat cleared.", 0u64)
+        }
+        Msg.SearchSave(q) => {
+            let clean = q.trim().clone()
+            if clean.is_empty() {
+                set_notice(mut s, "Nothing to save - run or type a search first.", 0u64)
+            } else if search_saved_add(clean.clone()) {
+                s.saved_searches = search_saved_load()
+                set_notice(mut s, "Saved search: ${truncate(clean, 42u64)}", 1u64)
+            } else {
+                set_notice(mut s, "That search is already saved.", 0u64)
+            }
+        }
+        Msg.SearchDeleteSaved(q) => {
+            let _ = search_saved_remove(q.clone())
+            s.saved_searches = search_saved_load()
+            set_notice(mut s, "Removed saved search: ${truncate(q.clone(), 42u64)}", 0u64)
+        }
+        Msg.SearchApplyLibrary(q) => {
+            s.workspace = 1u64
+            s.screen = CAT_STREAM
+            s.stream_view = STREAM_VIEW_LOCAL
+            s.local_filter = q.clone()
+            s.local_chip = 0u64
+            s.local_ctx_open = false
+            set_notice(mut s, "Filtering Local Library: ${truncate(q.clone(), 42u64)}", 0u64)
+        }
+        Msg.SearchOpenAliases => {
+            let _ = search_ensure_aliases_template()
+            let p = search_aliases_path()
+            let pb: Vec<u8> = std.bytes.of_str(p.clone())
+            if AppSys.open_external(pb.view_of()) == 1 {
+                s.search_aliases = search_load_aliases()
+                s.search_tick = s.ticks
+                set_notice(mut s, "Opened search-aliases.tsv - edit trigger<TAB>expansion lines, Torlink reloads automatically.", 1u64)
+            } else {
+                set_notice(mut s, "Could not open ${truncate(p.clone(), 48u64)} - use Open data folder instead.", 3u64)
+            }
+        }
+        Msg.MarlinTokenChanged(text) => {
+            s.marlin_token_input = text
+        }
+        Msg.MarlinTokenSave => {
+            if search_marlin_token_save(s.marlin_token_input.clone()) {
+                s.marlin_token_input = search_marlin_token_load()
+                if s.marlin_token_input.trim().is_empty() {
+                    set_notice(mut s, "Marlin search token cleared - /search is open on your server's allowed network.", 0u64)
+                } else {
+                    set_notice(mut s, "Marlin search token saved. Add X-Marlin-Search-Token in Streamyfin's Marlin custom headers.", 1u64)
+                }
+            } else {
+                set_notice(mut s, "Could not save the Marlin search token.", 3u64)
+            }
+        }
+        Msg.MarlinTokenGenerate => {
+            let tok = serve_random_hex(32u64)
+            s.marlin_token_input = tok.clone()
+            if search_marlin_token_save(tok.clone()) {
+                let _ = copy_text(tok.clone())
+                set_notice(mut s, "Generated Marlin token and copied it - add header X-Marlin-Search-Token in Streamyfin Marlin custom headers.", 1u64)
+            } else {
+                set_notice(mut s, "Could not save the generated Marlin token.", 3u64)
+            }
+        }
+        Msg.MarlinTokenClear => {
+            let _ = search_marlin_token_clear()
+            s.marlin_token_input = "".clone()
+            set_notice(mut s, "Marlin search token cleared - /search is open on your server's allowed network.", 0u64)
+        }
+        Msg.SearchHistoryRefresh => {
+            s.search_analytics = search_analyze(search_history_load(), s.now_secs)
+            s.search_tick = s.ticks
+            set_notice(mut s, "Search insights refreshed: ${s.search_analytics.total} search(es), ${s.search_analytics.zero_total} zero-result.", 0u64)
+        }
+        Msg.SearchHistoryClear => {
+            let _ = search_history_clear()
+            let none: Vec<SearchHistoryRow> = []
+            s.search_analytics = search_analyze(none, s.now_secs)
+            s.search_tick = s.ticks
+            set_notice(mut s, "Search history cleared.", 0u64)
         }
     }
 }

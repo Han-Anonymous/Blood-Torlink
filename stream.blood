@@ -79,6 +79,12 @@ pub struct TmdbGenre {
 }
 
 @derive(std.Json)
+pub struct TmdbCompany {
+    pub id: u64 = 0u64,
+    pub name: str = "",
+}
+
+@derive(std.Json)
 pub struct TmdbCast {
     pub id: u64 = 0u64,
     pub name: str = "",
@@ -182,6 +188,8 @@ pub struct StreamDetails {
     pub tagline: str = "",
     pub status: str = "",
     pub genres: Vec<TmdbGenre> = [],
+    pub production_companies: Vec<TmdbCompany> = [],
+    pub networks: Vec<TmdbCompany> = [],
     pub credits: TmdbCredits = TmdbCredits {},
     pub videos: TmdbVideos = TmdbVideos {},
     pub recommendations: TmdbPage = TmdbPage {},
@@ -829,7 +837,7 @@ fn tmdb_sanitize_json(text: str) -> str {
     for k in str_keys {
         out = out.replace("\"${k}\":null", "\"${k}\":\"\"").replace("\"${k}\": null", "\"${k}\":\"\"")
     }
-    let arr_keys = ["genre_ids", "origin_country", "episode_run_time"]
+    let arr_keys = ["genre_ids", "origin_country", "episode_run_time", "production_companies", "networks"]
     for k in arr_keys {
         out = out.replace("\"${k}\":null", "\"${k}\":[]").replace("\"${k}\": null", "\"${k}\":[]")
     }

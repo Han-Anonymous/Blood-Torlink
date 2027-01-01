@@ -38,6 +38,8 @@ pub struct LocalItem {
     pub last_played: u64 = 0u64,
     pub tmdb_id: str = "",
     pub people: str = "",
+    pub studios: str = "",
+    pub tagline: str = "",
     pub subs: Vec<LocalSub> = [],
 }
 
@@ -251,6 +253,8 @@ pub fn load_local_library() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } 
             if !m.backdrop.is_empty() { it.backdrop = m.backdrop.clone() }
             it.tmdb_id = m.tmdb_id.clone()
             it.people = m.people.clone()
+            it.studios = m.studios.clone()
+            it.tagline = m.tagline.clone()
             matched_tmdb = true
             break
         }
@@ -499,13 +503,16 @@ struct LocalSearchHit {
     score: u64 = 0u64,
 }
 
-fn local_search_tokens(qlow: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for tok in qlow.split_whitespace() {
-        let t = tok.trim().clone()
-        if !t.is_empty() && !out.contains(t.clone()) { out.push(t) }
-    }
-    out
+struct LocalSearchFields {
+    title: str = "",
+    alt: str = "",
+    series: str = "",
+    genres: str = "",
+    studios: str = "",
+    people: str = "",
+    overview: str = "",
+    tagline: str = "",
+    year: str = "",
 }
 
 fn local_search_people_text(people: str) -> str {
@@ -513,105 +520,92 @@ fn local_search_people_text(people: str) -> str {
     for entry in people.split("^") {
         let f = entry.split("|")
         if f.len() >= 3u64 {
-            out.push(std.text.ascii_lower_str(f[1u64].clone()))
+            if !out.is_empty() { out.push(" ") }
+            out.push(search_norm_text(f[1u64].clone()))
             out.push(" ")
-            out.push(std.text.ascii_lower_str(f[2u64].clone()))
-            out.push(" ")
+            out.push(search_norm_text(f[2u64].clone()))
         }
     }
-    out
+    search_norm_text(out)
 }
 
-fn local_search_score(it: LocalItem, tokens: Vec<str>, qlow: str) -> u64 {
+fn local_search_fields(it: LocalItem) -> LocalSearchFields {
+    let f = LocalSearchFields {}
+    f.title = search_norm_text(it.title.clone())
+    f.alt = search_norm_text("${it.base_name} ${it.name}".clone())
+    f.series = search_norm_text(it.series_name.clone())
+    f.genres = search_norm_text(it.genres.replace("|", " "))
+    f.studios = search_norm_text(it.studios.replace("|", " "))
+    f.people = local_search_people_text(it.people.clone())
+    f.overview = search_norm_text(it.overview.clone())
+    f.tagline = search_norm_text(it.tagline.clone())
+    f.year = if it.year > 0u64 { "${it.year}".clone() } else { "".clone() }
+    f
+}
+
+fn local_search_score_fields(f: LocalSearchFields, tokens: Vec<str>, qlow: str) -> u64 {
     if tokens.is_empty() { return 0u64 }
-    let title = std.text.ascii_lower_str(it.title.clone())
-    let alt = std.text.ascii_lower_str("${it.base_name} ${it.name}".clone())
-    let series = std.text.ascii_lower_str(it.series_name.clone())
-    let genres = std.text.ascii_lower_str(it.genres.replace("|", " "))
-    let people = local_search_people_text(it.people.clone())
-    let overview = std.text.ascii_lower_str(it.overview.clone())
-    let year = if it.year > 0u64 { "${it.year}".clone() } else { "".clone() }
     let score = 10u64
     for t in tokens.clone() {
         let hit = false
-        if title.contains(t.clone()) {
+        if !f.title.is_empty() && search_token_in_hay(f.title.clone(), t.clone(), true) {
             hit = true
             score += 120u64
-            if title.starts_with(t.clone()) { score += 40u64 }
+            if f.title.starts_with(t.clone()) { score += 40u64 }
         }
-        if alt.contains(t.clone()) {
-            hit = true
-            score += 80u64
-        }
-        if !series.is_empty() && series.contains(t.clone()) {
-            hit = true
-            score += 55u64
-        }
-        if !people.is_empty() && people.contains(t.clone()) {
-            hit = true
-            score += 65u64
-        }
-        if !genres.is_empty() && genres.contains(t.clone()) {
-            hit = true
-            score += 30u64
-        }
-        if !overview.is_empty() && overview.contains(t.clone()) {
-            hit = true
-            score += 12u64
-        }
-        if !year.is_empty() && year.contains(t.clone()) {
-            hit = true
-            score += 35u64
-        }
+        if !f.alt.is_empty() && search_token_in_hay(f.alt.clone(), t.clone(), true) { hit = true; score += 80u64 }
+        if !f.series.is_empty() && search_token_in_hay(f.series.clone(), t.clone(), true) { hit = true; score += 55u64 }
+        if !f.people.is_empty() && search_token_in_hay(f.people.clone(), t.clone(), true) { hit = true; score += 65u64 }
+        if !f.genres.is_empty() && search_token_in_hay(f.genres.clone(), t.clone(), true) { hit = true; score += 30u64 }
+        if !f.studios.is_empty() && search_token_in_hay(f.studios.clone(), t.clone(), true) { hit = true; score += 40u64 }
+        if !f.overview.is_empty() && search_token_in_hay(f.overview.clone(), t.clone(), false) { hit = true; score += 12u64 }
+        if !f.tagline.is_empty() && search_token_in_hay(f.tagline.clone(), t.clone(), true) { hit = true; score += 18u64 }
+        if !f.year.is_empty() && f.year.contains(t.clone()) { hit = true; score += 35u64 }
         if !hit { return 0u64 }
     }
     if !qlow.is_empty() {
-        if title == qlow {
+        if f.title == qlow {
             score += 1000u64
-        } else if title.starts_with(qlow.clone()) {
+        } else if f.title.starts_with(qlow.clone()) {
             score += 450u64
-        } else if title.contains(qlow.clone()) {
+        } else if f.title.contains(qlow.clone()) {
             score += 260u64
         }
-        if !series.is_empty() {
-            if series == qlow { score += 180u64 }
-            else if series.contains(qlow.clone()) { score += 120u64 }
+        if !f.series.is_empty() {
+            if f.series == qlow { score += 180u64 }
+            else if f.series.contains(qlow.clone()) { score += 120u64 }
         }
-        if !people.is_empty() && people.contains(qlow.clone()) { score += 170u64 }
-        if !genres.is_empty() && genres.contains(qlow.clone()) { score += 55u64 }
-        if !overview.is_empty() && overview.contains(qlow.clone()) { score += 15u64 }
+        if !f.people.is_empty() && f.people.contains(qlow.clone()) { score += 170u64 }
+        if !f.genres.is_empty() && f.genres.contains(qlow.clone()) { score += 55u64 }
+        if !f.studios.is_empty() && f.studios.contains(qlow.clone()) { score += 80u64 }
+        if !f.overview.is_empty() && f.overview.contains(qlow.clone()) { score += 15u64 }
+        if !f.tagline.is_empty() && f.tagline.contains(qlow.clone()) { score += 25u64 }
     }
     score
 }
 
-fn local_search_prepare(q: str) -> (str, Vec<str>) {
-    let qlow = std.text.ascii_lower_str(q.trim().clone())
-    let tokens = local_search_tokens(qlow.clone())
-    (qlow.clone(), tokens)
-}
-
-pub fn local_matches(it: LocalItem, q: str) -> bool {
-    let needle = q.trim()
-    if needle.is_empty() { return true }
-    let (qlow, tokens) = local_search_prepare(needle.clone())
-    local_search_score(it.clone(), tokens, qlow) > 0u64
-}
-
-pub fn local_matches_count(items: Vec<LocalItem>, q: str) -> u64 {
-    let n = 0u64
-    for it in items {
-        if local_matches(it.clone(), q.clone()) { n += 1u64 }
-    }
-    n
-}
-
-pub fn local_filter_items(items: Vec<LocalItem>, q: str) -> Vec<LocalItem> {
+pub fn local_filter_items_with(items: Vec<LocalItem>, q: str, aliases: Vec<SearchAlias>) -> Vec<LocalItem> {
     let needle = q.trim()
     if needle.is_empty() { return items.clone() }
-    let (qlow, tokens) = local_search_prepare(needle.clone())
+    let (text, filters) = search_parse_query(needle.clone())
+    let base = search_norm_text(text.clone())
+    let variants = search_expand_queries(base, aliases)
+    let has_filter = search_filters_active(filters.clone())
+    if variants.len() == 0u64 && !has_filter { return [] }
     let hits: Vec<LocalSearchHit> = []
     for it in items.clone() {
-        let score = local_search_score(it.clone(), tokens.clone(), qlow.clone())
+        let fields = local_search_fields(it.clone())
+        if has_filter && !search_matches_filters(fields.genres.clone(), fields.studios.clone(), it.year, filters.clone()) { continue }
+        let score = 0u64
+        if variants.len() == 0u64 {
+            score = 10u64
+        } else {
+            for v in variants.clone() {
+                let tokens = search_tokenize(v.clone())
+                let s = local_search_score_fields(fields.clone(), tokens, v.clone())
+                if s > score { score = s }
+            }
+        }
         if score > 0u64 { hits.push(LocalSearchHit { item: it.clone(), score }) }
     }
     let n = hits.len()
@@ -631,6 +625,10 @@ pub fn local_filter_items(items: Vec<LocalItem>, q: str) -> Vec<LocalItem> {
     let out: Vec<LocalItem> = []
     for h in hits { out.push(h.item.clone()) }
     out
+}
+
+pub fn local_filter_items(items: Vec<LocalItem>, q: str) -> Vec<LocalItem> {
+    local_filter_items_with(items, q, search_builtin_aliases())
 }
 
 @overflow(wrap)
@@ -677,10 +675,14 @@ fn local_sort_random(items: Vec<LocalItem>, seed: u64) -> Vec<LocalItem> {
     out
 }
 
-pub fn local_apply_chip(items: Vec<LocalItem>, q: str, chip: u64, shuffle_seed: u64) -> Vec<LocalItem> {
-    let base_items = local_filter_items(items, q)
+pub fn local_apply_chip_with(items: Vec<LocalItem>, q: str, aliases: Vec<SearchAlias>, chip: u64, shuffle_seed: u64) -> Vec<LocalItem> {
+    let base_items = local_filter_items_with(items, q, aliases)
     let filt = local_chip_filter(base_items, chip)
     if chip == 4u64 { local_sort_random(filt, shuffle_seed) } else { filt }
+}
+
+pub fn local_apply_chip(items: Vec<LocalItem>, q: str, chip: u64, shuffle_seed: u64) -> Vec<LocalItem> {
+    local_apply_chip_with(items, q, search_builtin_aliases(), chip, shuffle_seed)
 }
 
 pub fn local_sidecar_target(it: LocalItem, lang: str) -> str {
@@ -1028,15 +1030,58 @@ test "local library relevance search covers cast, genre and overview" {
         genres: "Documentary".clone(),
         overview: "A making-of feature".clone(),
     }
-    assert local_matches(a.clone(), "Alexander Skarsgard".clone())
-    assert local_matches(a.clone(), "viking".clone())
-    assert local_matches(a.clone(), "Action".clone())
-    assert local_matches(a.clone(), "2022".clone())
+    assert local_filter_items([a.clone()], "Alexander Skarsgard".clone()).len() == 1u64
+    assert local_filter_items([a.clone()], "viking".clone()).len() == 1u64
+    assert local_filter_items([a.clone()], "Action".clone()).len() == 1u64
+    assert local_filter_items([a.clone()], "2022".clone()).len() == 1u64
     let hits = local_filter_items([b.clone(), a.clone()], "the northman".clone())
     assert hits.len() == 2u64
     assert hits[0u64].id == "a" && hits[1u64].id == "b"
     assert local_filter_items([a.clone()], "not in any field".clone()).len() == 0u64
-    assert local_matches_count([a, b], "".clone()) == 2u64
+    assert local_filter_items([a, b], "".clone()).len() == 2u64
+}
+
+test "local search filters, aliases and folded names" {
+    let a = LocalItem {
+        id: "a".clone(),
+        kind: "movie".clone(),
+        title: "Amélie".clone(),
+        name: "Amélie".clone(),
+        base_name: "Amelie 2001".clone(),
+        year: 2001u64,
+        genres: "Romance|Comedy".clone(),
+        studios: "A24|UGC".clone(),
+        tagline: "She will change your life".clone(),
+        overview: "A shy waitress decides to change the lives of those around her".clone(),
+    }
+    assert local_filter_items([a.clone()], "amelie".clone()).len() == 1u64
+    assert local_filter_items([a.clone()], "amelée".clone()).len() == 1u64
+    assert local_filter_items([a.clone()], "genre:romance year:2001 studio:a24".clone()).len() == 1u64
+    assert local_filter_items([a.clone()], "genre:horror".clone()).len() == 0u64
+    assert local_filter_items([a.clone()], "year:1990-2000".clone()).len() == 0u64
+    assert local_filter_items([a.clone()], "change".clone()).len() == 1u64
+    assert local_filter_items([a.clone()], "amelie tagline:she".clone()).len() == 0u64
+    let b = LocalItem {
+        id: "b".clone(),
+        kind: "movie".clone(),
+        title: "The Northman".clone(),
+        name: "The Northman".clone(),
+        base_name: "The Northman 2022".clone(),
+        year: 2022u64,
+        genres: "Action|Fantasy".clone(),
+        overview: "A Viking prince seeks to avenge his father".clone(),
+    }
+    assert local_filter_items([b.clone()], "northamn".clone()).len() == 1u64
+    let scifi = LocalItem {
+        id: "c".clone(),
+        kind: "movie".clone(),
+        title: "Dune".clone(),
+        name: "Dune".clone(),
+        year: 2021u64,
+        genres: "Science Fiction|Adventure".clone(),
+        overview: "A desert planet".clone(),
+    }
+    assert local_filter_items([scifi.clone()], "scifi".clone()).len() == 1u64
 }
 
 test "local duplicate detection and series gaps" {

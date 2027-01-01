@@ -299,6 +299,54 @@ fn stats_ui_seerr_requests(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn stats_ui_search_insights(s: AppState, mut v: ui.View<Msg>) {
+    let card = stats_ui_card(mut v)
+    let an = s.search_analytics.clone()
+    v.col("st_search_ins", ui.Box { h: .Hug, gap: 8.0, style: card }) { mut v =>
+        v.row("st_search_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            stats_ui_section(mut v, "st_search_title", "magnifyingglass", "Search insights".clone(), "Trending local searches from Marlin/Streamyfin + Torlink (last 30 days)".clone())
+            v.space()
+            action_button(mut v, "st_search_refresh", "arrow.clockwise", "Refresh", .Hug, 30.0, 1u64, .SearchHistoryRefresh)
+            action_button(mut v, "st_search_clear", "trash", "Clear", .Hug, 30.0, 2u64, .SearchHistoryClear)
+        }
+        if an.total == 0u64 {
+            v.text("st_search_empty", "No searches recorded yet. Search in Streamyfin (Marlin) or in Torlink's Search workspace - trending terms and zero-result gaps appear here.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        } else {
+            v.row("st_search_pills", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                icon_pill(mut v, "st_search_total", "magnifyingglass", "${an.total} searches".clone(), c_accent2(), 10.0)
+                icon_pill(mut v, "st_search_unique", "star.fill", "${an.unique} unique".clone(), c_cyan(), 10.0)
+                icon_pill(mut v, "st_search_zero", "info.circle", "${an.zero_total} zero-result".clone(), if an.zero_total > 0u64 { c_warn() } else { c_faint() }, 10.0)
+            }
+            if an.top.len() > 0u64 {
+                v.text("st_search_top_lbl", "Most searched".clone(), ts(mut v, 11.0, ui.FACE_SEMIBOLD, c_muted()))
+                let tn = if an.top.len() < 6u64 { an.top.len() } else { 6u64 }
+                for i in 0..tn {
+                    let tr = an.top[i].clone()
+                    v.row("st_search_top_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("q", truncate(tr.query.clone(), 46u64), ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text()))
+                        v.text("meta", "${tr.count}x - ${tr.hits} hit(s)".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_muted()))
+                        v.space()
+                        action_button(mut v, "st_search_again_${i}", "magnifyingglass", "Search again", .Hug, 28.0, 1u64, .StreamSearchRecent(tr.query.clone()))
+                        action_button(mut v, "st_search_tor_${i}", "folder", "Find torrents", .Hug, 28.0, 1u64, .TorrentSearchFor(tr.query.clone()))
+                    }
+                }
+            }
+            if an.zero_queries.len() > 0u64 {
+                v.text("st_search_zero_lbl", "Zero local results - grab these from Torrents".clone(), ts(mut v, 11.0, ui.FACE_SEMIBOLD, c_muted()))
+                for i in 0..an.zero_queries.len() {
+                    let z = an.zero_queries[i].clone()
+                    v.row("st_search_zero_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("q", truncate(z.query.clone(), 46u64), ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text()))
+                        v.text("meta", "${z.zero} search(es) with no local hit".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_warn()))
+                        v.space()
+                        action_button(mut v, "st_search_zero_tor_${i}", "magnifyingglass", "Find torrents", .Hug, 28.0, 1u64, .TorrentSearchFor(z.query.clone()))
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn stats_ui_storage(s: AppState, mut v: ui.View<Msg>) {
     let card = stats_ui_card(mut v)
     let total_bytes = 0u64
@@ -449,6 +497,7 @@ pub fn draw_stats_screen(s: AppState, mut v: ui.View<Msg>) {
             stats_ui_live_sessions(s, mut v)
             stats_ui_recommend_card(s, mut v)
             stats_ui_seerr_requests(s, mut v)
+            stats_ui_search_insights(s, mut v)
             stats_ui_storage(s, mut v)
             v.col("st_recent_card", ui.Box { h: .Hug, gap: 7.0, style: stats_ui_card(mut v) }) { mut v =>
                 stats_ui_section(mut v, "st_recent_head", "clock.arrow.circlepath", "Recent watch history".clone(), "Newest first - from Torlink, Streamyfin and imports".clone())

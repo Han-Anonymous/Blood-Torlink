@@ -46,7 +46,7 @@
 #define LIB_COLLECTIONS_ID "10000000000000000000000000000003"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
-#define TSERVER_API_VERSION 6
+#define TSERVER_API_VERSION 7
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -92,6 +92,8 @@ typedef struct {
     char meta_media_type[16];
     char meta_tmdb_id[32];
     char meta_people[4096];
+    char meta_studios[512];
+    char meta_tagline[512];
 } Item;
 
 typedef struct {
@@ -107,6 +109,8 @@ typedef struct {
     char media_type[16];
     char tmdb_id[32];
     char people[4096];
+    char studios[512];
+    char tagline[512];
 } MetaEntry;
 
 typedef struct {
@@ -211,6 +215,7 @@ static char g_status_path[1200] = "";
 static char g_tokens_path[1200] = "";
 static char g_state_path[1200] = "";
 static char g_history_path[1200] = "";
+static char g_search_history_path[1200] = "";
 static char g_collections_path[1200] = "";
 static char g_watchlists_path[1200] = "";
 static char g_watchlist_items_path[1200] = "";
@@ -570,6 +575,7 @@ static void init_paths(void) {
     snprintf(g_tokens_path, sizeof(g_tokens_path), "%s\\serve-tokens.tsv", g_data_dir);
     snprintf(g_state_path, sizeof(g_state_path), "%s\\serve-state.tsv", g_data_dir);
     snprintf(g_history_path, sizeof(g_history_path), "%s\\watch-history.tsv", g_data_dir);
+    snprintf(g_search_history_path, sizeof(g_search_history_path), "%s\\serve-search-history.tsv", g_data_dir);
     snprintf(g_collections_path, sizeof(g_collections_path), "%s\\serve-collections.tsv", g_data_dir);
     snprintf(g_watchlists_path, sizeof(g_watchlists_path), "%s\\serve-watchlists.tsv", g_data_dir);
     snprintf(g_watchlist_items_path, sizeof(g_watchlist_items_path), "%s\\serve-watchlist-items.tsv", g_data_dir);
@@ -1374,8 +1380,8 @@ static void load_metadata_locked(void) {
     char *line = strtok_s(txt, "\r\n", &save);
     while (line) {
         if (line[0]) {
-            char *f[14] = {0};
-            int nf = split_tabs(line, f, 14);
+            char *f[15] = {0};
+            int nf = split_tabs(line, f, 15);
             if (nf >= 2 && strlen(f[0]) == 32) {
                 if (g_meta_count >= cap) {
                     int nc = cap ? cap * 2 : 64;
@@ -1397,6 +1403,8 @@ static void load_metadata_locked(void) {
                 if (nf > 9) copy_str(m->media_type, sizeof(m->media_type), f[9]);
                 if (nf > 10) copy_str(m->tmdb_id, sizeof(m->tmdb_id), f[10]);
                 if (nf > 11) copy_str(m->people, sizeof(m->people), f[11]);
+                if (nf > 12) copy_str(m->studios, sizeof(m->studios), f[12]);
+                if (nf > 13) copy_str(m->tagline, sizeof(m->tagline), f[13]);
             }
         }
         line = strtok_s(NULL, "\r\n", &save);
@@ -1901,6 +1909,8 @@ static void apply_meta_to_item(Item *it, const MetaEntry *m) {
     if (m->media_type[0]) copy_str(it->meta_media_type, sizeof(it->meta_media_type), m->media_type);
     if (m->tmdb_id[0]) copy_str(it->meta_tmdb_id, sizeof(it->meta_tmdb_id), m->tmdb_id);
     if (m->people[0]) copy_str(it->meta_people, sizeof(it->meta_people), m->people);
+    if (m->studios[0]) copy_str(it->meta_studios, sizeof(it->meta_studios), m->studios);
+    if (m->tagline[0]) copy_str(it->meta_tagline, sizeof(it->meta_tagline), m->tagline);
 }
 
 static void apply_metadata_locked(void) {
@@ -1917,6 +1927,8 @@ static void apply_metadata_locked(void) {
         it->meta_media_type[0] = 0;
         it->meta_tmdb_id[0] = 0;
         it->meta_people[0] = 0;
+        it->meta_studios[0] = 0;
+        it->meta_tagline[0] = 0;
     }
     for (int i = 0; i < g_meta_count; i++) {
         Item *it = items_find(g_items, g_item_count, g_meta[i].id);
@@ -1938,6 +1950,8 @@ static void apply_metadata_locked(void) {
         copy_str(it->meta_media_type, sizeof(it->meta_media_type), series->meta_media_type);
         copy_str(it->meta_tmdb_id, sizeof(it->meta_tmdb_id), series->meta_tmdb_id);
         if (series->meta_people[0]) copy_str(it->meta_people, sizeof(it->meta_people), series->meta_people);
+        if (series->meta_studios[0]) copy_str(it->meta_studios, sizeof(it->meta_studios), series->meta_studios);
+        if (series->meta_tagline[0]) copy_str(it->meta_tagline, sizeof(it->meta_tagline), series->meta_tagline);
     }
 }
 
@@ -3196,6 +3210,32 @@ static void append_people_json(SB *b, const char *people) {
     sb_ch(b, ']');
 }
 
+static void sb_pipe_list(SB *b, const char *key, const char *items) {
+    sb_ch(b, ',');
+    json_escape(b, key);
+    sb_add(b, ":[");
+    if (items && items[0]) {
+        const char *p = items;
+        int first = 1;
+        while (*p) {
+            const char *bar = strchr(p, '|');
+            size_t n = bar ? (size_t)(bar - p) : strlen(p);
+            if (n > 0) {
+                if (!first) sb_ch(b, ',');
+                first = 0;
+                char g[160];
+                if (n >= sizeof(g)) n = sizeof(g) - 1;
+                memcpy(g, p, n);
+                g[n] = 0;
+                json_escape(b, g);
+            }
+            if (!bar) break;
+            p = bar + 1;
+        }
+    }
+    sb_ch(b, ']');
+}
+
 static void item_dto_json(SB *b, const Item *it, int include_media) {
     char dateiso[40];
     iso_time((time_t)it->mtime, dateiso, sizeof(dateiso));
@@ -3239,6 +3279,12 @@ static void item_dto_json(SB *b, const Item *it, int include_media) {
         sb_kv_raw(b, "CommunityRating", rb, 1);
     }
     sb_genres(b, it->meta_genres);
+    if (it->meta_studios[0]) sb_pipe_list(b, "Studios", it->meta_studios);
+    if (it->meta_tagline[0]) {
+        sb_add(b, ",\"Taglines\":[");
+        json_escape(b, it->meta_tagline);
+        sb_ch(b, ']');
+    }
     if (it->meta_tmdb_id[0]) {
         sb_add(b, ",\"ProviderIds\":{\"Tmdb\":");
         json_escape(b, it->meta_tmdb_id);
@@ -4045,6 +4091,23 @@ __declspec(dllexport) int32_t torlink_watch_history_append(const uint8_t *data, 
         ensure_dir_for_data();
     }
     HANDLE h = CreateFileA(g_history_path, FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    SetFilePointer(h, 0, NULL, FILE_END);
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, data, (DWORD)len, &wr, NULL);
+    CloseHandle(h);
+    return (ok && wr == (DWORD)len) ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t torlink_search_history_append(const uint8_t *data, size_t len) {
+    if (!data || len == 0) return 1;
+    if (!g_search_history_path[0]) {
+        init_paths();
+        ensure_dir_for_data();
+    }
+    HANDLE h = CreateFileA(g_search_history_path, FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -6886,6 +6949,21 @@ static void route_request(Req *r) {
         return;
     }
 
+    if (nseg == 1 && streqi(segs[0], "create-index")) {
+        handle_marlin_admin_create(r);
+        return;
+    }
+
+    if (nseg == 1 && streqi(segs[0], "clear-index")) {
+        handle_marlin_admin_clear(r);
+        return;
+    }
+
+    if (nseg == 1 && streqi(segs[0], "delete-index")) {
+        handle_marlin_admin_delete(r);
+        return;
+    }
+
     if (nseg == 0) {
         const char *hello = "Torlink Streamyfin server (Jellyfin-compatible API + Streamystats + Seerr + Marlin)\n";
         send_response_raw(r->sock, 200, "text/plain; charset=utf-8", NULL,
@@ -7491,6 +7569,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
     load_states_locked();
     load_watchlists_locked();
     load_seerr_state_locked();
+    load_marlin_config_locked();
     load_tokens_locked(&cfg);
     g_started_at = time(NULL);
     g_started_iso[0] = 0;
@@ -7598,6 +7677,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
             load_metadata_locked();
             apply_metadata_locked();
             load_collections_locked();
+            load_marlin_config_locked();
             LeaveCriticalSection(&g_lock);
         }
         if (now_tick - last_status >= 800) {

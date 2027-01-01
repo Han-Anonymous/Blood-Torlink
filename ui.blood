@@ -1611,7 +1611,7 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
             v.text("sy_stats_ep", ep_txt, small_st)
             let seerr_txt = "Seerr is built in: Torlink advertises its Seerr-compatible API (discover, search, TMDB details, requests) through Streamyfin plugin settings so the Seerr URL and API key are configured automatically. Approved requests appear in Stats > Seerr requests with a Find torrents shortcut.".clone()
             v.text("sy_stats_seerr", seerr_txt, small_st)
-            let marlin_txt = "Marlin search is built in too: Torlink serves Marlin's /up and /search endpoints straight from its live library index, ranking movies, series, episodes, cast & crew and collections by title, overview, genre, cast and year - no separate Marlin or Meilisearch container needed. Torlink's own library search uses the same relevance matching.".clone()
+            let marlin_txt = "Marlin search is built in too: /up and /search run over Torlink's live library with accent folding, typo tolerance, synonyms (search-aliases.tsv), genre/year/studio filters, cast & crew + BoxSet coverage, an optional X-Marlin-Search-Token and admin index endpoints. Search insights and trending local searches appear in Stats > Search insights; search/alias/token settings live in the Search card below.".clone()
             v.text("sy_stats_marlin", marlin_txt, small_st)
         }
         v.row("sy_pair_row", ui.Box { h: .Hug, align: .Start, gap: 14.0 }) { mut v =>
@@ -2075,7 +2075,7 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                 let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: f_st, font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR)) }
                 v.field("palette_q", "Jump, play next episode, find a comedy under 2 hours, library gaps, or ai <question>...", s.palette_query.clone(), spec, |move text| Msg.PaletteQueryChanged(text))
                 v.scroll("pal_scroll", ui.Box { h: .Fixed { pt: 340.0 }, gap: 6.0 }) { mut v =>
-                    let local_hits = local_filter_items(s.local_items.clone(), q.clone())
+                    let local_hits = local_filter_items_with(s.local_items.clone(), q.clone(), s.search_aliases.clone())
                     let n_local = if local_hits.len() < 5u64 { local_hits.len() } else { 5u64 }
                     if n_local > 0u64 {
                         stream_section_title(mut v, "pal_loc_title", "folder", "Play from Local Library".clone(), "${local_hits.len()} matches".clone())
@@ -2433,6 +2433,69 @@ fn draw_ai_settings_card(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_search_settings_card(s: AppState, mut v: ui.View<Msg>) {
+    let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
+    let small_st = ts(mut v, 11.0, ui.FACE_REGULAR, c_faint())
+    let lbl_st = ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text())
+    let card = card_style(mut v)
+    let alias_path = "%LOCALAPPDATA%\\torlink\\data\\search-aliases.tsv".clone()
+    let token_set = !s.marlin_token_input.trim().is_empty()
+    v.col("card_search", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
+        card_header(mut v, "cs_head", "magnifyingglass", "Search, aliases & Marlin API", "Diacritic folding, typo tolerance, genre/year/studio filters, synonyms, saved searches, search analytics and an optional Marlin API token.")
+        v.row("cs_status_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_pill(mut v, "cs_fold_pill", "checkmark.circle.fill", "Accent + typo tolerant", c_good(), 10.0)
+            icon_pill(mut v, "cs_alias_pill", "magnifyingglass", "${s.search_aliases.len()} aliases active", c_accent2(), 10.0)
+            icon_pill(mut v, "cs_log_pill", "chart.bar.fill", "${s.search_analytics.total} searches logged", c_cyan(), 10.0)
+            v.space()
+            action_button(mut v, "cs_open_stats", "chart.bar.fill", "Open Stats", .Hug, 32.0, 1u64, .PickNav(CAT_STATS))
+        }
+        v.text("cs_alias_desc", "Aliases live in ${alias_path} - one rule per line: trigger<TAB>expansion1|expansion2. Built-ins include scifi, lotr, got, sw, romcom and mcu; your lines override them. Inline filters: genre:horror, year:2010-2025, studio:\"new regency\" (or studio:new_regency). Search text is accent-folded and typo-tolerant.".clone(), desc_st)
+        v.row("cs_alias_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            action_button(mut v, "cs_open_aliases", "magnifyingglass", "Open aliases file", .Hug, 34.0, 1u64, .SearchOpenAliases)
+            v.text("cs_alias_tip", "The server reloads aliases automatically within about 1.5 seconds.".clone(), small_st)
+        }
+        v.text("cs_saved_lbl", "SAVED SEARCHES".clone(), ts(mut v, 10.0, ui.FACE_SEMIBOLD, c_faint()))
+        if s.saved_searches.len() == 0u64 {
+            v.text("cs_saved_empty", "No saved searches yet. Press Save on a search in Local Library or Search; saved searches also appear there as one-click chips.".clone(), small_st)
+        } else {
+            for i in 0..s.saved_searches.len() {
+                let sq = s.saved_searches[i].clone()
+                v.row("cs_saved_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.system_symbol("cs_saved_ic", "star.fill", 13.0, 11.0, 1u8, ui.IconTint.Color { color: c_warn() })
+                    v.text("cs_saved_q", truncate(sq.clone(), 78u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+                    v.space()
+                    action_button(mut v, "cs_saved_apply_${i}", "folder", "Search library", .Hug, 28.0, 1u64, .SearchApplyLibrary(sq.clone()))
+                    action_button(mut v, "cs_saved_del_${i}", "trash", "Remove", .Hug, 28.0, 3u64, .SearchDeleteSaved(sq))
+                }
+            }
+        }
+        v.row("cs_token_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("cs_token_lbl", "Marlin search token", lbl_st)
+            let f_st = field_style(mut v)
+            let spec = ui.FieldSpec { w: .Fixed { pt: 300.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("cs_token", "empty = open search endpoint", s.marlin_token_input.clone(), spec, |move text| Msg.MarlinTokenChanged(text))
+            action_button(mut v, "cs_token_save", "checkmark", "Save", .Hug, 34.0, 1u64, .MarlinTokenSave)
+            action_button(mut v, "cs_token_gen", "arrow.triangle.2.circlepath", "Generate", .Hug, 34.0, 1u64, .MarlinTokenGenerate)
+            if token_set {
+                action_button(mut v, "cs_token_clear", "trash", "Clear", .Hug, 34.0, 2u64, .MarlinTokenClear)
+            }
+        }
+        if token_set {
+            icon_pill(mut v, "cs_token_on", "checkmark.circle.fill", "Token active - add X-Marlin-Search-Token in Streamyfin's Marlin custom headers", c_good(), 10.0)
+        } else {
+            icon_pill(mut v, "cs_token_off", "info.circle", "Open /search on your server's allowed Tailscale/localhost network", c_faint(), 10.0)
+        }
+        v.text("cs_token_hint", "When set, /search requires header X-Marlin-Search-Token (in Streamyfin > More > Integrations > Marlin choose Custom headers and add X-Marlin-Search-Token). Admin endpoints POST /create-index, POST /clear-index and DELETE /delete-index require Authorization equal to this token.", small_st)
+        v.row("cs_hist_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let hist = "Search history: ${s.search_analytics.total} total - ${s.search_analytics.unique} unique - ${s.search_analytics.zero_total} zero-result".clone()
+            v.text("cs_hist_txt", hist, small_st)
+            v.space()
+            action_button(mut v, "cs_hist_refresh", "arrow.clockwise", "Refresh", .Hug, 30.0, 1u64, .SearchHistoryRefresh)
+            action_button(mut v, "cs_hist_clear", "trash", "Clear history", .Hug, 30.0, 2u64, .SearchHistoryClear)
+        }
+    }
+}
+
 fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let title_st = ts(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
     let sub_st = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
@@ -2442,6 +2505,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let show_updates = f.is_empty() || local_contains_ci("updates update version auto install restart release".clone(), f.clone())
     let show_app = f.is_empty() || local_contains_ci("app system tray close notifications single instance background prefetch cache data folder".clone(), f.clone())
     let show_serve = f.is_empty() || local_contains_ci("streamyfin server jellyfin tailscale qr pair client lan password port access".clone(), f.clone())
+    let show_search = f.is_empty() || local_contains_ci("search marlin aliases synonyms saved token filters analytics trending index".clone(), f.clone())
     let show_stream = f.is_empty() || local_contains_ci("streaming tmdb api key metadata language source webview player".clone(), f.clone())
     let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles opensubtitles organize organizer rescan theater player".clone(), f.clone())
     let show_ai = f.is_empty() || local_contains_ci("ai assistant subscription opencode hermes openai chatgpt model metadata organize suggestions daily automations".clone(), f.clone())
@@ -2450,7 +2514,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let show_sources = f.is_empty() || local_contains_ci("search sources indexers custom rss".clone(), f.clone())
     let show_engine = f.is_empty() || local_contains_ci("engine aria2 seeding rpc data cache sequential priority".clone(), f.clone())
     let show_about = f.is_empty() || local_contains_ci("about version credits info".clone(), f.clone())
-    let any_card = show_updates || show_app || show_serve || show_stream || show_local || show_ai || show_folder || show_trackers || show_sources || show_engine || show_about
+    let any_card = show_updates || show_app || show_serve || show_search || show_stream || show_local || show_ai || show_folder || show_trackers || show_sources || show_engine || show_about
     v.col("settings_screen", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
         v.row("set_head", ui.Box { h: .Hug, align: .Center, gap: 11.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
             icon_tile(mut v, "set_head_ic", "gearshape", c_accent().scale_alpha(0.13), c_accent2(), 40.0, 11.0)
@@ -2478,6 +2542,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
             if show_updates { draw_update_card(s, mut v) }
             if show_app { draw_app_system_card(s, mut v) }
             if show_serve { draw_streamyfin_card(s, mut v) }
+            if show_search { draw_search_settings_card(s, mut v) }
             if show_stream { draw_stream_settings_card(s, mut v) }
             if show_ai { draw_ai_settings_card(s, mut v) }
             if show_local { draw_local_settings_card(s, mut v) }

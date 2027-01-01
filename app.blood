@@ -187,6 +187,16 @@ pub enum Msg {
     LocalTonight,
     LocalPlayTonight,
     AiChatClear,
+    SearchSave(str),
+    SearchDeleteSaved(str),
+    SearchApplyLibrary(str),
+    SearchOpenAliases,
+    MarlinTokenChanged(str),
+    MarlinTokenSave,
+    MarlinTokenGenerate,
+    MarlinTokenClear,
+    SearchHistoryRefresh,
+    SearchHistoryClear,
 }
 
 pub struct ThumbEntry {
@@ -461,6 +471,12 @@ pub struct AppState {
     pub ai_chat: Vec<AiChatTurn> = [],
     pub seerr_requests: Vec<SeerrRequestRow> = [],
     pub seerr_req_tick: u64 = 0u64,
+    pub search_aliases: Vec<SearchAlias> = [],
+    pub saved_searches: Vec<str> = [],
+    pub search_analytics: SearchAnalytics = SearchAnalytics {},
+    pub search_tick: u64 = 0u64,
+    pub marlin_token_input: str = "",
+    pub marlin_token_loaded: bool = false,
 }
 
 pub fn find_stream_img_index(s: AppState, key: str) -> Option<u64> {

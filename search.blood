@@ -1,0 +1,766 @@
+/// Local search helpers shared by Torlink's library UI and the Marlin-compatible
+/// server: Unicode/diacritic folding, typo-tolerant token matching, inline
+/// filters (`genre:`, `year:`, `studio:`), aliases, saved searches, search
+/// analytics and the optional Marlin search token.
+namespace torlink
+
+pub struct SearchAlias {
+    pub trigger: str = "",
+    pub expansions: Vec<str> = [],
+}
+
+pub struct SearchFilters {
+    pub genres: Vec<str> = [],
+    pub studios: Vec<str> = [],
+    pub year_from: u64 = 0u64,
+    pub year_to: u64 = 0u64,
+    pub has_year: bool = false,
+}
+
+pub struct SearchHistoryRow {
+    pub ts: u64 = 0u64,
+    pub source: str = "",
+    pub query: str = "",
+    pub result_count: u64 = 0u64,
+}
+
+pub struct SearchTrend {
+    pub query: str = "",
+    pub count: u64 = 0u64,
+    pub hits: u64 = 0u64,
+    pub zero: u64 = 0u64,
+}
+
+pub struct SearchAnalytics {
+    pub total: u64 = 0u64,
+    pub unique: u64 = 0u64,
+    pub zero_total: u64 = 0u64,
+    pub top: Vec<SearchTrend> = [],
+    pub zero_queries: Vec<SearchTrend> = [],
+}
+
+struct SearchAgg {
+    key: str = "",
+    query: str = "",
+    count: u64 = 0u64,
+    hits: u64 = 0u64,
+    zero: u64 = 0u64,
+}
+
+fn search_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn search_is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+fn search_utf8_seq_len(b: u8) -> u64 {
+    if (b & 0xE0u8) == 0xC0u8 { return 2u64 }
+    if (b & 0xF0u8) == 0xE0u8 { return 3u64 }
+    if (b & 0xF8u8) == 0xF0u8 { return 4u64 }
+    0u64
+}
+
+/// Fold a non-ASCII Unicode codepoint to ASCII letters/spaces. `.None` means
+/// "not mapped" (the caller keeps the original UTF-8 sequence so CJK, Cyrillic
+/// and other scripts still match exactly).
+fn search_fold_cp(cp: u64) -> Option<str> {
+    if cp >= 0x300u64 && cp <= 0x36Fu64 { return .Some("".clone()) }
+    if cp == 0x00A0u64 || cp == 0x00D7u64 || cp == 0x00F7u64
+        || (cp >= 0x2000u64 && cp <= 0x200Bu64) || cp == 0x2028u64 || cp == 0x2029u64
+        || cp == 0x202Fu64 || (cp >= 0x2010u64 && cp <= 0x2015u64)
+        || (cp >= 0x2018u64 && cp <= 0x201Fu64) || cp == 0x2026u64 {
+        return .Some(" ".clone())
+    }
+    if (cp >= 0x00C0u64 && cp <= 0x00C5u64) || (cp >= 0x00E0u64 && cp <= 0x00E5u64) { return .Some("a".clone()) }
+    if cp == 0x00C6u64 || cp == 0x00E6u64 { return .Some("ae".clone()) }
+    if cp == 0x00C7u64 || cp == 0x00E7u64 { return .Some("c".clone()) }
+    if (cp >= 0x00C8u64 && cp <= 0x00CBu64) || (cp >= 0x00E8u64 && cp <= 0x00EBu64) { return .Some("e".clone()) }
+    if (cp >= 0x00CCu64 && cp <= 0x00CFu64) || (cp >= 0x00ECu64 && cp <= 0x00EFu64) { return .Some("i".clone()) }
+    if cp == 0x00D0u64 || cp == 0x00F0u64 { return .Some("d".clone()) }
+    if cp == 0x00D1u64 || cp == 0x00F1u64 { return .Some("n".clone()) }
+    if (cp >= 0x00D2u64 && cp <= 0x00D6u64) || cp == 0x00D8u64 || (cp >= 0x00F2u64 && cp <= 0x00F6u64) || cp == 0x00F8u64 { return .Some("o".clone()) }
+    if (cp >= 0x00D9u64 && cp <= 0x00DCu64) || (cp >= 0x00F9u64 && cp <= 0x00FCu64) { return .Some("u".clone()) }
+    if cp == 0x00DDu64 || cp == 0x00FDu64 || cp == 0x00FFu64 { return .Some("y".clone()) }
+    if cp == 0x00DEu64 || cp == 0x00FEu64 { return .Some("th".clone()) }
+    if cp == 0x00DFu64 { return .Some("ss".clone()) }
+    // Latin Extended-A.
+    if cp >= 0x0100u64 && cp <= 0x0105u64 { return .Some("a".clone()) }
+    if cp >= 0x0106u64 && cp <= 0x010Du64 { return .Some("c".clone()) }
+    if cp >= 0x010Eu64 && cp <= 0x0111u64 { return .Some("d".clone()) }
+    if cp >= 0x0112u64 && cp <= 0x011Bu64 { return .Some("e".clone()) }
+    if cp >= 0x011Cu64 && cp <= 0x0123u64 { return .Some("g".clone()) }
+    if cp >= 0x0124u64 && cp <= 0x0127u64 { return .Some("h".clone()) }
+    if cp >= 0x0128u64 && cp <= 0x0131u64 { return .Some("i".clone()) }
+    if cp == 0x0132u64 || cp == 0x0133u64 { return .Some("ij".clone()) }
+    if cp == 0x0134u64 || cp == 0x0135u64 { return .Some("j".clone()) }
+    if cp >= 0x0136u64 && cp <= 0x0138u64 { return .Some("k".clone()) }
+    if cp >= 0x0139u64 && cp <= 0x0142u64 { return .Some("l".clone()) }
+    if cp >= 0x0143u64 && cp <= 0x014Bu64 { return .Some("n".clone()) }
+    if cp >= 0x014Cu64 && cp <= 0x0151u64 { return .Some("o".clone()) }
+    if cp == 0x0152u64 || cp == 0x0153u64 { return .Some("oe".clone()) }
+    if cp >= 0x0154u64 && cp <= 0x0159u64 { return .Some("r".clone()) }
+    if cp >= 0x015Au64 && cp <= 0x0161u64 { return .Some("s".clone()) }
+    if cp >= 0x0162u64 && cp <= 0x0167u64 { return .Some("t".clone()) }
+    if cp >= 0x0168u64 && cp <= 0x0173u64 { return .Some("u".clone()) }
+    if cp >= 0x0174u64 && cp <= 0x0175u64 { return .Some("w".clone()) }
+    if cp >= 0x0176u64 && cp <= 0x0178u64 { return .Some("y".clone()) }
+    if cp >= 0x0179u64 && cp <= 0x017Eu64 { return .Some("z".clone()) }
+    if cp == 0x017Fu64 { return .Some("s".clone()) }
+    if cp == 0x0192u64 { return .Some("f".clone()) }
+    .None
+}
+
+/// Lowercase ASCII, fold common Latin diacritics, treat punctuation as spaces
+/// and collapse whitespace. Unknown scripts are preserved as UTF-8 so they can
+/// still be found by exact substring matching.
+pub fn search_norm_text(src: str) -> str {
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(src.clone())
+    let pending_space = false
+    let i = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 128u8 {
+            let mut_c = b
+            if mut_c >= 'A' && mut_c <= 'Z' { mut_c += 32u8 }
+            if search_is_ascii_alnum(mut_c) {
+                if pending_space && out.len() > 0u64 { out.push(32u8) }
+                pending_space = false
+                out.push(mut_c)
+            } else {
+                pending_space = true
+            }
+            i += 1u64
+            continue
+        }
+        let seq = search_utf8_seq_len(b)
+        if seq == 0u64 || i + seq > bytes.len() {
+            pending_space = true
+            i += 1u64
+            continue
+        }
+        let valid = true
+        let k = 1u64
+        while k < seq {
+            if (bytes[i + k] & 0xC0u8) != 0x80u8 { valid = false; break }
+            k += 1u64
+        }
+        if !valid {
+            pending_space = true
+            i += 1u64
+            continue
+        }
+        let cp = if seq == 2u64 {
+            ((b & 0x1Fu8).to_u64() << 6u64) | ((bytes[i + 1u64] & 0x3Fu8).to_u64())
+        } else if seq == 3u64 {
+            ((b & 0x0Fu8).to_u64() << 12u64) | ((bytes[i + 1u64] & 0x3Fu8).to_u64() << 6u64) | ((bytes[i + 2u64] & 0x3Fu8).to_u64())
+        } else {
+            ((b & 0x07u8).to_u64() << 18u64) | ((bytes[i + 1u64] & 0x3Fu8).to_u64() << 12u64)
+                | ((bytes[i + 2u64] & 0x3Fu8).to_u64() << 6u64) | ((bytes[i + 3u64] & 0x3Fu8).to_u64())
+        }
+        if cp >= 0x80u64 && cp <= 0x9Fu64 {
+            pending_space = true
+            i += seq
+            continue
+        }
+        match search_fold_cp(cp) {
+            .Some(mapped) => {
+                if mapped.is_empty() {
+                    pending_space = true
+                } else {
+                    let mb = std.bytes.of_str(mapped.clone())
+                    for mi in 0..mb.len() {
+                        if mb[mi] == 32u8 {
+                            pending_space = true
+                        } else {
+                            if pending_space && out.len() > 0u64 { out.push(32u8) }
+                            pending_space = false
+                            out.push(mb[mi])
+                        }
+                    }
+                }
+            }
+            .None => {
+                if pending_space && out.len() > 0u64 { out.push(32u8) }
+                pending_space = false
+                for k in 0..seq { out.push(bytes[i + k]) }
+            }
+        }
+        i += seq
+    }
+    match (try std.text.from_utf8(out)) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+}
+
+pub fn search_tokenize(qlow: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in qlow.split_whitespace() {
+        let t = tok.trim().clone()
+        if !t.is_empty() && !out.contains(t.clone()) { out.push(t) }
+    }
+    out
+}
+
+pub fn search_typo_limit(token: str) -> u64 {
+    if token.len() >= 8u64 { return 2u64 }
+    if token.len() >= 4u64 { return 1u64 }
+    0u64
+}
+
+pub fn search_edit_le(a: str, b: str, max: u64) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    if la > lb + max || lb > la + max { return false }
+    if la == 0u64 { return lb <= max }
+    if lb == 0u64 { return la <= max }
+    let prev: Vec<u64> = []
+    for j in 0..(lb + 1u64) { prev.push(j) }
+    let i = 1u64
+    while i <= la {
+        let cur: Vec<u64> = [i]
+        let row_min = i
+        let mut_row_min = row_min
+        let j = 1u64
+        while j <= lb {
+            let cost = if a.byte(i - 1u64) == b.byte(j - 1u64) { 0u64 } else { 1u64 }
+            let mut_v = prev[j] + 1u64
+            if cur[j - 1u64] + 1u64 < mut_v { mut_v = cur[j - 1u64] + 1u64 }
+            if prev[j - 1u64] + cost < mut_v { mut_v = prev[j - 1u64] + cost }
+            cur.push(mut_v)
+            if mut_v < mut_row_min { mut_row_min = mut_v }
+            j += 1u64
+        }
+        if mut_row_min > max { return false }
+        for k in 0..(lb + 1u64) { prev[k] = cur[k] }
+        i += 1u64
+    }
+    prev[lb] <= max
+}
+
+pub fn search_token_in_hay(hay: str, token: str, allow_typo: bool) -> bool {
+    if token.is_empty() { return true }
+    if hay.contains(token.clone()) { return true }
+    if !allow_typo { return false }
+    let max = search_typo_limit(token.clone())
+    if max == 0u64 { return false }
+    for word in hay.split_whitespace() {
+        let w = word.trim()
+        if w.is_empty() { continue }
+        if w.len() + max < token.len() || token.len() + max < w.len() { continue }
+        if search_edit_le(w.clone(), token.clone(), max) { return true }
+    }
+    false
+}
+
+fn search_parse_year_value(val: str, mut filters: SearchFilters) {
+    let v = val.trim().clone()
+    if v.is_empty() { return }
+    if v.starts_with(">=") {
+        let n = parse_u64_loose(v[2u64..v.len()].trim().clone())
+        if n > 0u64 { filters.has_year = true; filters.year_from = n; filters.year_to = 9999u64 }
+        return
+    }
+    if v.starts_with("<=") {
+        let n = parse_u64_loose(v[2u64..v.len()].trim().clone())
+        if n > 0u64 { filters.has_year = true; filters.year_from = 0u64; filters.year_to = n }
+        return
+    }
+    let parts = v.split("-")
+    if parts.len() >= 2u64 {
+        let a = parse_u64_loose(parts[0u64].trim().clone())
+        let b_raw = parts[1u64].trim().clone()
+        let b = if b_raw.is_empty() { 9999u64 } else { parse_u64_loose(b_raw.clone()) }
+        if a > 0u64 || b > 0u64 {
+            filters.has_year = true
+            filters.year_from = a
+            filters.year_to = if b > 0u64 { b } else { 9999u64 }
+        }
+    } else {
+        let n = parse_u64_loose(v.clone())
+        if n > 0u64 { filters.has_year = true; filters.year_from = n; filters.year_to = n }
+    }
+}
+
+/// Extract inline `genre:`, `studio:` and `year:` filters from a query. Values
+/// may be quoted for spaces (`studio:"new regency"`), unquoted underscores map
+/// to spaces (`studio:new_regency`), years accept `2022`, `2010-2020`, `>=2020`
+/// and `<=2000`.
+pub fn search_parse_query(q: str) -> (str, SearchFilters) {
+    let text = ""
+    let filters = SearchFilters {}
+    let n = q.len()
+    let i = 0u64
+    while i < n {
+        while i < n && search_is_space(q.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let tok_start = i
+        let j = i
+        while j < n && q.byte(j) != ':' && !search_is_space(q.byte(j)) { j += 1u64 }
+        if j < n && q.byte(j) == ':' {
+            let key = std.text.ascii_lower_str(q[tok_start..j].clone())
+            if key == "genre" || key == "studio" || key == "year" {
+                let vi = j + 1u64
+                let val = ""
+                if vi < n && q.byte(vi) == '"' {
+                    let vs = vi + 1u64
+                    let ve = vs
+                    while ve < n && q.byte(ve) != '"' { ve += 1u64 }
+                    val = q[vs..ve].trim().clone()
+                    i = if ve < n { ve + 1u64 } else { ve }
+                } else {
+                    let vs = vi
+                    let mut_ve = vi
+                    while mut_ve < n && !search_is_space(q.byte(mut_ve)) { mut_ve += 1u64 }
+                    val = q[vs..mut_ve].trim().replace("_", " ").clone()
+                    i = mut_ve
+                }
+                if key == "genre" && !val.is_empty() {
+                    let g = search_norm_text(val.clone())
+                    if !g.is_empty() && !filters.genres.contains(g.clone()) { filters.genres.push(g) }
+                } else if key == "studio" && !val.is_empty() {
+                    let s = search_norm_text(val.clone())
+                    if !s.is_empty() && !filters.studios.contains(s.clone()) { filters.studios.push(s) }
+                } else if key == "year" && !val.is_empty() {
+                    search_parse_year_value(val.clone(), mut filters)
+                }
+                continue
+            }
+        }
+        let mut_ti = tok_start
+        let in_quote = false
+        if q.byte(mut_ti) == '"' { in_quote = true; mut_ti += 1u64 }
+        while mut_ti < n {
+            let b = q.byte(mut_ti)
+            if b == '"' {
+                in_quote = false
+                mut_ti += 1u64
+                continue
+            }
+            if !in_quote && search_is_space(b) { break }
+            mut_ti += 1u64
+        }
+        let tok = q[tok_start..mut_ti].trim().clone()
+        if !tok.is_empty() {
+            if !text.is_empty() { text.push(" ") }
+            text.push(tok)
+        }
+        i = mut_ti
+    }
+    (text.trim().clone(), filters)
+}
+
+pub fn search_filters_active(f: SearchFilters) -> bool {
+    f.has_year || f.genres.len() > 0u64 || f.studios.len() > 0u64
+}
+
+pub fn search_matches_filters(genres_norm: str, studios_norm: str, year: u64, f: SearchFilters) -> bool {
+    if f.has_year {
+        if year == 0u64 || year < f.year_from || year > f.year_to { return false }
+    }
+    for g in f.genres {
+        if !genres_norm.contains(g.clone()) { return false }
+    }
+    for s in f.studios {
+        if !studios_norm.contains(s.clone()) { return false }
+    }
+    true
+}
+
+pub fn search_builtin_aliases() -> Vec<SearchAlias> {
+    [
+        SearchAlias { trigger: "scifi".clone(), expansions: ["sci fi".clone(), "science fiction".clone()] },
+        SearchAlias { trigger: "sci-fi".clone(), expansions: ["science fiction".clone(), "scifi".clone()] },
+        SearchAlias { trigger: "sci fi".clone(), expansions: ["science fiction".clone(), "scifi".clone()] },
+        SearchAlias { trigger: "lotr".clone(), expansions: ["lord of the rings".clone()] },
+        SearchAlias { trigger: "got".clone(), expansions: ["game of thrones".clone()] },
+        SearchAlias { trigger: "sw".clone(), expansions: ["star wars".clone()] },
+        SearchAlias { trigger: "st".clone(), expansions: ["star trek".clone()] },
+        SearchAlias { trigger: "romcom".clone(), expansions: ["romantic comedy".clone()] },
+        SearchAlias { trigger: "spiderman".clone(), expansions: ["spider man".clone()] },
+        SearchAlias { trigger: "spider-man".clone(), expansions: ["spider man".clone()] },
+        SearchAlias { trigger: "postapocalyptic".clone(), expansions: ["post apocalyptic".clone()] },
+        SearchAlias { trigger: "dystopia".clone(), expansions: ["dystopian".clone()] },
+        SearchAlias { trigger: "potter".clone(), expansions: ["harry potter".clone()] },
+        SearchAlias { trigger: "mcu".clone(), expansions: ["marvel".clone()] },
+        SearchAlias { trigger: "dcu".clone(), expansions: ["dc universe".clone()] },
+    ]
+}
+
+pub fn search_aliases_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\search-aliases.tsv".clone()
+}
+
+pub fn search_saved_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\search-saved.tsv".clone()
+}
+
+pub fn search_history_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\serve-search-history.tsv".clone()
+}
+
+pub fn search_marlin_token_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\serve-marlin-search-token.txt".clone()
+}
+
+fn search_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn search_load_aliases() -> Vec<SearchAlias> needs { std.sys.Env, std.sys.Fs } {
+    let out = search_builtin_aliases()
+    let text = match search_read_opt(search_aliases_path()) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    for line in text.lines() {
+        let raw = line.trim().clone()
+        if raw.is_empty() || raw.starts_with("#") { continue }
+        let f = raw.split("\t")
+        if f.len() < 2u64 { continue }
+        let trig = search_norm_text(f[0u64].trim().clone())
+        if trig.is_empty() { continue }
+        let exps: Vec<str> = []
+        for part in f[1u64].split("|") {
+            let e = search_norm_text(part.trim().clone())
+            if !e.is_empty() && !exps.contains(e.clone()) { exps.push(e) }
+        }
+        if exps.len() == 0u64 { continue }
+        // User-defined aliases override a built-in trigger with the same phrase.
+        let replaced = false
+        for i in 0..out.len() {
+            if search_norm_text(out[i].trigger.clone()) == trig {
+                out[i].expansions = exps.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.push(SearchAlias { trigger: trig.clone(), expansions: exps.clone() })
+        }
+    }
+    out
+}
+
+pub fn search_aliases_template() -> str {
+    "# Torlink / Marlin search aliases\n# One rule per line: trigger<TAB>expansion1|expansion2\n# Triggers and expansions are matched case-insensitively, ignoring accents/punctuation.\n# Users can override built-in aliases (scifi, lotr, got, sw, romcom, mcu, ...).\n# Examples:\n# a24\tA24|New Regency\n# kdrama\tkorean drama\n# timetravel\ttime travel|time-travel\n".clone()
+}
+
+pub fn search_ensure_aliases_template() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = search_aliases_path()
+    if search_read_opt(path.clone()) is .Some(_) { return true }
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    match (try std.sys.write_text(path, search_aliases_template())) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn search_replace_phrase(hay: str, needle: str, repl: str) -> Option<str> {
+    if hay.is_empty() || needle.is_empty() { return Option<str>.None }
+    let hb = std.bytes.of_str(hay.clone())
+    let nb = std.bytes.of_str(needle.clone())
+    if nb.len() > hb.len() { return Option<str>.None }
+    let out = ""
+    let i = 0u64
+    let seg_start = 0u64
+    let changed = false
+    while i + nb.len() <= hb.len() {
+        let ok_bound = (i == 0u64 || hb[i - 1u64] == 32u8) && (i + nb.len() == hb.len() || hb[i + nb.len()] == 32u8)
+        let mut_eq = false
+        if ok_bound {
+            mut_eq = true
+            for k in 0..nb.len() {
+                if hb[i + k] != nb[k] { mut_eq = false; break }
+            }
+        }
+        if ok_bound && mut_eq {
+            out.push(hay[seg_start..i].clone())
+            out.push(repl.clone())
+            changed = true
+            i += nb.len()
+            seg_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if !changed { return Option<str>.None }
+    out.push(hay[seg_start..hay.len()].clone())
+    .Some(search_norm_text(out))
+}
+
+/// Build query variants by applying alias rules to the normalized query.
+/// `lotr` becomes `lotr` and `lord of the rings`; multiple aliases chain.
+pub fn search_expand_queries(base_norm: str, aliases: Vec<SearchAlias>) -> Vec<str> {
+    let variants: Vec<str> = []
+    if !base_norm.is_empty() { variants.push(base_norm.clone()) }
+    for rule in aliases {
+        let trig = search_norm_text(rule.trigger.clone())
+        if trig.is_empty() { continue }
+        let exps: Vec<str> = []
+        for raw in rule.expansions.clone() {
+            let e = search_norm_text(raw.clone())
+            if !e.is_empty() && !exps.contains(e.clone()) { exps.push(e) }
+        }
+        if exps.len() == 0u64 { continue }
+        let snapshot = variants.len()
+        for vi in 0..snapshot {
+            let v = variants[vi].clone()
+            for e in exps.clone() {
+                match search_replace_phrase(v.clone(), trig.clone(), e.clone()) {
+                    .Some(nv) => {
+                        if !nv.is_empty() && !variants.contains(nv.clone()) && variants.len() < 16u64 {
+                            variants.push(nv)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+    }
+    variants
+}
+
+pub fn search_saved_load() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let text = match search_read_opt(search_saved_path()) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    for line in text.lines() {
+        let q = line.trim().clone()
+        if q.is_empty() || out.contains(q.clone()) { continue }
+        out.push(q)
+        if out.len() >= 32u64 { break }
+    }
+    out
+}
+
+pub fn search_saved_save(list: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let text = ""
+    for q in list {
+        let clean = q.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim().clone()
+        if clean.is_empty() || text.contains("${clean}\n") { continue }
+        text.push("${clean}\n")
+    }
+    match (try std.sys.write_text(search_saved_path(), text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn search_saved_add(q: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let clean = q.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim().clone()
+    if clean.is_empty() { return false }
+    let list = search_saved_load()
+    if list.contains(clean.clone()) { return false }
+    if list.len() >= 32u64 { return false }
+    list.push(clean)
+    search_saved_save(list)
+}
+
+pub fn search_saved_remove(q: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let list = search_saved_load()
+    let out: Vec<str> = []
+    for item in list {
+        if item != q { out.push(item.clone()) }
+    }
+    search_saved_save(out)
+}
+
+pub fn search_history_load() -> Vec<SearchHistoryRow> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<SearchHistoryRow> = []
+    let text = match search_read_opt(search_history_path()) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 4u64 { continue }
+        let q = f[2u64].trim().clone()
+        if q.is_empty() { continue }
+        out.push(SearchHistoryRow {
+            ts: parse_u64_loose(f[0u64].clone()),
+            source: f[1u64].trim().clone(),
+            query: q,
+            result_count: parse_u64_loose(f[3u64].clone()),
+        })
+    }
+    out
+}
+
+pub fn search_history_append(source: str, query: str, result_count: u64, ts: u64) needs { std.sys.Env, std.sys.Fs } {
+    let q = query.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim().clone()
+    if q.is_empty() { return }
+    let src = if source.is_empty() { "local".clone() } else { source.replace("\t", "_").replace("\r", "_").replace("\n", "_").trim().clone() }
+    let line = "${ts}\t${src}\t${q}\t${result_count}\n"
+    let prev = match search_read_opt(search_history_path()) {
+        .Some(t) => t,
+        .None => "".clone(),
+    }
+    // Keep the log bounded so long-running installs stay fast.
+    let lines = prev.lines()
+    let text = if lines.len() > 1500u64 {
+        let start = lines.len() - 1200u64
+        let trimmed = ""
+        for i in start..lines.len() { trimmed.push("${lines[i]}\n") }
+        trimmed
+    } else {
+        prev.clone()
+    }
+    match (try std.sys.write_text(search_history_path(), "${text}${line}".clone())) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+pub fn search_history_clear() -> bool needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    match (try std.sys.write_text(search_history_path(), "".clone())) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn search_analyze(rows: Vec<SearchHistoryRow>, now: u64) -> SearchAnalytics {
+    let aggs: Vec<SearchAgg> = []
+    let total = 0u64
+    let zero_total = 0u64
+    for row in rows {
+        if now > 0u64 && row.ts > 0u64 && row.ts <= now && now - row.ts > 30u64 * 86400u64 { continue }
+        let key = search_norm_text(row.query.clone())
+        if key.is_empty() { continue }
+        total += 1u64
+        let hits = row.result_count
+        if hits == 0u64 { zero_total += 1u64 }
+        let found = -1i64
+        for i in 0..aggs.len() {
+            if aggs[i].key == key { found = i.to_i64(); break }
+        }
+        if found >= 0i64 {
+            let ai = found.to_u64()
+            aggs[ai].count += 1u64
+            aggs[ai].hits += hits
+            if hits == 0u64 { aggs[ai].zero += 1u64 }
+            aggs[ai].query = row.query.clone()
+        } else {
+            aggs.push(SearchAgg {
+                key: key.clone(),
+                query: row.query.clone(),
+                count: 1u64,
+                hits,
+                zero: if hits == 0u64 { 1u64 } else { 0u64 },
+            })
+        }
+    }
+    // Rank by count, then hits, then query text.
+    let n = aggs.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key = aggs[i].clone()
+            let j = i
+            while j > 0u64 && (aggs[j - 1u64].count < key.count
+                || (aggs[j - 1u64].count == key.count && aggs[j - 1u64].hits < key.hits)
+                || (aggs[j - 1u64].count == key.count && aggs[j - 1u64].hits == key.hits && aggs[j - 1u64].query > key.query)) {
+                aggs[j] = aggs[j - 1u64].clone()
+                j -= 1u64
+            }
+            aggs[j] = key
+            i += 1u64
+        }
+    }
+    let top: Vec<SearchTrend> = []
+    for i in 0..n {
+        if top.len() >= 8u64 { break }
+        top.push(SearchTrend { query: aggs[i].query.clone(), count: aggs[i].count, hits: aggs[i].hits, zero: aggs[i].zero })
+    }
+    let zeros: Vec<SearchTrend> = []
+    for i in 0..n {
+        if zeros.len() >= 6u64 { break }
+        if aggs[i].zero > 0u64 && aggs[i].hits == 0u64 {
+            zeros.push(SearchTrend { query: aggs[i].query.clone(), count: aggs[i].count, hits: 0u64, zero: aggs[i].zero })
+        }
+    }
+    SearchAnalytics { total, unique: n, zero_total, top, zero_queries: zeros }
+}
+
+pub fn search_marlin_token_load() -> str needs { std.sys.Env, std.sys.Fs } {
+    match search_read_opt(search_marlin_token_path()) {
+        .Some(t) => t.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+pub fn search_marlin_token_save(token: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let clean = token.trim().replace("\r", "").replace("\n", "").replace("\t", "").clone()
+    match (try std.sys.write_text(search_marlin_token_path(), clean)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn search_marlin_token_clear() -> bool needs { std.sys.Env, std.sys.Fs } {
+    search_marlin_token_save("".clone())
+}
+
+test "search folding, typo tolerance and aliases" {
+    assert search_norm_text("Amélie".clone()) == "amelie"
+    assert search_norm_text("Alexander Skarsgård".clone()) == "alexander skarsgard"
+    assert search_norm_text("Spider-Man: No Way Home".clone()) == "spider man no way home"
+    assert search_norm_text("Æon Flux".clone()) == "aeon flux"
+    assert search_token_in_hay("the northman".clone(), "northman".clone(), true)
+    assert search_token_in_hay("the northman".clone(), "northamn".clone(), true)
+    assert !search_token_in_hay("the northman".clone(), "northamn".clone(), false)
+    assert search_token_in_hay("alexander skarsgard".clone(), "skarsgard".clone(), true)
+    let aliases = search_builtin_aliases()
+    let vars = search_expand_queries(search_norm_text("lotr extended".clone()), aliases.clone())
+    assert vars.contains("lord of the rings extended".clone())
+    let vars2 = search_expand_queries(search_norm_text("scifi".clone()), aliases)
+    assert vars2.contains("science fiction".clone())
+}
+
+test "search filters and analytics" {
+    let (text, f) = search_parse_query("horror genre:horror year:2010-2025 studio:\"new regency\"".clone())
+    assert text == "horror"
+    assert f.genres.len() == 1u64 && f.genres[0u64] == "horror"
+    assert f.studios.len() == 1u64 && f.studios[0u64] == "new regency"
+    assert f.has_year && f.year_from == 2010u64 && f.year_to == 2025u64
+    assert search_matches_filters("action horror".clone(), "new regency".clone(), 2022u64, f.clone())
+    assert !search_matches_filters("action horror".clone(), "a24".clone(), 2022u64, f.clone())
+    let (_, onlyf) = search_parse_query("genre:horror studio:a24 year:>=2020".clone())
+    assert onlyf.studios[0u64] == "a24" && onlyf.year_from == 2020u64
+    assert search_matches_filters("horror".clone(), "a24".clone(), 2024u64, onlyf.clone())
+    let rows: Vec<SearchHistoryRow> = []
+    rows.push(SearchHistoryRow { ts: 100u64, source: "marlin".clone(), query: "The Northman".clone(), result_count: 1u64 })
+    rows.push(SearchHistoryRow { ts: 101u64, source: "stream".clone(), query: "the northman".clone(), result_count: 0u64 })
+    rows.push(SearchHistoryRow { ts: 102u64, source: "library".clone(), query: "Milla Jovovich".clone(), result_count: 1u64 })
+    rows.push(SearchHistoryRow { ts: 103u64, source: "library".clone(), query: "zzzz".clone(), result_count: 0u64 })
+    let an = search_analyze(rows, 200u64)
+    assert an.total == 4u64 && an.unique == 3u64 && an.zero_total == 2u64
+    assert an.top[0u64].query == "the northman" || an.top[0u64].query == "The Northman"
+    assert an.top[0u64].count == 2u64
+    assert an.zero_queries.len() == 1u64 && an.zero_queries[0u64].query == "zzzz"
+}

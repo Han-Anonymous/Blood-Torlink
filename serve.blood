@@ -51,7 +51,7 @@ pub struct ServeClientInfo {
     pub paused: bool = false,
 }
 
-pub const SERVE_API_VERSION: u64 = 6u64
+pub const SERVE_API_VERSION: u64 = 7u64
 
 @derive(std.Json, Eq, Show)
 pub struct ServeStatus {

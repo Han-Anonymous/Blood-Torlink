@@ -985,7 +985,7 @@ fn local_grid(s: AppState, items: Vec<LocalItem>, prefix: str, mut v: ui.View<Ms
 
 fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
-    let filtered = local_apply_chip(s.local_items.clone(), s.local_filter.clone(), s.local_chip, s.local_shuffle)
+    let filtered = local_apply_chip_with(s.local_items.clone(), s.local_filter.clone(), s.search_aliases.clone(), s.local_chip, s.local_shuffle)
     let sub = if s.local_items.len() == 0u64 {
         "No local media scanned yet - downloads and organized library files appear here".clone()
     } else {
@@ -1007,9 +1007,10 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
             let spec = ui.FieldSpec { w: .Fixed { pt: 300.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
             v.field("local_filter", "Search title, series, cast, genre, overview, year...", s.local_filter.clone(), spec, |move text| Msg.LocalFilterChanged(text))
             if !s.local_filter.is_empty() {
+                action_button(mut v, "ll_save_filter", "star.fill", "Save", .Hug, 32.0, 1u64, .SearchSave(s.local_filter.clone()))
                 action_button(mut v, "ll_clear_filter", "xmark", "Clear", .Hug, 32.0, 3u64, .LocalFilterChanged("".clone()))
             }
-            v.text("ll_ctx_hint", "Ranked search over title, cast, genre and overview - right-click a card: external player / folder".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+            v.text("ll_ctx_hint", "Search title, cast, genre, overview + filters like genre:horror year:2022 studio:a24 - right-click a card: external player / folder".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             v.space()
             if s.local_mpv {
                 icon_pill(mut v, "ll_ff_pill", "checkmark.circle.fill", "Native player ready (instant codecs)", c_good(), 10.0)
@@ -1023,6 +1024,21 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
             }
             if s.local_subs_busy {
                 ui.kit.spinner(mut v, "ll_sub_spin", 14.0, c_accent2())
+            }
+        }
+        if s.saved_searches.len() > 0u64 {
+            v.row("ll_saved_row", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(20.0, 2.0) }) { mut v =>
+                v.text("ll_saved_lbl", "SAVED".clone(), ts(mut v, 9.5, ui.FACE_SEMIBOLD, c_faint()))
+                for i in 0..((s.saved_searches.len() + 5u64) / 6u64) {
+                    v.row("ll_saved_group_${i}", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+                        for c in 0..6u64 {
+                            let idx = i * 6u64 + c
+                            if idx >= s.saved_searches.len() { break }
+                            let sq = s.saved_searches[idx].clone()
+                            action_button(mut v, "ll_saved_${idx}", "star.fill", truncate(sq.clone(), 22u64), .Hug, 28.0, 3u64, .LocalFilterChanged(sq))
+                        }
+                    }
+                }
             }
         }
         v.row("ll_chips", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(20.0, 3.0) }) { mut v =>
@@ -1163,7 +1179,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
 
 fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
-    let local_hits = local_filter_items(s.local_items.clone(), s.stream_submitted.clone())
+    let local_hits = local_filter_items_with(s.local_items.clone(), s.stream_submitted.clone(), s.search_aliases.clone())
     let sub = if s.stream_searching {
         "Searching TMDB for \"${truncate(s.stream_submitted.clone(), 36u64)}\"...".clone()
     } else if s.stream_submitted.is_empty() {
@@ -1179,6 +1195,9 @@ fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
                 v.text("ss_s", sub, ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
             }
             v.space()
+            if !s.stream_submitted.is_empty() {
+                action_button(mut v, "ss_save_search", "star.fill", "Save search", .Hug, 34.0, 1u64, .SearchSave(s.stream_submitted.clone()))
+            }
             if s.stream_search_done && !s.stream_search_error.is_empty() {
                 action_button(mut v, "ss_retry", "arrow.clockwise", "Retry", .Hug, 34.0, 1u64, .StreamSearchSubmit)
             }
@@ -1205,6 +1224,40 @@ fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
                                     v.system_symbol("ic", "magnifyingglass", 14.0, 11.0, 1u8, ui.IconTint.Color { color: c_faint() })
                                     v.text("t", truncate(q, 22u64), ts(mut v, 12.0, ui.FACE_MEDIUM, c_text()))
                                 }
+                            }
+                        }
+                    }
+                }
+                if s.saved_searches.len() > 0u64 {
+                    stream_section_title(mut v, "ss_saved_title", "star.fill", "Saved searches".clone(), "Saved in search-saved.tsv".clone())
+                    for r in 0..((s.saved_searches.len() + 5u64) / 6u64) {
+                        v.row("ss_saved_row_${r}", ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
+                            for c in 0..6u64 {
+                                let idx = r * 6u64 + c
+                                if idx >= s.saved_searches.len() { break }
+                                let q = s.saved_searches[idx].clone()
+                                let st = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hover()), border_w: 1.0, border: .Some(c_border()), hover_border: .Some(c_border_hi()), radius: 9.0, pad: ui.Insets.xy(10.0, 7.0), animate: true })
+                                v.row("ss_saved_${idx}", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: st }) { mut v =>
+                                    v.on_click(Msg.StreamSearchRecent(q.clone()))
+                                    v.system_symbol("ic", "star.fill", 13.0, 11.0, 1u8, ui.IconTint.Color { color: c_warn() })
+                                    v.text("t", truncate(q, 22u64), ts(mut v, 12.0, ui.FACE_MEDIUM, c_text()))
+                                }
+                            }
+                        }
+                    }
+                }
+                if s.search_analytics.top.len() > 0u64 {
+                    stream_section_title(mut v, "ss_trend_title", "sparkles", "Trending searches".clone(), "From Torlink + Streamyfin (last 30 days)".clone())
+                    let tn = if s.search_analytics.top.len() < 8u64 { s.search_analytics.top.len() } else { 8u64 }
+                    v.row("ss_trend_row", ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
+                        for idx in 0..tn {
+                            let tr = s.search_analytics.top[idx].clone()
+                            let st = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hover()), border_w: 1.0, border: .Some(c_border()), hover_border: .Some(c_border_hi()), radius: 9.0, pad: ui.Insets.xy(10.0, 7.0), animate: true })
+                            v.row("ss_trend_${idx}", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: st }) { mut v =>
+                                v.on_click(Msg.StreamSearchRecent(tr.query.clone()))
+                                v.system_symbol("ic", "magnifyingglass", 13.0, 11.0, 1u8, ui.IconTint.Color { color: c_faint() })
+                                v.text("t", truncate(tr.query.clone(), 20u64), ts(mut v, 12.0, ui.FACE_MEDIUM, c_text()))
+                                v.text("n", "${tr.count}", ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
                             }
                         }
                     }

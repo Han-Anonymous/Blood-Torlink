@@ -40,13 +40,14 @@
 #define TSERVER_MAX_STATES 1024
 #define TSERVER_MAX_HEADERS 64
 #define TSERVER_MAX_SEGS 16
+#define TSERVER_MAX_DISPLAY_PREFS 64
 
 #define LIB_MOVIES_ID "10000000000000000000000000000001"
 #define LIB_TV_ID     "10000000000000000000000000000002"
 #define LIB_COLLECTIONS_ID "10000000000000000000000000000003"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
-#define TSERVER_API_VERSION 7
+#define TSERVER_API_VERSION 8
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -163,6 +164,11 @@ typedef struct {
 } Collection;
 
 typedef struct {
+    char key[300];
+    char json[12288];
+} DisplayPref;
+
+typedef struct {
     char method[12];
     char target[4096];
     char path[2048];
@@ -201,6 +207,8 @@ static MetaEntry *g_meta = NULL;
 static int g_meta_count = 0;
 static Collection *g_collections = NULL;
 static int g_collection_count = 0;
+static DisplayPref g_display_prefs[TSERVER_MAX_DISPLAY_PREFS];
+static int g_display_pref_count = 0;
 static SubEntry *g_subs = NULL;
 static int g_sub_count = 0;
 static int g_sub_cap = 0;
@@ -219,6 +227,7 @@ static char g_search_history_path[1200] = "";
 static char g_collections_path[1200] = "";
 static char g_watchlists_path[1200] = "";
 static char g_watchlist_items_path[1200] = "";
+static char g_display_prefs_path[1200] = "";
 static char g_control_path[1200] = "";
 static char g_status_error[256] = "";
 static SOCKET g_listen_sock = INVALID_SOCKET;
@@ -579,6 +588,7 @@ static void init_paths(void) {
     snprintf(g_collections_path, sizeof(g_collections_path), "%s\\serve-collections.tsv", g_data_dir);
     snprintf(g_watchlists_path, sizeof(g_watchlists_path), "%s\\serve-watchlists.tsv", g_data_dir);
     snprintf(g_watchlist_items_path, sizeof(g_watchlist_items_path), "%s\\serve-watchlist-items.tsv", g_data_dir);
+    snprintf(g_display_prefs_path, sizeof(g_display_prefs_path), "%s\\serve-display-prefs.tsv", g_data_dir);
     snprintf(g_control_path, sizeof(g_control_path), "%s\\serve-control.txt", g_data_dir);
     snprintf(g_catalog_path, sizeof(g_catalog_path), "%s\\serve-catalog.tsv", g_data_dir);
     snprintf(g_library_tsv_path, sizeof(g_library_tsv_path), "%s\\serve-library.tsv", g_data_dir);
@@ -715,6 +725,59 @@ static void load_states_locked(void) {
         line = strtok_s(NULL, "\r\n", &save);
     }
     free(txt);
+}
+
+/* ---------------- display preferences (Jellyfin clients) ---------------- */
+
+static void display_pref_key(const char *id, const char *client, char *out, size_t cap) {
+    if (cap) out[0] = 0;
+    char clean_id[128], clean_client[128];
+    copy_str(clean_id, sizeof(clean_id), id ? id : "");
+    copy_str(clean_client, sizeof(clean_client), client ? client : "");
+    for (char *p = clean_id; *p; p++) if (*p == '\t' || *p == '\r' || *p == '\n' || *p == '|') *p = '_';
+    for (char *p = clean_client; *p; p++) if (*p == '\t' || *p == '\r' || *p == '\n' || *p == '|') *p = '_';
+    snprintf(out, cap, "%s|%s", clean_id, clean_client);
+}
+
+static DisplayPref *display_pref_find_locked(const char *key) {
+    for (int i = 0; i < g_display_pref_count; i++) {
+        if (strcmp(g_display_prefs[i].key, key) == 0) return &g_display_prefs[i];
+    }
+    return NULL;
+}
+
+static void load_display_prefs_locked(void) {
+    g_display_pref_count = 0;
+    char *txt = NULL;
+    if (!read_file_utf8(g_display_prefs_path, &txt, NULL)) return;
+    char *save = NULL;
+    char *line = strtok_s(txt, "\r\n", &save);
+    while (line && g_display_pref_count < TSERVER_MAX_DISPLAY_PREFS) {
+        char *tab = strchr(line, '\t');
+        if (!tab) { line = strtok_s(NULL, "\r\n", &save); continue; }
+        *tab = 0;
+        if (line[0] && tab[1]) {
+            DisplayPref *d = &g_display_prefs[g_display_pref_count++];
+            memset(d, 0, sizeof(*d));
+            copy_str(d->key, sizeof(d->key), line);
+            copy_str(d->json, sizeof(d->json), tab + 1);
+        }
+        line = strtok_s(NULL, "\r\n", &save);
+    }
+    free(txt);
+}
+
+static void save_display_prefs_locked(void) {
+    SB b;
+    sb_init(&b);
+    for (int i = 0; i < g_display_pref_count; i++) {
+        sb_add(&b, g_display_prefs[i].key);
+        sb_ch(&b, '\t');
+        sb_add(&b, g_display_prefs[i].json);
+        sb_ch(&b, '\n');
+    }
+    write_file_atomic_utf8(g_display_prefs_path, b.p ? b.p : "", b.n);
+    sb_free(&b);
 }
 
 /* ---------------- sessions ---------------- */
@@ -1949,6 +2012,7 @@ static void apply_metadata_locked(void) {
         if (series->meta_backdrop[0]) copy_str(it->meta_backdrop, sizeof(it->meta_backdrop), series->meta_backdrop);
         copy_str(it->meta_media_type, sizeof(it->meta_media_type), series->meta_media_type);
         copy_str(it->meta_tmdb_id, sizeof(it->meta_tmdb_id), series->meta_tmdb_id);
+        if (it->meta_runtime_ticks <= 0 && series->meta_runtime_ticks > 0) it->meta_runtime_ticks = series->meta_runtime_ticks;
         if (series->meta_people[0]) copy_str(it->meta_people, sizeof(it->meta_people), series->meta_people);
         if (series->meta_studios[0]) copy_str(it->meta_studios, sizeof(it->meta_studios), series->meta_studios);
         if (series->meta_tagline[0]) copy_str(it->meta_tagline, sizeof(it->meta_tagline), series->meta_tagline);
@@ -2718,7 +2782,12 @@ static void extract_device_from_auth_header(const char *hdr, char *client, size_
             if (n >= fields[f].cap) n = fields[f].cap - 1;
             memcpy(fields[f].out, p, n);
             fields[f].out[n] = 0;
-            if (fields[f].out[0]) break;
+            if (fields[f].out[0]) {
+                char decoded[2048];
+                url_decode_n(fields[f].out, strlen(fields[f].out), decoded, sizeof(decoded));
+                copy_str(fields[f].out, fields[f].cap, decoded);
+                break;
+            }
             p = end;
         }
     }
@@ -2943,20 +3012,28 @@ static void user_dto_json(SB *b, const char *username) {
     sb_kv_str(b, "Name", username, 0);
     sb_kv_str(b, "ServerId", g_cfg.server_id, 1);
     sb_kv_str(b, "Id", uid, 1);
-    sb_kv_ll(b, "HasPassword", 1, 1);
-    sb_kv_ll(b, "HasConfiguredPassword", g_cfg.password[0] ? 1 : 0, 1);
+    sb_kv_bool(b, "HasPassword", 1, 1);
+    sb_kv_bool(b, "HasConfiguredPassword", (g_cfg.password[0] || g_cfg.password_hash[0]) ? 1 : 0, 1);
+    sb_kv_bool(b, "HasConfiguredEasyPassword", 0, 1);
     sb_kv_ll(b, "PrimaryImageAspectRatio", 0, 1);
-    sb_kv_ll(b, "EnableAutoLogin", 0, 1);
+    sb_kv_bool(b, "EnableAutoLogin", 0, 1);
     sb_kv_str(b, "LastLoginDate", nowiso, 1);
     sb_kv_str(b, "LastActivityDate", nowiso, 1);
-    sb_add(b, ",\"Policy\":{\"IsAdministrator\":true,\"IsHidden\":false,\"EnableAllFolders\":true,"
-              "\"EnabledFolders\":[],\"EnableContentDownloading\":true,\"EnableMediaPlayback\":true,"
+    sb_add(b, ",\"Policy\":{\"IsAdministrator\":true,\"IsHidden\":false,\"IsDisabled\":false,"
+              "\"EnableUserPreferenceAccess\":true,\"EnableAllFolders\":true,\"EnabledFolders\":[],"
+              "\"EnableContentDownloading\":true,\"EnableContentDeletion\":false,\"EnableMediaPlayback\":true,"
               "\"EnableAudioPlaybackTranscoding\":false,\"EnableVideoPlaybackTranscoding\":false,"
               "\"EnablePlaybackRemuxing\":false,\"ForceRemoteSourceTranscoding\":false,"
               "\"EnableRemoteControlOfOtherUsers\":false,\"EnableSharedDeviceControl\":false,"
-              "\"EnableLiveTvAccess\":false,\"EnableLiveTvManagement\":false,\"EnableSyncTranscoding\":false,"
+              "\"EnableRemoteAccess\":true,\"EnableLiveTvAccess\":false,\"EnableLiveTvManagement\":false,"
+              "\"EnableSyncTranscoding\":false,\"EnableMediaConversion\":false,"
               "\"EnableCollectionManagement\":false,\"EnableSubtitleManagement\":false,"
-              "\"EnableSubtitleDownloading\":false,\"EnableAllDevices\":true}");
+              "\"EnableSubtitleDownloading\":false,\"EnableAllDevices\":true,\"EnableAllChannels\":true,"
+              "\"InvalidLoginAttemptCount\":0,\"LoginAttemptsBeforeLockout\":-1,\"MaxActiveSessions\":0,"
+              "\"EnablePublicSharing\":true,\"RemoteClientBitrateLimit\":0,"
+              "\"AuthenticationProviderId\":\"Jellyfin.Server.Implementations.Users.DefaultAuthenticationProvider\","
+              "\"PasswordResetProviderId\":\"Jellyfin.Server.Implementations.Users.DefaultPasswordResetProvider\","
+              "\"SyncPlayAccess\":\"CreateAndJoinGroups\"}");
     sb_add(b, ",\"Configuration\":{\"AudioLanguagePreference\":\"\",\"PlayDefaultAudioTrack\":true,"
               "\"SubtitleLanguagePreference\":\"\",\"DisplayMissingEpisodes\":false,\"GroupedFolders\":[],"
               "\"SubtitleMode\":\"Default\",\"DisplayCollectionsView\":false,\"EnableLocalPassword\":false,"
@@ -2971,7 +3048,7 @@ static void session_dto_json(SB *b, const Session *s, int include_token) {
     int64_t now = (int64_t)time(NULL);
     iso_time(now, nowiso, sizeof(nowiso));
     iso_time(s->last_seen > 0 ? s->last_seen : now, lastiso, sizeof(lastiso));
-    iso_time(s->playing ? (s->playback_start > 0 ? s->playback_start : now) : 0, playiso, sizeof(playiso));
+    iso_time(s->playing && s->playback_start > 0 ? s->playback_start : now, playiso, sizeof(playiso));
     int active = session_active(s, now);
     sb_ch(b, '{');
     sb_kv_str(b, "Id", s->token, 0);
@@ -2982,13 +3059,15 @@ static void session_dto_json(SB *b, const Session *s, int include_token) {
     sb_kv_str(b, "DeviceId", s->device_id, 1);
     sb_kv_str(b, "ApplicationVersion", s->version, 1);
     sb_kv_str(b, "LastActivityDate", lastiso, 1);
-    if (s->playing) sb_kv_str(b, "LastPlaybackCheckIn", playiso, 1);
-    sb_kv_ll(b, "IsActive", active, 1);
-    sb_kv_ll(b, "SupportsRemoteControl", 1, 1);
-    sb_kv_ll(b, "SupportsMediaControl", 1, 1);
+    sb_kv_str(b, "LastPlaybackCheckIn", playiso, 1);
+    sb_kv_bool(b, "IsActive", active, 1);
+    sb_kv_bool(b, "SupportsRemoteControl", 1, 1);
+    sb_kv_bool(b, "SupportsMediaControl", 1, 1);
+    sb_kv_bool(b, "HasCustomDeviceName", 0, 1);
     sb_kv_str(b, "RemoteEndPoint", s->ip, 1);
     sb_kv_str(b, "Protocol", "Http", 1);
-    sb_add(b, ",\"PlayableMediaTypes\":[\"Video\"],\"SupportedCommands\":[\"Play\",\"Pause\",\"Unpause\",\"Stop\",\"Seek\",\"VolumeUp\",\"VolumeDown\",\"Mute\",\"Unmute\",\"SetVolume\"]");
+    sb_add(b, ",\"PlayableMediaTypes\":[\"Video\"],\"SupportedCommands\":[\"Play\",\"PlayState\",\"DisplayContent\",\"DisplayMessage\",\"SetSubtitleStreamIndex\",\"SetAudioStreamIndex\",\"VolumeUp\",\"VolumeDown\",\"Mute\",\"Unmute\",\"SetVolume\",\"SetRepeatMode\",\"SetShuffleQueue\",\"SetPlaybackOrder\",\"PlayNext\"]");
+    sb_add(b, ",\"Capabilities\":{\"PlayableMediaTypes\":[\"Video\"],\"SupportsMediaControl\":true,\"SupportsPersistentIdentifier\":true,\"SupportedCommands\":[\"Play\",\"PlayState\",\"DisplayContent\",\"DisplayMessage\",\"SetSubtitleStreamIndex\",\"SetAudioStreamIndex\",\"VolumeUp\",\"VolumeDown\",\"Mute\",\"Unmute\",\"SetVolume\",\"SetRepeatMode\",\"SetShuffleQueue\",\"SetPlaybackOrder\",\"PlayNext\"]}");
     if (s->playing && s->item_id[0]) {
         Item it;
         int has = 0;
@@ -3008,14 +3087,14 @@ static void session_dto_json(SB *b, const Session *s, int include_token) {
             /* build a compact item DTO */
             {
                 char dateiso[40];
-                iso_time(it.mtime, dateiso, sizeof(dateiso));
+                iso_time((time_t)(it.mtime > 0 ? it.mtime : (g_started_at > 0 ? g_started_at : time(NULL))), dateiso, sizeof(dateiso));
                 sb_ch(b, '{');
                 sb_kv_str(b, "Name", it.name, 0);
                 sb_kv_str(b, "Id", it.id, 1);
                 const char *type = it.type == 0 ? "Movie" : (it.type == 3 ? "Episode" : (it.type == 1 ? "Series" : "Season"));
                 sb_kv_str(b, "Type", type, 1);
-                sb_kv_ll(b, "IsFolder", it.type == 0 || it.type == 3 ? 0 : 1, 1);
-                sb_kv_str(b, "MediaType", it.type == 0 || it.type == 3 ? "Video" : "", 1);
+                sb_kv_bool(b, "IsFolder", it.type == 0 || it.type == 3 ? 0 : 1, 1);
+                if (it.type == 0 || it.type == 3) sb_kv_str(b, "MediaType", "Video", 1);
                 sb_kv_str(b, "LocationType", it.type == 0 || it.type == 3 ? "FileSystem" : "Virtual", 1);
                 if (it.year > 0) sb_kv_ll(b, "ProductionYear", it.year, 1);
                 if (it.series_id[0]) sb_kv_str(b, "SeriesId", it.series_id, 1);
@@ -3031,10 +3110,11 @@ static void session_dto_json(SB *b, const Session *s, int include_token) {
                 sb_add(b, ",\"UserData\":{");
                 sb_kv_ll(b, "PlaybackPositionTicks", (long long)pos, 0);
                 sb_kv_ll(b, "PlayCount", played ? 1 : 0, 1);
-                sb_kv_ll(b, "IsPlayed", played, 1);
-                sb_kv_ll(b, "Played", played, 1);
-                sb_kv_ll(b, "IsFavorite", fav, 1);
+                sb_kv_bool(b, "IsPlayed", played, 1);
+                sb_kv_bool(b, "Played", played, 1);
+                sb_kv_bool(b, "IsFavorite", fav, 1);
                 sb_kv_str(b, "Key", it.id, 1);
+                sb_kv_str(b, "ItemId", it.id, 1);
                 if (lastp > 0) {
                     char piso[40];
                     iso_time((time_t)lastp, piso, sizeof(piso));
@@ -3045,15 +3125,15 @@ static void session_dto_json(SB *b, const Session *s, int include_token) {
             }
             sb_add(b, ",\"PlayState\":{");
             sb_kv_ll(b, "PositionTicks", (long long)s->position_ticks, 0);
-            sb_kv_ll(b, "CanSeek", 1, 1);
-            sb_kv_ll(b, "IsPaused", s->paused, 1);
-            sb_kv_ll(b, "IsMuted", 0, 1);
+            sb_kv_bool(b, "CanSeek", 1, 1);
+            sb_kv_bool(b, "IsPaused", s->paused, 1);
+            sb_kv_bool(b, "IsMuted", 0, 1);
             sb_kv_str(b, "PlayMethod", "DirectPlay", 1);
             sb_kv_str(b, "RepeatMode", "RepeatNone", 1);
+            sb_kv_str(b, "PlaybackOrder", "Default", 1);
             sb_kv_ll(b, "VolumeLevel", 100, 1);
             sb_kv_ll(b, "AudioStreamIndex", 1, 1);
             sb_kv_ll(b, "SubtitleStreamIndex", -1, 1);
-            sb_kv_ll(b, "PlaybackStartTimeTicks", 0, 1);
             sb_ch(b, '}');
         }
     }
@@ -3101,6 +3181,10 @@ static void append_subtitle_streams(SB *b, const char *item_id) {
         sb_kv_str(b, "Language", g_subs[i].lang, 1);
         sb_kv_str(b, "Title", g_subs[i].title, 1);
         sb_kv_str(b, "DisplayTitle", g_subs[i].title, 1);
+        sb_kv_bool(b, "IsInterlaced", 0, 1);
+        sb_kv_bool(b, "IsDefault", 0, 1);
+        sb_kv_bool(b, "IsForced", 0, 1);
+        sb_kv_bool(b, "IsHearingImpaired", 0, 1);
         sb_kv_bool(b, "IsExternal", 1, 1);
         sb_kv_str(b, "DeliveryMethod", "External", 1);
         sb_kv_str(b, "DeliveryUrl", url, 1);
@@ -3210,6 +3294,74 @@ static void append_people_json(SB *b, const char *people) {
     sb_ch(b, ']');
 }
 
+static void sb_studios_json(SB *b, const char *items) {
+    if (!items || !items[0]) return;
+    sb_add(b, ",\"Studios\":[");
+    const char *p = items;
+    int first = 1;
+    while (*p) {
+        const char *bar = strchr(p, '|');
+        size_t n = bar ? (size_t)(bar - p) : strlen(p);
+        if (n > 0) {
+            if (!first) sb_ch(b, ',');
+            first = 0;
+            char studio[160];
+            if (n >= sizeof(studio)) n = sizeof(studio) - 1;
+            memcpy(studio, p, n);
+            studio[n] = 0;
+            while (n > 0 && studio[n - 1] == ' ') studio[--n] = 0;
+            char skey[200];
+            snprintf(skey, sizeof(skey), "studio:%s", studio);
+            char sid[33];
+            hash32(skey, sid);
+            sb_ch(b, '{');
+            sb_kv_str(b, "Name", studio, 0);
+            sb_kv_str(b, "Id", sid, 1);
+            sb_ch(b, '}');
+        }
+        if (!bar) break;
+        p = bar + 1;
+    }
+    sb_ch(b, ']');
+}
+
+static void append_media_source_info(SB *b, const Item *it, const char *disp_name, int64_t disp_runtime) {
+    sb_ch(b, '{');
+    sb_kv_str(b, "Id", it->id, 0);
+    sb_kv_str(b, "Name", disp_name, 1);
+    sb_kv_str(b, "Path", it->path_utf8, 1);
+    sb_kv_str(b, "Protocol", "File", 1);
+    sb_kv_str(b, "Container", it->container, 1);
+    sb_kv_str(b, "Type", "Default", 1);
+    sb_kv_bool(b, "IsRemote", 0, 1);
+    sb_kv_bool(b, "ReadAtNativeFramerate", 0, 1);
+    sb_kv_bool(b, "IgnoreDts", 0, 1);
+    sb_kv_bool(b, "IgnoreIndex", 0, 1);
+    sb_kv_bool(b, "GenPtsInput", 0, 1);
+    sb_kv_bool(b, "SupportsTranscoding", 0, 1);
+    sb_kv_bool(b, "SupportsDirectStream", 1, 1);
+    sb_kv_bool(b, "SupportsDirectPlay", 1, 1);
+    sb_kv_bool(b, "IsInfiniteStream", 0, 1);
+    sb_kv_bool(b, "RequiresOpening", 0, 1);
+    sb_kv_bool(b, "RequiresClosing", 0, 1);
+    sb_kv_bool(b, "RequiresLooping", 0, 1);
+    sb_kv_bool(b, "SupportsProbing", 0, 1);
+    sb_kv_str(b, "TranscodingSubProtocol", "http", 1);
+    sb_kv_bool(b, "HasSegments", 0, 1);
+    sb_kv_ll(b, "RunTimeTicks", (long long)disp_runtime, 1);
+    sb_kv_ll(b, "Size", (long long)it->file_size, 1);
+    sb_kv_ll(b, "Bitrate", 0, 1);
+    sb_add(b, ",\"MediaStreams\":[");
+    sb_add(b, "{\"Index\":0,\"Type\":\"Video\",\"Codec\":\"h264\",\"VideoRange\":\"SDR\",\"DisplayTitle\":\"Video\",\"IsInterlaced\":false,\"IsDefault\":true,\"IsForced\":false,\"IsHearingImpaired\":false,\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false,\"SupportsExternalStream\":false},");
+    sb_add(b, "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"aac\",\"Channels\":2,\"DisplayTitle\":\"Audio\",\"IsInterlaced\":false,\"IsDefault\":true,\"IsForced\":false,\"IsHearingImpaired\":false,\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false,\"SupportsExternalStream\":false}");
+    append_subtitle_streams(b, it->id);
+    sb_add(b, "],");
+    sb_kv_ll(b, "DefaultAudioStreamIndex", 1, 0);
+    sb_kv_ll(b, "DefaultSubtitleStreamIndex", -1, 1);
+    sb_kv_str(b, "ETag", it->id, 1);
+    sb_ch(b, '}');
+}
+
 static void sb_pipe_list(SB *b, const char *key, const char *items) {
     sb_ch(b, ',');
     json_escape(b, key);
@@ -3238,7 +3390,7 @@ static void sb_pipe_list(SB *b, const char *key, const char *items) {
 
 static void item_dto_json(SB *b, const Item *it, int include_media) {
     char dateiso[40];
-    iso_time((time_t)it->mtime, dateiso, sizeof(dateiso));
+    iso_time((time_t)(it->mtime > 0 ? it->mtime : (g_started_at > 0 ? g_started_at : time(NULL))), dateiso, sizeof(dateiso));
     int64_t pos = 0, played = 0, fav = 0, lastp = 0;
     EnterCriticalSection(&g_lock);
     for (int i = 0; i < g_state_count; i++) {
@@ -3260,7 +3412,7 @@ static void item_dto_json(SB *b, const Item *it, int include_media) {
     sb_kv_str(b, "Id", it->id, 1);
     const char *type = it->type == 0 ? "Movie" : (it->type == 3 ? "Episode" : (it->type == 1 ? "Series" : "Season"));
     sb_kv_str(b, "Type", type, 1);
-    sb_kv_ll(b, "IsFolder", it->type == 0 || it->type == 3 ? 0 : 1, 1);
+    sb_kv_bool(b, "IsFolder", it->type == 0 || it->type == 3 ? 0 : 1, 1);
     if (it->type == 0 || it->type == 3) {
         sb_kv_str(b, "MediaType", "Video", 1);
         sb_kv_str(b, "LocationType", "FileSystem", 1);
@@ -3279,7 +3431,7 @@ static void item_dto_json(SB *b, const Item *it, int include_media) {
         sb_kv_raw(b, "CommunityRating", rb, 1);
     }
     sb_genres(b, it->meta_genres);
-    if (it->meta_studios[0]) sb_pipe_list(b, "Studios", it->meta_studios);
+    sb_studios_json(b, it->meta_studios);
     if (it->meta_tagline[0]) {
         sb_add(b, ",\"Taglines\":[");
         json_escape(b, it->meta_tagline);
@@ -3318,36 +3470,17 @@ static void item_dto_json(SB *b, const Item *it, int include_media) {
     sb_add(b, ",\"MediaSources\":");
     if (include_media && (it->type == 0 || it->type == 3)) {
         sb_ch(b, '[');
-        sb_ch(b, '{');
-        sb_kv_str(b, "Id", it->id, 0);
-        sb_kv_str(b, "Name", disp_name, 1);
-        sb_kv_str(b, "Path", it->path_utf8, 1);
-        sb_kv_str(b, "Protocol", "File", 1);
-        sb_kv_str(b, "Container", it->container, 1);
-        sb_kv_str(b, "Type", "Default", 1);
-        sb_kv_ll(b, "IsRemote", 0, 1);
-        sb_kv_ll(b, "SupportsDirectPlay", 1, 1);
-        sb_kv_ll(b, "SupportsDirectStream", 1, 1);
-        sb_kv_ll(b, "SupportsTranscoding", 0, 1);
-        sb_kv_ll(b, "RunTimeTicks", (long long)disp_runtime, 1);
-        sb_kv_ll(b, "Size", (long long)it->file_size, 1);
-        sb_kv_ll(b, "Bitrate", 0, 1);
-        sb_add(b, ",\"MediaStreams\":[");
-        sb_add(b, "{\"Index\":0,\"Type\":\"Video\",\"Codec\":\"h264\",\"VideoRange\":\"SDR\",\"DisplayTitle\":\"Video\",\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false},");
-        sb_add(b, "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"aac\",\"Channels\":2,\"DisplayTitle\":\"Audio\",\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false}");
-        append_subtitle_streams(b, it->id);
-        sb_add(b, "],\"DefaultAudioStreamIndex\":1");
-        sb_kv_str(b, "ETag", it->id, 1);
-        sb_ch(b, '}');
+        append_media_source_info(b, it, disp_name, disp_runtime);
         sb_ch(b, ']');
     } else sb_add(b, "[]");
     sb_add(b, ",\"UserData\":{");
     sb_kv_ll(b, "PlaybackPositionTicks", (long long)pos, 0);
     sb_kv_ll(b, "PlayCount", played ? 1 : 0, 1);
-    sb_kv_ll(b, "IsPlayed", played, 1);
-    sb_kv_ll(b, "Played", played, 1);
-    sb_kv_ll(b, "IsFavorite", fav, 1);
+    sb_kv_bool(b, "IsPlayed", played, 1);
+    sb_kv_bool(b, "Played", played, 1);
+    sb_kv_bool(b, "IsFavorite", fav, 1);
     sb_kv_str(b, "Key", it->id, 1);
+    sb_kv_str(b, "ItemId", it->id, 1);
     if (lastp > 0) {
         char piso[40];
         iso_time((time_t)lastp, piso, sizeof(piso));
@@ -3363,13 +3496,15 @@ static void collection_dto_json(SB *b, const Collection *c) {
     sb_kv_str(b, "Id", c->id, 1);
     sb_kv_str(b, "Type", "BoxSet", 1);
     sb_kv_str(b, "CollectionType", "boxsets", 1);
-    sb_kv_ll(b, "IsFolder", 1, 1);
+    sb_kv_bool(b, "IsFolder", 1, 1);
     sb_kv_str(b, "LocationType", "Virtual", 1);
     if (c->overview[0]) sb_kv_str(b, "Overview", c->overview, 1);
     sb_kv_ll(b, "ChildCount", c->item_count, 1);
     sb_kv_ll(b, "RecursiveItemCount", c->item_count, 1);
     sb_add(b, ",\"ImageTags\":{\"Primary\":\"tl1\"},\"PrimaryImageTag\":\"tl1\",\"BackdropImageTags\":[]");
     sb_add(b, ",\"UserData\":{\"PlaybackPositionTicks\":0,\"PlayCount\":0,\"IsPlayed\":false,\"Played\":false,\"IsFavorite\":false,\"Key\":");
+    json_escape(b, c->id);
+    sb_add(b, ",\"ItemId\":");
     json_escape(b, c->id);
     sb_add(b, "}");
     sb_ch(b, '}');
@@ -3381,7 +3516,8 @@ static void library_dto_json(SB *b, const char *id, const char *name, const char
     sb_kv_str(b, "Id", id, 1);
     sb_kv_str(b, "Type", "CollectionFolder", 1);
     sb_kv_str(b, "CollectionType", ctype, 1);
-    sb_kv_ll(b, "IsFolder", 1, 1);
+    sb_kv_str(b, "DisplayPreferencesId", id, 1);
+    sb_kv_bool(b, "IsFolder", 1, 1);
     sb_kv_ll(b, "ChildCount", child_count, 1);
     sb_add(b, ",\"ImageTags\":{\"Primary\":\"tl1\"},\"PrimaryImageTag\":\"tl1\",\"BackdropImageTags\":[]");
     sb_ch(b, '}');
@@ -3391,37 +3527,101 @@ static void library_dto_json(SB *b, const char *id, const char *name, const char
 
 typedef struct {
     char parent[64];
-    char include_types[256];
-    char exclude_types[256];
+    char include_types[512];
+    char exclude_types[512];
+    char filters[512];
+    char genres[512];
+    char media_types[128];
+    char years[256];
+    char name_starts[128];
+    char name_less[128];
     char search[256];
     char ids[2048];
     char person_ids[1024];
     char exclude_ids[2048];
-    char sort_by[64];
-    char sort_order[32];
+    char sort_by[128];
+    char sort_order[64];
     int start;
     int limit;
     int recursive;
     int has_search;
     int has_limit;
     int has_parent;
+    int has_is_played;
+    int is_played;
+    int has_is_favorite;
+    int is_favorite;
 } ItemQuery;
+
+static int req_query_join(const Req *r, const char *key, char *out, size_t cap) {
+    if (cap) out[0] = 0;
+    if (!r->query[0]) return 0;
+    const char *p = r->query;
+    size_t o = 0;
+    int found = 0;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        const char *end = amp ? amp : p + strlen(p);
+        const char *eq = memchr(p, '=', (size_t)(end - p));
+        const char *kend = eq ? eq : end;
+        char kbuf[128];
+        url_decode_n(p, (size_t)(kend - p), kbuf, sizeof(kbuf));
+        if (streqi(kbuf, key)) {
+            found = 1;
+            if (eq) {
+                char val[512];
+                url_decode_n(eq + 1, (size_t)(end - (eq + 1)), val, sizeof(val));
+                char *v = val;
+                while (*v == ' ') v++;
+                size_t vl = strlen(v);
+                while (vl > 0 && v[vl - 1] == ' ') v[--vl] = 0;
+                if (vl > 0) {
+                    int dup = 0;
+                    char current[512];
+                    copy_str(current, sizeof(current), out);
+                    char *save = NULL;
+                    for (char *tok = strtok_s(current, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+                        if (streqi(tok, v)) { dup = 1; break; }
+                    }
+                    if (!dup) {
+                        if (o > 0 && o + 1 < cap) out[o++] = ',';
+                        if (o + vl >= cap) vl = cap - 1 - o;
+                        memcpy(out + o, v, vl);
+                        o += vl;
+                        out[o] = 0;
+                    }
+                }
+            }
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return found;
+}
 
 static void parse_item_query(const Req *r, ItemQuery *q) {
     memset(q, 0, sizeof(*q));
     char buf[256];
     if (req_query(r, "parentId", buf, sizeof(buf))) { copy_str(q->parent, sizeof(q->parent), buf); q->has_parent = 1; }
-    if (req_query(r, "includeItemTypes", buf, sizeof(buf))) copy_str(q->include_types, sizeof(q->include_types), buf);
-    if (req_query(r, "excludeItemTypes", buf, sizeof(buf))) copy_str(q->exclude_types, sizeof(q->exclude_types), buf);
+    req_query_join(r, "includeItemTypes", q->include_types, sizeof(q->include_types));
+    req_query_join(r, "excludeItemTypes", q->exclude_types, sizeof(q->exclude_types));
+    req_query_join(r, "filters", q->filters, sizeof(q->filters));
+    req_query_join(r, "genres", q->genres, sizeof(q->genres));
+    req_query_join(r, "mediaTypes", q->media_types, sizeof(q->media_types));
+    req_query_join(r, "years", q->years, sizeof(q->years));
+    if (req_query(r, "nameStartsWith", buf, sizeof(buf))) copy_str(q->name_starts, sizeof(q->name_starts), buf);
+    if (req_query(r, "nameLessThan", buf, sizeof(buf))) copy_str(q->name_less, sizeof(q->name_less), buf);
     if (req_query(r, "searchTerm", buf, sizeof(buf))) { url_decode_n(buf, strlen(buf), q->search, sizeof(q->search)); q->has_search = 1; }
-    if (req_query(r, "ids", buf, sizeof(buf))) copy_str(q->ids, sizeof(q->ids), buf);
-    if (req_query(r, "personIds", buf, sizeof(buf))) copy_str(q->person_ids, sizeof(q->person_ids), buf);
-    if (req_query(r, "excludeItemIds", buf, sizeof(buf))) copy_str(q->exclude_ids, sizeof(q->exclude_ids), buf);
-    if (req_query(r, "sortBy", buf, sizeof(buf))) copy_str(q->sort_by, sizeof(q->sort_by), buf);
-    if (req_query(r, "sortOrder", buf, sizeof(buf))) copy_str(q->sort_order, sizeof(q->sort_order), buf);
+    req_query_join(r, "ids", q->ids, sizeof(q->ids));
+    req_query_join(r, "personIds", q->person_ids, sizeof(q->person_ids));
+    req_query_join(r, "excludeItemIds", q->exclude_ids, sizeof(q->exclude_ids));
+    req_query_join(r, "sortBy", q->sort_by, sizeof(q->sort_by));
+    req_query_join(r, "sortOrder", q->sort_order, sizeof(q->sort_order));
     if (req_query(r, "startIndex", buf, sizeof(buf))) { int v = atoi(buf); if (v > 0) q->start = v; }
     if (req_query(r, "limit", buf, sizeof(buf))) { int v = atoi(buf); q->limit = v; q->has_limit = 1; }
     if (req_query(r, "recursive", buf, sizeof(buf))) q->recursive = streqi(buf, "true");
+    if (req_query(r, "isPlayed", buf, sizeof(buf))) { q->has_is_played = 1; q->is_played = streqi(buf, "true"); }
+    if (req_query(r, "isFavorite", buf, sizeof(buf))) { q->has_is_favorite = 1; q->is_favorite = streqi(buf, "true"); }
 }
 
 static int type_allowed(const ItemQuery *q, int type) {
@@ -3558,7 +3758,7 @@ static void respond_items_by_ids(Req *r, const ItemQuery *q) {
                 sb_kv_str(&b, "Name", pname, 0);
                 sb_kv_str(&b, "Id", tok, 1);
                 sb_kv_str(&b, "Type", "Person", 1);
-                sb_kv_ll(&b, "IsFolder", 0, 1);
+                sb_kv_bool(&b, "IsFolder", 0, 1);
                 if (prole[0]) sb_kv_str(&b, "Overview", prole, 1);
                 else if (ptype[0]) sb_kv_str(&b, "Overview", ptype, 1);
                 if (streqi(pimg, "1")) {
@@ -3710,6 +3910,99 @@ static void respond_collection_children(Req *r, const ItemQuery *q, const char *
     sb_free(&b);
 }
 
+static void item_state_locked(const char *id, int64_t *pos_out, int *played_out, int *fav_out) {
+    int64_t pos = 0;
+    int played = 0, fav = 0;
+    for (int i = 0; i < g_state_count; i++) {
+        if (strcmp(g_states[i].item_id, id) == 0) {
+            pos = g_states[i].position_ticks;
+            played = g_states[i].played;
+            fav = g_states[i].favorite;
+            break;
+        }
+    }
+    if (pos_out) *pos_out = pos;
+    if (played_out) *played_out = played;
+    if (fav_out) *fav_out = fav;
+}
+
+static int item_genre_matches(const Item *it, const char *want) {
+    if (!want || !want[0]) return 1;
+    const char *p = it->meta_genres;
+    while (p && *p) {
+        const char *bar = strchr(p, '|');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        char g[160];
+        if (len >= sizeof(g)) len = sizeof(g) - 1;
+        memcpy(g, p, len);
+        g[len] = 0;
+        char *e = g;
+        while (*e == ' ') e++;
+        char *end = g + strlen(g);
+        while (end > e && end[-1] == ' ') end--;
+        *end = 0;
+        if (streqi(e, want)) return 1;
+        if (!bar) break;
+        p = bar + 1;
+    }
+    return 0;
+}
+
+static int item_passes_filters_locked(const Item *it, const ItemQuery *q) {
+    int64_t pos = 0;
+    int played = 0, fav = 0;
+    item_state_locked(it->id, &pos, &played, &fav);
+    if (q->has_is_played && (played ? 1 : 0) != (q->is_played ? 1 : 0)) return 0;
+    if (q->has_is_favorite && (fav ? 1 : 0) != (q->is_favorite ? 1 : 0)) return 0;
+    if (q->filters[0]) {
+        char copy[512];
+        copy_str(copy, sizeof(copy), q->filters);
+        char *save = NULL;
+        for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+            while (*tok == ' ') tok++;
+            if (streqi(tok, "IsUnplayed") && played) return 0;
+            if (streqi(tok, "IsPlayed") && !played) return 0;
+            if (streqi(tok, "IsFavorite") && !fav) return 0;
+            if (streqi(tok, "IsResumable") && !(pos > 0 && !played)) return 0;
+            if (streqi(tok, "IsFolder") && !(it->type == 1 || it->type == 2)) return 0;
+            if (streqi(tok, "IsNotFolder") && (it->type == 1 || it->type == 2)) return 0;
+        }
+    }
+    if (q->genres[0]) {
+        char copy[512];
+        copy_str(copy, sizeof(copy), q->genres);
+        char *save = NULL;
+        for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+            while (*tok == ' ') tok++;
+            if (!tok[0]) continue;
+            if (!item_genre_matches(it, tok)) return 0;
+        }
+    }
+    if (q->media_types[0]) {
+        if (!contains_i(q->media_types, "Video")) return 0;
+        if (!(it->type == 0 || it->type == 3)) return 0;
+    }
+    if (q->years[0]) {
+        int disp_year = it->meta_year > 0 ? it->meta_year : it->year;
+        int ok = 0;
+        char copy[256];
+        copy_str(copy, sizeof(copy), q->years);
+        char *save = NULL;
+        for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+            if (atoi(tok) == disp_year) { ok = 1; break; }
+        }
+        if (!ok) return 0;
+    }
+    if (q->name_starts[0]) {
+        size_t n = strlen(q->name_starts);
+        if (strlen(it->sort_name) < n || _strnicmp(it->sort_name, q->name_starts, n) != 0) return 0;
+    }
+    if (q->name_less[0]) {
+        if (_stricmp(it->sort_name, q->name_less) >= 0) return 0;
+    }
+    return 1;
+}
+
 static int collect_items_locked(const ItemQuery *q, const Item **sorted, int *count_out) {
     const Item **list = (const Item **)malloc(sizeof(Item *) * (size_t)(g_item_count + 1));
     if (!list) { *count_out = 0; return 0; }
@@ -3776,6 +4069,7 @@ static int collect_items_locked(const ItemQuery *q, const Item **sorted, int *co
                 if (!person_match) continue;
             }
         }
+        if (!item_passes_filters_locked(it, q)) continue;
         list[n++] = it;
     }
     SortWrap *wraps = (SortWrap *)malloc(sizeof(SortWrap) * (size_t)(n + 1));
@@ -3840,6 +4134,7 @@ static void respond_items_query(Req *r, const ItemQuery *q, int latest_mode, int
                 const Item *it = &g_items[i];
                 if (it->type != 0 && it->type != 3) continue;
                 if (!type_allowed(q, it->type)) continue;
+                if (!item_passes_filters_locked(it, q)) continue;
                 int64_t pos = 0, played = 0, lastp = 0;
                 for (int k = 0; k < g_state_count; k++) {
                     if (strcmp(g_states[k].item_id, it->id) == 0) {
@@ -3883,6 +4178,7 @@ static void respond_items_query(Req *r, const ItemQuery *q, int latest_mode, int
                 if (!type_allowed(q, it->type)) continue;
                 if (!item_matches_parent(it, q)) continue;
                 if (it->type != 0 && it->type != 1 && it->type != 3) continue;
+                if (!item_passes_filters_locked(it, q)) continue;
                 all[n++] = it;
             }
             SortWrap *wraps = (SortWrap *)malloc(sizeof(SortWrap) * (size_t)(n + 1));
@@ -4687,6 +4983,8 @@ static void respond_user_item_data(Req *r, const char *item_id) {
     sb_add(&b, fav ? "true" : "false");
     sb_add(&b, ",\"Key\":");
     sb_jstr(&b, item_id);
+    sb_add(&b, ",\"ItemId\":");
+    sb_jstr(&b, item_id);
     if (lastp > 0) {
         char piso[40];
         iso_time((time_t)lastp, piso, sizeof(piso));
@@ -4732,7 +5030,7 @@ static void respond_item_detail(Req *r, const char *id) {
         sb_kv_str(&b, "Name", pname, 0);
         sb_kv_str(&b, "Id", id, 1);
         sb_kv_str(&b, "Type", "Person", 1);
-        sb_kv_ll(&b, "IsFolder", 0, 1);
+        sb_kv_bool(&b, "IsFolder", 0, 1);
         if (prole[0]) sb_kv_str(&b, "Overview", prole, 1);
         else if (ptype[0]) sb_kv_str(&b, "Overview", ptype, 1);
         if (streqi(pimg, "1")) {
@@ -4782,27 +5080,9 @@ static void respond_playback_info(Req *r, const char *id) {
     sb_kv_str(&b, "PlaySessionId", play_session, 0);
     const char *p_name = it.meta_title[0] ? it.meta_title : it.name;
     int64_t p_runtime = it.meta_runtime_ticks;
-    sb_add(&b, ",\"MediaSources\":[{");
-    sb_kv_str(&b, "Id", it.id, 0);
-    sb_kv_str(&b, "Name", p_name, 1);
-    sb_kv_str(&b, "Path", it.path_utf8, 1);
-    sb_kv_str(&b, "Protocol", "File", 1);
-    sb_kv_str(&b, "Container", it.container, 1);
-    sb_kv_str(&b, "Type", "Default", 1);
-    sb_kv_ll(&b, "IsRemote", 0, 1);
-    sb_kv_ll(&b, "SupportsDirectPlay", 1, 1);
-    sb_kv_ll(&b, "SupportsDirectStream", 1, 1);
-    sb_kv_ll(&b, "SupportsTranscoding", 0, 1);
-    sb_kv_ll(&b, "RunTimeTicks", (long long)p_runtime, 1);
-    sb_kv_ll(&b, "Size", (long long)it.file_size, 1);
-    sb_kv_ll(&b, "Bitrate", 0, 1);
-    sb_add(&b, ",\"MediaStreams\":[");
-    sb_add(&b, "{\"Index\":0,\"Type\":\"Video\",\"Codec\":\"h264\",\"VideoRange\":\"SDR\",\"DisplayTitle\":\"Video\",\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false},");
-    sb_add(&b, "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"aac\",\"Channels\":2,\"DisplayTitle\":\"Audio\",\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false}");
-    append_subtitle_streams(&b, it.id);
-    sb_add(&b, "],\"DefaultAudioStreamIndex\":1,");
-    sb_kv_str(&b, "ETag", it.id, 0);
-    sb_add(&b, "}]}");
+    sb_add(&b, ",\"MediaSources\":[");
+    append_media_source_info(&b, &it, p_name, p_runtime);
+    sb_add(&b, "]}");
     respond_json(r->sock, 200, &b);
     sb_free(&b);
 }
@@ -4845,6 +5125,99 @@ static void respond_filters(Req *r) {
     SB b;
     sb_init(&b);
     sb_add(&b, "{\"Genres\":[],\"Tags\":[],\"OfficialRatings\":[],\"Years\":[],\"AudioLanguages\":[],\"SubtitleLanguages\":[]}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_empty_array(Req *r) {
+    send_response_raw(r->sock, 200, "application/json; charset=utf-8", NULL, "[]", 2, 0, 0);
+}
+
+static void genre_dto_json(SB *b, const char *name) {
+    char gkey[200];
+    snprintf(gkey, sizeof(gkey), "genre:%s", name);
+    char gid[33];
+    hash32(gkey, gid);
+    sb_ch(b, '{');
+    sb_kv_str(b, "Name", name, 0);
+    sb_kv_str(b, "Id", gid, 1);
+    sb_kv_str(b, "Type", "Genre", 1);
+    sb_kv_bool(b, "IsFolder", 0, 1);
+    sb_add(b, ",\"ImageTags\":{},\"BackdropImageTags\":[]}");
+}
+
+static void respond_genres(Req *r) {
+    ItemQuery q;
+    parse_item_query(r, &q);
+    char names[256][160];
+    int n = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_item_count; i++) {
+        const Item *it = &g_items[i];
+        if (it->type != 0 && it->type != 1) continue;
+        if (!type_allowed(&q, it->type)) continue;
+        if (!item_matches_parent(it, &q)) continue;
+        const char *p = it->meta_genres;
+        while (p && *p) {
+            const char *bar = strchr(p, '|');
+            size_t len = bar ? (size_t)(bar - p) : strlen(p);
+            if (len > 0) {
+                char g[160];
+                if (len >= sizeof(g)) len = sizeof(g) - 1;
+                memcpy(g, p, len);
+                g[len] = 0;
+                char *e = g;
+                while (*e == ' ') e++;
+                char *end = g + strlen(g);
+                while (end > e && end[-1] == ' ') end--;
+                *end = 0;
+                if (*e) {
+                    int seen = 0;
+                    for (int k = 0; k < n; k++) if (streqi(names[k], e)) { seen = 1; break; }
+                    if (!seen && n < 256) copy_str(names[n++], sizeof(names[0]), e);
+                }
+            }
+            if (!bar) break;
+            p = bar + 1;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    for (int i = 1; i < n; i++) {
+        char key[160];
+        copy_str(key, sizeof(key), names[i]);
+        int j = i - 1;
+        while (j >= 0 && _stricmp(names[j], key) > 0) {
+            copy_str(names[j + 1], sizeof(names[0]), names[j]);
+            j--;
+        }
+        copy_str(names[j + 1], sizeof(names[0]), key);
+    }
+    int start = q.start > 0 ? q.start : 0;
+    if (start > n) start = n;
+    int take = n - start;
+    if (q.has_limit && q.limit > 0 && take > q.limit) take = q.limit;
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"Items\":[");
+    for (int i = 0; i < take; i++) {
+        if (i) sb_ch(&b, ',');
+        genre_dto_json(&b, names[start + i]);
+    }
+    sb_add(&b, "],");
+    sb_kv_ll(&b, "TotalRecordCount", n, 0);
+    sb_ch(&b, ',');
+    sb_kv_ll(&b, "StartIndex", start, 0);
+    sb_ch(&b, '}');
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_genre_detail(Req *r, const char *raw_name) {
+    char name[160];
+    url_decode_n(raw_name, strlen(raw_name), name, sizeof(name));
+    SB b;
+    sb_init(&b);
+    genre_dto_json(&b, name);
     respond_json(r->sock, 200, &b);
     sb_free(&b);
 }
@@ -6226,6 +6599,9 @@ static void handle_streamystats_api(Req *r, char segs[TSERVER_MAX_SEGS][256], in
 static void respond_show_children(Req *r, const char *series_id, int episodes_mode) {
     char season_filter[64] = "";
     req_query(r, "seasonId", season_filter, sizeof(season_filter));
+    int season_num = -1;
+    char season_buf[32] = "";
+    if (req_query(r, "season", season_buf, sizeof(season_buf)) && season_buf[0]) season_num = atoi(season_buf);
     int start = 0, limit = 0;
     char buf[64];
     if (req_query(r, "startIndex", buf, sizeof(buf))) start = atoi(buf);
@@ -6239,6 +6615,7 @@ static void respond_show_children(Req *r, const char *series_id, int episodes_mo
         if (episodes_mode) {
             if (it->type != 3 || strcmp(it->series_id, series_id) != 0) continue;
             if (season_filter[0] && strcmp(it->season_id, season_filter) != 0) continue;
+            if (season_num >= 0 && it->season_num != season_num) continue;
         } else {
             if (it->type != 2 || strcmp(it->series_id, series_id) != 0) continue;
         }
@@ -6267,6 +6644,14 @@ static void respond_show_children(Req *r, const char *series_id, int episodes_mo
         }
     }
     int total = n;
+    if (episodes_mode) {
+        char start_item[64] = "";
+        if (req_query(r, "startItemId", start_item, sizeof(start_item)) && start_item[0]) {
+            for (int i = 0; i < n; i++) {
+                if (streqi(list[i]->id, start_item)) { start = i; break; }
+            }
+        }
+    }
     if (start < 0) start = 0;
     if (start > n) start = n;
     int take = n - start;
@@ -6351,6 +6736,9 @@ static void respond_next_up(Req *r) {
                     break;
                 }
             }
+        } else if (series_filter[0] && en > 0) {
+            /* Series details "Play"/Next Up starts with the first episode. */
+            queue[qn++] = eps[0];
         }
         free(eps);
     }
@@ -6398,7 +6786,7 @@ static void respond_system_info_public(Req *r, int full) {
     sb_init(&b);
     sb_ch(&b, '{');
     sb_kv_str(&b, "ServerName", cfg.server_name, 0);
-    sb_kv_str(&b, "Version", "10.11.0", 1);
+    sb_kv_str(&b, "Version", "10.11.11", 1);
     sb_kv_str(&b, "ProductName", "Jellyfin Server", 1);
     sb_kv_str(&b, "OperatingSystem", "Windows", 1);
     sb_kv_str(&b, "Id", cfg.server_id, 1);
@@ -6407,7 +6795,7 @@ static void respond_system_info_public(Req *r, int full) {
     char local[256];
     snprintf(local, sizeof(local), "http://localhost:%d", cfg.port);
     sb_kv_str(&b, "LocalAddress", local, 1);
-    sb_kv_str(&b, "ServerVersion", "10.11.0", 1);
+    sb_kv_str(&b, "ServerVersion", "10.11.11", 1);
     if (full) {
         sb_kv_str(&b, "DataPath", g_data_dir, 1);
         sb_kv_str(&b, "LogPath", g_data_dir, 1);
@@ -6430,6 +6818,65 @@ static void respond_user_configuration(Req *r) {
     sb_add(&b, "{\"AudioLanguagePreference\":\"\",\"PlayDefaultAudioTrack\":true,\"SubtitleLanguagePreference\":\"\",\"DisplayMissingEpisodes\":false,\"GroupedFolders\":[],\"SubtitleMode\":\"Default\",\"DisplayCollectionsView\":false,\"EnableLocalPassword\":false,\"OrderedViews\":[],\"LatestItemsExcludes\":[],\"MyMediaExcludes\":[],\"HidePlayedInLatest\":false,\"RememberAudioSelections\":true,\"RememberSubtitleSelections\":true,\"EnableNextEpisodeAutoPlay\":true}");
     respond_json(r->sock, 200, &b);
     sb_free(&b);
+}
+
+static void respond_display_preferences(Req *r, const char *display_id) {
+    char client[128] = "";
+    req_query(r, "client", client, sizeof(client));
+    char key[300];
+    display_pref_key(display_id, client, key, sizeof(key));
+    char stored[12288] = "";
+    EnterCriticalSection(&g_lock);
+    DisplayPref *d = display_pref_find_locked(key);
+    if (d) copy_str(stored, sizeof(stored), d->json);
+    LeaveCriticalSection(&g_lock);
+    if (stored[0]) {
+        send_response_raw(r->sock, 200, "application/json; charset=utf-8", NULL, stored, strlen(stored), 0, 0);
+        return;
+    }
+    SB b;
+    sb_init(&b);
+    sb_ch(&b, '{');
+    sb_kv_str(&b, "Id", display_id, 0);
+    sb_kv_str(&b, "Client", client, 1);
+    sb_kv_bool(&b, "RememberIndexing", 0, 1);
+    sb_kv_ll(&b, "PrimaryImageHeight", 0, 1);
+    sb_kv_ll(&b, "PrimaryImageWidth", 0, 1);
+    sb_add(&b, ",\"CustomPrefs\":{}");
+    sb_kv_str(&b, "ScrollDirection", "Horizontal", 1);
+    sb_kv_bool(&b, "ShowBackdrop", 0, 1);
+    sb_kv_bool(&b, "RememberSorting", 0, 1);
+    sb_kv_str(&b, "SortOrder", "Ascending", 1);
+    sb_kv_bool(&b, "ShowSidebar", 0, 1);
+    sb_ch(&b, '}');
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void handle_display_preferences_update(Req *r, const char *display_id) {
+    if (!r->body || !r->body[0]) { respond_empty(r->sock, 204); return; }
+    char client[128] = "";
+    req_query(r, "client", client, sizeof(client));
+    char key[300];
+    display_pref_key(display_id, client, key, sizeof(key));
+    char clean[12288];
+    copy_str(clean, sizeof(clean), r->body);
+    for (char *p = clean; *p; p++) {
+        if (*p == '\r' || *p == '\n' || *p == '\t') *p = ' ';
+    }
+    EnterCriticalSection(&g_lock);
+    DisplayPref *d = display_pref_find_locked(key);
+    if (!d && g_display_pref_count < TSERVER_MAX_DISPLAY_PREFS) {
+        d = &g_display_prefs[g_display_pref_count++];
+        memset(d, 0, sizeof(*d));
+        copy_str(d->key, sizeof(d->key), key);
+    }
+    if (d) {
+        copy_str(d->json, sizeof(d->json), clean);
+        save_display_prefs_locked();
+    }
+    LeaveCriticalSection(&g_lock);
+    respond_empty(r->sock, 204);
 }
 
 static int parse_device_headers(const Req *r, char *client, size_t ccap, char *device, size_t dcap,
@@ -6645,7 +7092,10 @@ static void update_session_playback(Req *r, Session *sess, int kind) {
         if (st) {
             st->position_ticks = pos;
             st->last_played = (int64_t)time(NULL);
-            if (kind == 2 && pos > 0) st->played = st->played;
+            if ((kind == 1 || kind == 2) && pos > 0 && it.meta_runtime_ticks > 0 &&
+                pos * 10 >= it.meta_runtime_ticks * 9) {
+                st->played = 1;
+            }
             save_states_locked();
         }
     }
@@ -6677,6 +7127,22 @@ static void base64_encode(const unsigned char *in, size_t len, char *out, size_t
     if (cap) out[o < cap ? o : cap - 1] = 0;
 }
 
+static void ws_send_text(SOCKET sock, const char *text);
+
+static int ws_recv_full(SOCKET sock, unsigned char *buf, size_t need) {
+    size_t done = 0;
+    while (done < need) {
+        if (g_stop_flag) return 0;
+        int got = recv(sock, (char *)buf + done, (int)(need - done), 0);
+        if (got > 0) { done += (size_t)got; continue; }
+        if (got == 0) return 0;
+        int err = WSAGetLastError();
+        if (err == WSAETIMEDOUT || err == WSAEWOULDBLOCK || err == WSAEINTR) continue;
+        return 0;
+    }
+    return 1;
+}
+
 static void handle_websocket(Req *r, Session *sess) {
     char key[256];
     if (!req_header(r, "Sec-WebSocket-Key", key, sizeof(key)) || !key[0]) {
@@ -6705,36 +7171,37 @@ static void handle_websocket(Req *r, Session *sess) {
     LeaveCriticalSection(&g_lock);
     DWORD timeout = 1000;
     setsockopt(r->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
+    {
+        char msgid[33];
+        random_hex(msgid, 32);
+        char hello[192];
+        snprintf(hello, sizeof(hello),
+                 "{\"MessageType\":\"ForceKeepAlive\",\"MessageId\":\"%s\",\"Data\":60}", msgid);
+        ws_send_text(r->sock, hello);
+    }
     unsigned char buf[65536];
     for (;;) {
         if (g_stop_flag) break;
-        int got = recv(r->sock, (char *)buf, 2, MSG_WAITALL);
-        if (got != 2) break;
+        if (!ws_recv_full(r->sock, buf, 2)) break;
         unsigned char b0 = buf[0], b1 = buf[1];
         int opcode = b0 & 0x0f;
         int masked = (b1 & 0x80) != 0;
         unsigned long long plen = b1 & 0x7f;
         if (plen == 126) {
             unsigned char ext[2];
-            if (recv(r->sock, (char *)ext, 2, MSG_WAITALL) != 2) break;
+            if (!ws_recv_full(r->sock, ext, 2)) break;
             plen = ((unsigned long long)ext[0] << 8) | ext[1];
         } else if (plen == 127) {
             unsigned char ext[8];
-            if (recv(r->sock, (char *)ext, 8, MSG_WAITALL) != 8) break;
+            if (!ws_recv_full(r->sock, ext, 8)) break;
             plen = 0;
             for (int i = 0; i < 8; i++) plen = (plen << 8) | ext[i];
         }
-        if (plen > 1024 * 1024) break;
+        if (plen > sizeof(buf)) break;
         unsigned char mask[4] = {0};
-        if (masked && recv(r->sock, (char *)mask, 4, MSG_WAITALL) != 4) break;
+        if (masked && !ws_recv_full(r->sock, mask, 4)) break;
         size_t need = (size_t)plen;
-        size_t done = 0;
-        while (done < need) {
-            int chunk = (int)((need - done) > sizeof(buf) ? sizeof(buf) : (need - done));
-            int got2 = recv(r->sock, (char *)buf + done, chunk, 0);
-            if (got2 <= 0) { done = need; break; }
-            done += (size_t)got2;
-        }
+        if (need > 0 && !ws_recv_full(r->sock, buf, need)) break;
         if (masked) for (size_t i = 0; i < need; i++) buf[i] ^= mask[i & 3];
         EnterCriticalSection(&g_lock);
         int idx2 = session_find_token_locked(sess->token);
@@ -6869,9 +7336,11 @@ static void handle_item_subroute(Req *r, const char *item_id,
         respond_collection_children(r, &q, item_id);
     } else if (streqi(sub, "Collections")) {
         respond_empty_query(r);
-    } else if (streqi(sub, "SpecialFeatures")) {
-        send_response_raw(r->sock, 200, "application/json; charset=utf-8", NULL, "[]", 2, 0, 0);
+    } else if (streqi(sub, "SpecialFeatures") || streqi(sub, "LocalTrailers")) {
+        respond_empty_array(r);
     } else if (streqi(sub, "Intros")) {
+        respond_empty_query(r);
+    } else if (streqi(sub, "InstantMix")) {
         respond_empty_query(r);
     } else if (streqi(sub, "UserData")) {
         if (streqi(r->method, "POST")) handle_item_user_data_update(r, item_id);
@@ -7162,10 +7631,77 @@ static void route_request(Req *r) {
         return;
     }
 
+    if (nseg == 2 && streqi(segs[0], "DisplayPreferences")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        if (streqi(r->method, "GET")) respond_display_preferences(r, segs[1]);
+        else if (streqi(r->method, "POST")) handle_display_preferences_update(r, segs[1]);
+        else respond_empty(r->sock, 204);
+        return;
+    }
+
+    if (nseg == 2 && (streqi(segs[0], "UserPlayedItems") || streqi(segs[0], "UserFavoriteItems"))) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        int fav = streqi(segs[0], "UserFavoriteItems");
+        int del = streqi(r->method, "DELETE");
+        handle_played_favorite(r, segs[1], fav, del);
+        return;
+    }
+
+    if (streqi(segs[0], "Genres")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        if (nseg == 1 && streqi(r->method, "GET")) { respond_genres(r); return; }
+        if (nseg == 2 && streqi(r->method, "GET")) { respond_genre_detail(r, segs[1]); return; }
+        respond_json_err(r->sock, 404, "Unknown genres endpoint");
+        return;
+    }
+
+    if (nseg == 3 && streqi(segs[0], "Movies") && streqi(segs[2], "Similar")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        respond_similar(r, segs[1]);
+        return;
+    }
+
     if (streqi(segs[0], "MediaSegments")) {
         Session sess;
         if (!auth_session(r, &sess)) return;
         respond_empty_query(r);
+        return;
+    }
+
+    if (nseg >= 2 && streqi(segs[0], "ClientLog") && streqi(segs[1], "Document")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        SB b;
+        sb_init(&b);
+        sb_add(&b, "{\"FileName\":\"torlink-client.log\"}");
+        respond_json(r->sock, 200, &b);
+        sb_free(&b);
+        return;
+    }
+
+    if (streqi(segs[0], "Artists")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        respond_empty_query(r);
+        return;
+    }
+
+    if (nseg == 3 && streqi(segs[0], "Playlists") && streqi(segs[2], "Items")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        respond_empty_query(r);
+        return;
+    }
+
+    if (streqi(segs[0], "LiveTv")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        if (streqi(r->method, "GET")) respond_empty_query(r);
+        else respond_empty(r->sock, 204);
         return;
     }
 
@@ -7187,6 +7723,15 @@ static void route_request(Req *r) {
             ItemQuery q;
             parse_item_query(r, &q);
             respond_items_query(r, &q, 0, 1);
+            return;
+        }
+        if (nseg == 3 && streqi(segs[2], "UserData")) {
+            if (streqi(r->method, "POST")) handle_item_user_data_update(r, segs[1]);
+            else respond_user_item_data(r, segs[1]);
+            return;
+        }
+        if (nseg == 3 && streqi(segs[2], "Rating")) {
+            respond_user_item_data(r, segs[1]);
             return;
         }
         respond_json_err(r->sock, 404, "Unknown UserItems endpoint");
@@ -7230,6 +7775,25 @@ static void route_request(Req *r) {
             else respond_items_query(r, &q, 0, 1);
             return;
         }
+        if (nseg == 2 && streqi(segs[1], "Root")) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            SB b;
+            sb_init(&b);
+            sb_ch(&b, '{');
+            char rid[33];
+            hash32("torlink-root", rid);
+            sb_kv_str(&b, "Name", "Media", 0);
+            sb_kv_str(&b, "Id", rid, 1);
+            sb_kv_str(&b, "Type", "CollectionFolder", 1);
+            sb_kv_str(&b, "CollectionType", "folders", 1);
+            sb_kv_bool(&b, "IsFolder", 1, 1);
+            sb_kv_ll(&b, "ChildCount", 3, 1);
+            sb_add(&b, ",\"ImageTags\":{},\"BackdropImageTags\":[]}");
+            respond_json(r->sock, 200, &b);
+            sb_free(&b);
+            return;
+        }
         if (nseg >= 4 && streqi(segs[2], "Images")) {
             respond_item_image(r, segs[1], nseg > 3 ? segs[3] : "");
             return;
@@ -7246,9 +7810,17 @@ static void route_request(Req *r) {
         if (nseg == 2 && streqi(segs[1], "NextUp")) { respond_next_up(r); return; }
         if (nseg == 2 && streqi(segs[1], "Upcoming")) { respond_empty_query(r); return; }
         if (nseg == 2) { respond_item_detail(r, segs[1]); return; }
+        if (nseg == 3 && streqi(segs[2], "Similar")) { respond_similar(r, segs[1]); return; }
         if (nseg == 3 && streqi(segs[2], "Seasons")) { respond_show_children(r, segs[1], 0); return; }
         if (nseg == 3 && streqi(segs[2], "Episodes")) { respond_show_children(r, segs[1], 1); return; }
         respond_json_err(r->sock, 404, "Unknown shows endpoint");
+        return;
+    }
+
+    if (nseg == 2 && streqi(segs[0], "Videos") && streqi(segs[1], "ActiveEncodings")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        respond_empty(r->sock, 204);
         return;
     }
 
@@ -7261,8 +7833,6 @@ static void route_request(Req *r) {
             serve_subtitle_response(r, segs[1], index);
             return;
         }
-        Session sess;
-        if (!auth_session(r, &sess)) return;
         const char *sub = segs[2];
         if (starts_withi(sub, "stream") || streqi(sub, "original")) {
             Item it;
@@ -7274,6 +7844,9 @@ static void route_request(Req *r) {
             serve_file_response(r, &it);
             return;
         }
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        if (streqi(sub, "AdditionalParts")) { respond_empty_query(r); return; }
         respond_json_err(r->sock, 404, "Unknown video endpoint");
         return;
     }
@@ -7567,6 +8140,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
     g_cfg = cfg;
     g_prev_cfg = cfg;
     load_states_locked();
+    load_display_prefs_locked();
     load_watchlists_locked();
     load_seerr_state_locked();
     load_marlin_config_locked();

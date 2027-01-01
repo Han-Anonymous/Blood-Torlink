@@ -7,7 +7,11 @@ namespace torlink
 const SCROLLBAR_W: f32 = 6.0
 const SCROLLBAR_HIT_W: f32 = 12.0
 const SCROLLBAR_VISUAL_INSET: f32 = 3.0
-const SCROLLBAR_RIGHT_MARGIN: f32 = 12.0
+/// Width of the reserved gutter at the right of scroll content. Scroll boxes
+/// should keep at least this much right padding so the bar sits outside the
+/// interactive content instead of covering it.
+pub const SCROLLBAR_GUTTER: f32 = 12.0
+const SCROLLBAR_RIGHT_MARGIN: f32 = SCROLLBAR_GUTTER
 const SCROLLBAR_PAD_V: f32 = 4.0
 const SCROLLBAR_MIN_THUMB: f32 = 28.0
 const SCROLL_SPRING_DURATION: f32 = 0.22

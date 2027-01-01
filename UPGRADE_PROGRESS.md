@@ -414,3 +414,13 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Verified with synthetic pointer hover events on an isolated Settings profile with forced hover-dependent rebuilds: previously reproduced repeated 0-bar frames, after fix bars stayed present and hover highlight worked; wheel scrolling, drag/click thumb scrubbing, and overlay occlusion retested.
 - Verification baseline: `blood check`, `blood test` (39/39), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.19**.
+
+---
+
+# v0.12.20 - Scrollbars in a dedicated gutter outside content
+
+- [x] Scrollbars no longer cover page content: introduced a shared 12 px `SCROLLBAR_GUTTER` and added matching right padding to scroll containers that previously had no right inset (torrent results list, seeding cards, Settings rail, AI chat/answer/model-list scrolls and Quick palette results).
+- [x] Scroll containers that already reserved 20 px horizontal padding (Stream views, Stats, Settings content panel, Downloads) already keep the 6 px track outside their content bounds; the 12 px pointer/drag hitbox stays within the reserved gutter/padding and never blocks rows or buttons.
+- [x] Visual check on an isolated Settings profile: rail row highlight and status badges now stop before the scrollbar gutter, and palette rows end before the scrollbar; the track/thumb remains draggable/hoverable in the empty gutter.
+- Verification baseline: `blood check`, `blood test` (39/39), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.20**.

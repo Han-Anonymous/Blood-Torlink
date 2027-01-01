@@ -977,7 +977,7 @@ fn draw_search(s: AppState, mut v: ui.View<Msg>) {
                         }
                     }
                 } else {
-                    v.scroll("results_scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                    v.scroll("results_scroll", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
                         for i in 0..s.visible.len() {
                             let r = s.visible[i].clone()
                             draw_result_row(s, r, i, mut v)
@@ -1295,7 +1295,7 @@ fn draw_seeding(s: AppState, mut v: ui.View<Msg>) {
                     v.spacer("sp2", .Fill, .Fixed { pt: 10.0 })
                 }
             } else {
-                v.scroll("seed_scroll", ui.Box { h: .Fill, gap: 9.0 }) { mut v =>
+                v.scroll("seed_scroll", ui.Box { h: .Fill, gap: 9.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
                     for i in 0..s.history.len() {
                         let h = s.history[i].clone()
                         draw_seed_card(s, h, i, mut v)
@@ -1976,7 +1976,7 @@ fn draw_ai_overlay(s: AppState, mut v: ui.View<Msg>) {
                 })
                 v.col("ai_ov_answer_box", ui.Box { h: .Hug, gap: 6.0, style: ans_st }) { mut v =>
                     if s.ai_chat.len() > 0u64 {
-                        v.scroll("ai_ov_chat_scroll", ui.Box { h: .Fixed { pt: 220.0 }, gap: 6.0 }) { mut v =>
+                        v.scroll("ai_ov_chat_scroll", ui.Box { h: .Fixed { pt: 220.0 }, gap: 6.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
                             let cn = s.ai_chat.len()
                             let start = if cn > 14u64 { cn - 14u64 } else { 0u64 }
                             for i in start..cn {
@@ -2019,7 +2019,7 @@ fn draw_ai_overlay(s: AppState, mut v: ui.View<Msg>) {
                             v.text("ai_ov_ans_prompt", plbl, ts(mut v, 10.5, ui.FACE_MEDIUM, c_faint()))
                         }
                         let ac = if s.ai_answer_ok { c_text() } else { c_bad() }
-                        v.scroll("ai_ov_ans_scroll", ui.Box { h: .Fixed { pt: 190.0 }, gap: 4.0 }) { mut v =>
+                        v.scroll("ai_ov_ans_scroll", ui.Box { h: .Fixed { pt: 190.0 }, gap: 4.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
                             v.text("ai_ov_ans_txt", s.ai_answer.clone(), ts(mut v, 12.0, ui.FACE_REGULAR, ac))
                             v.spacer("ai_ov_ans_bottom", .Fill, .Fixed { pt: 4.0 })
                         }
@@ -2074,7 +2074,7 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                 let f_st = field_style(mut v)
                 let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: f_st, font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR)) }
                 v.field("palette_q", "Jump, play next episode, find a comedy under 2 hours, library gaps, or ai <question>...", s.palette_query.clone(), spec, |move text| Msg.PaletteQueryChanged(text))
-                v.scroll("pal_scroll", ui.Box { h: .Fixed { pt: 340.0 }, gap: 6.0 }) { mut v =>
+                v.scroll("pal_scroll", ui.Box { h: .Fixed { pt: 340.0 }, gap: 6.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
                     let local_hits = local_filter_items_with(s.local_items.clone(), q.clone(), s.search_aliases.clone())
                     let n_local = if local_hits.len() < 5u64 { local_hits.len() } else { 5u64 }
                     if n_local > 0u64 {
@@ -2352,7 +2352,7 @@ fn draw_ai_settings_card(s: AppState, mut v: ui.View<Msg>) {
                 } else if s.ai_models.len() == 0u64 {
                     v.text("ai_models_empty", "No models returned. Type a custom model ID below.".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
                 } else {
-                    v.scroll("ai_models_scroll", ui.Box { h: .Fixed { pt: 196.0 }, gap: 4.0 }) { mut v =>
+                    v.scroll("ai_models_scroll", ui.Box { h: .Fixed { pt: 196.0 }, gap: 4.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
                         if provider == "hermes" {
                             ai_model_choice(mut v, "ai_model_default", "".clone(), "(Hermes default model)".clone(), model_cur.is_empty(), active_tone)
                         }
@@ -2804,7 +2804,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
                         icon_pill(mut v, "set_rail_search_pill", "magnifyingglass", "${matched} found".clone(), c_accent2(), 9.0)
                     }
                 }
-                v.scroll("set_rail_scroll", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+                v.scroll("set_rail_scroll", ui.Box { h: .Fill, gap: 3.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
                     settings_nav_group(mut v, "sg_general", "GENERAL".clone())
                     settings_nav_item(mut v, "set_nav_updates", "arrow.down.circle", "Updates", SETTINGS_SEC_UPDATES, !searching && selected == SETTINGS_SEC_UPDATES, settings_section_tone(SETTINGS_SEC_UPDATES), u_badge.clone(), badge_tone)
                     settings_nav_item(mut v, "set_nav_app", "tray", "App & system", SETTINGS_SEC_APP, !searching && selected == SETTINGS_SEC_APP, settings_section_tone(SETTINGS_SEC_APP), a_badge.clone(), badge_tone)

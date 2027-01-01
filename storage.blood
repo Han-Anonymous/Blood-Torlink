@@ -223,7 +223,7 @@ pub fn config_to_json(cfg: Config) -> str {
         }
         out.push("]")
     }
-    out.push("]}")
+    out.push("]")
     out.push(",\"closeToTray\":${if cfg.close_to_tray { "true" } else { "false" }}")
     out.push(",\"sequentialDownload\":${if cfg.sequential_download { "true" } else { "false" }}")
     out.push(",\"aiProvider\":${jstr(cfg.ai_provider)}")

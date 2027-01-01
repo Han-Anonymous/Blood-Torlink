@@ -47,7 +47,7 @@
 #define LIB_COLLECTIONS_ID "10000000000000000000000000000003"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
-#define TSERVER_API_VERSION 11
+#define TSERVER_API_VERSION 12
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -231,6 +231,7 @@ static char g_display_prefs_path[1200] = "";
 static char g_managed_media_path[1200] = "";
 static char g_control_path[1200] = "";
 static char g_status_error[256] = "";
+static int peer_status_counts(int *total, int *online);
 static SOCKET g_listen_sock = INVALID_SOCKET;
 static volatile LONG g_stop_flag = 0;
 
@@ -2595,6 +2596,10 @@ static void write_status_file(char *err) {
     sb_kv_ll(&b, "started_at", (long long)g_started_at, 1);
     sb_kv_ll(&b, "active_clients", active, 1);
     sb_kv_ll(&b, "known_clients", known, 1);
+    int peer_total = 0, peer_online = 0;
+    peer_status_counts(&peer_total, &peer_online);
+    sb_kv_ll(&b, "peer_paired", peer_total, 1);
+    sb_kv_ll(&b, "peers_online", peer_online, 1);
     sb_kv_ll(&b, "library_items", movies + episodes, 1);
     sb_kv_ll(&b, "movies", movies, 1);
     sb_kv_ll(&b, "series", series, 1);
@@ -7550,6 +7555,7 @@ static void serve_subtitle_response(Req *r, const char *item_id, int index) {
     free(bytes);
 }
 
+#include "torlink_peer.inc"
 #include "torlink_seerr_tmdb.inc"
 #include "torlink_seerr.inc"
 #include "torlink_marlin.inc"
@@ -7568,6 +7574,11 @@ static void route_request(Req *r) {
         Session sess;
         if (!auth_session(r, &sess)) return;
         handle_websocket(r, &sess);
+        return;
+    }
+
+    if (nseg >= 2 && streqi(segs[0], "peer") && streqi(segs[1], "v1")) {
+        handle_peer_api(r, segs, nseg);
         return;
     }
 
@@ -8289,13 +8300,18 @@ static DWORD WINAPI client_thread_proc(LPVOID arg) {
 }
 
 static HANDLE g_singleton = NULL;
+static volatile LONG g_serve_active = 0;
+
+__declspec(dllexport) int32_t torlink_serve_active(void) {
+    return (int32_t)InterlockedCompareExchange(&g_serve_active, 0, 0);
+}
 
 __declspec(dllexport) int32_t torlink_serve_run(void) {
     init_paths();
     ensure_dir_for_data();
     ServeCfg cfg;
     if (!load_cfg_file(&cfg)) return 0;
-    if (!cfg.enabled) return 0;
+    if (!cfg.enabled && !peer_has_config()) return 0;
     wchar_t mutex_name[128];
     wcscpy(mutex_name, L"Local\\TorlinkServeSingleton");
     wchar_t multi[8];
@@ -8368,6 +8384,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
     }
     g_listen_sock = ls;
     g_stop_flag = 0;
+    InterlockedExchange(&g_serve_active, 1);
     write_status_file(NULL);
     DWORD last_cfg_check = GetTickCount();
     DWORD last_status = GetTickCount();
@@ -8403,7 +8420,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
                     load_tokens_locked(&g_cfg);
                 }
                 LeaveCriticalSection(&g_lock);
-                if (!nc.enabled) break;
+                if (!nc.enabled && !peer_has_config()) break;
                 if (nc.port != prev_port) break;
                 if (dir_changed) {
                     EnterCriticalSection(&g_lock);
@@ -8453,6 +8470,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
             }
         }
     }
+    InterlockedExchange(&g_serve_active, 0);
     g_listen_sock = INVALID_SOCKET;
     closesocket(ls);
     write_stopped_status(NULL);

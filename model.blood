@@ -23,6 +23,7 @@ pub const SETTINGS_SEC_DOWNLOADS: u64 = 7u64
 pub const SETTINGS_SEC_SOURCES: u64 = 8u64
 pub const SETTINGS_SEC_ANDROIDTV: u64 = 9u64
 pub const SETTINGS_SEC_ABOUT: u64 = 10u64
+pub const SETTINGS_SEC_MACHINES: u64 = 11u64
 
 pub const GROUP_GAMES: u64 = 1u64
 pub const GROUP_MOVIES: u64 = 2u64

@@ -883,6 +883,9 @@ fn local_card(s: AppState, it: LocalItem, width: f32, key: str, mut v: ui.View<M
                         poster_badge(mut v, "score", "star.fill", it.rating_text.clone(), tone)
                     }
                     v.space()
+                    if it.remote {
+                        poster_badge(mut v, "remote", "desktopcomputer", truncate(it.peer_name.clone(), 14u64), c_cyan())
+                    }
                     poster_badge(mut v, "type", if it.kind == "episode" { "display" } else { "video.fill" }, if it.kind == "episode" { "Episode".clone() } else { "Movie".clone() }, tone)
                 }
                 v.space()
@@ -907,7 +910,8 @@ fn local_card(s: AppState, it: LocalItem, width: f32, key: str, mut v: ui.View<M
             }
         }
         v.row("${key}_meta", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-            v.text("m", truncate(meta, 22u64), ts(mut v, 10.0, ui.FACE_MEDIUM, c_muted()))
+            let meta_line = if it.remote { "Remote  -  ${it.peer_name}".clone() } else { meta }
+            v.text("m", truncate(meta_line, 22u64), ts(mut v, 10.0, ui.FACE_MEDIUM, if it.remote { c_cyan() } else { c_muted() }))
             v.space()
             v.row("tone_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(tone), corners: .Circle }) }) { mut _v => }
         }
@@ -967,16 +971,22 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
                         stream_poster_box(s, it.poster.clone(), 38.0, 57.0, 6.0, "lctx_poster", mut v)
                         v.col("lctx_head_info", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
                             v.text("lctx_title", truncate(local_item_label(it.clone()), 30u64), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
-                            let sub = "${it.container}  /  ${local_item_subtitle(it.clone())}".clone()
+                            let sub = if it.remote { "${it.container}  /  Remote  /  ${it.peer_name}".clone() } else { "${it.container}  /  ${local_item_subtitle(it.clone())}".clone() }
                             v.text("lctx_meta", truncate(sub, 32u64), ts(mut v, 10.0, ui.FACE_MEDIUM, c_muted()))
                         }
                     }
                     let sep_st = v.style(ui.Style { bg: .Some(c_border()) })
                     v.rect("lctx_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
-                    ctx_item(mut v, "lctx_play", "play.circle", c_accent2(), "Play in Torlink theater", "".clone(), .LocalPlay(it.clone()))
-                    ctx_item(mut v, "lctx_ext", "arrow.up.right.square", c_good(), "Open in external video player", "Default app".clone(), .LocalOpenExternal(it.clone()))
-                    ctx_item(mut v, "lctx_folder", "folder", c_warn(), "Open containing folder", "".clone(), .LocalOpenFolder(it.clone()))
-                    ctx_item(mut v, "lctx_copy", "doc.on.doc", c_accent2(), "Copy file path", "".clone(), .LocalCopyPath(it.clone()))
+                    let play_lbl = if it.remote { "Stream from ${it.peer_name}" } else { "Play in Torlink theater" }
+                    ctx_item(mut v, "lctx_play", "play.circle", c_accent2(), play_lbl, if it.remote { "Remote stream".clone() } else { "".clone() }, .LocalPlay(it.clone()))
+                    if it.remote {
+                        ctx_item(mut v, "lctx_dl_dev", "arrow.down.to.line", c_cyan(), "Download to this device", "Copy media + subtitles".clone(), .LocalDownloadToDevice(it.clone()))
+                    }
+                    if !it.remote {
+                        ctx_item(mut v, "lctx_ext", "arrow.up.right.square", c_good(), "Open in external video player", "Default app".clone(), .LocalOpenExternal(it.clone()))
+                        ctx_item(mut v, "lctx_folder", "folder", c_warn(), "Open containing folder", "".clone(), .LocalOpenFolder(it.clone()))
+                        ctx_item(mut v, "lctx_copy", "doc.on.doc", c_accent2(), "Copy file path", "".clone(), .LocalCopyPath(it.clone()))
+                    }
                     let played_lbl = if it.played { "Mark as unwatched".clone() } else { "Mark as watched".clone() }
                     ctx_item(mut v, "lctx_played", "checkmark.circle", c_good(), played_lbl, "Shared with Streamyfin".clone(), .LocalTogglePlayed(it.clone()))
                     let fav_lbl = if it.favorite { "Remove from favorites".clone() } else { "Add to favorites".clone() }
@@ -1013,7 +1023,8 @@ fn local_grid(s: AppState, items: Vec<LocalItem>, prefix: str, mut v: ui.View<Ms
 
 fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
-    let filtered = local_apply_chip_with(s.local_items.clone(), s.local_filter.clone(), s.search_aliases.clone(), s.local_chip, s.local_shuffle)
+    let machine_items = peer_filter_machine(s.local_items.clone(), s.local_machine.clone())
+    let filtered = local_apply_chip_with(machine_items, s.local_filter.clone(), s.search_aliases.clone(), s.local_chip, s.local_shuffle)
     let sub = if s.local_items.len() == 0u64 {
         "No Torlink library items yet - only files downloaded by Torlink and organized into the private app library appear here".clone()
     } else {
@@ -1029,6 +1040,19 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
             v.space()
             action_button(mut v, "ll_organize", "folder", "Organize", .Hug, 34.0, 1u64, .LocalOrganize)
             action_button(mut v, "ll_rescan", "arrow.clockwise", "Rescan", .Hug, 34.0, 0u64, .LocalRefresh)
+        }
+        v.row("ll_machine_filter", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(20.0, 3.0) }) { mut v =>
+            v.system_symbol("ll_mach_ic", "desktopcomputer", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+            v.text("ll_mach_lbl", "SOURCE".clone(), ts(mut v, 9.5, ui.FACE_SEMIBOLD, c_faint()))
+            let all_on = s.local_machine.is_empty()
+            action_button(mut v, "ll_mach_all", if all_on { "checkmark.circle.fill" } else { "square.grid.2x2" }, "All machines", .Hug, 29.0, if all_on { 4u64 } else { 3u64 }, .LocalMachineFilter("".clone()))
+            let local_on = s.local_machine == "__local"
+            action_button(mut v, "ll_mach_local", if local_on { "checkmark.circle.fill" } else { "desktopcomputer" }, "This PC", .Hug, 29.0, if local_on { 4u64 } else { 3u64 }, .LocalMachineFilter("__local".clone()))
+            for mi in 0..s.peers.len() {
+                let p = s.peers[mi].clone()
+                let on = s.local_machine == p.id
+                action_button(mut v, "ll_mach_${mi}", if on { "checkmark.circle.fill" } else { "desktopcomputer" }, truncate(p.name.clone(), 20u64), .Hug, 29.0, if on { 4u64 } else { 3u64 }, .LocalMachineFilter(p.id.clone()))
+            }
         }
         v.row("ll_tools", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
             let f_st = field_style(mut v)

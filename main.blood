@@ -111,7 +111,7 @@ fn start_search(mut s: AppState, net_sink: std.sync.Sink<NetReq>, raw_query: str
     set_notice(mut s, "Searching ${s.progress.len()} sources...", 2u64)
 }
 
-fn queue_download(mut s: AppState, id: str, name: str, magnet: str, source: str, dir: str, sequential: bool, eng_sink: std.sync.Sink<EngineReq>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn queue_download(mut s: AppState, id: str, name: str, magnet: str, source: str, dir: str, sequential: bool, eng_sink: std.sync.Sink<EngineReq>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, SecretSys } {
     let existing = find_download_index(s, id.clone())
     if existing is .Some(ei) {
         if s.downloads[ei].status != DL_FAILED {
@@ -127,6 +127,26 @@ fn queue_download(mut s: AppState, id: str, name: str, magnet: str, source: str,
     let target_dir = if dir.trim().is_empty() { s.config.download_dir.clone() } else { dir.trim().clone() }
     let final_magnet = effective_magnet(s, magnet)
     let clean_name = clean_text(name.clone())
+    // Remote destination: queue the magnet on the paired machine's aria2; the
+    // background peer daemon dispatches it and tracks progress offline-safely.
+    let dest = s.download_dest.trim().clone()
+    if !dest.is_empty() && dest != "__local" {
+        match peer_by_id(dest.clone()) {
+            .Some(p) => {
+                if peer_remote_download_enqueue(p.clone(), id.clone(), clean_name.clone(), final_magnet.clone(), source.clone(), now_secs_now()) {
+                    s.peer_downloads = peer_load_remote_downloads()
+                    set_notice(mut s, "Queued on ${p.name}: ${truncate(clean_name.clone(), 40u64)}", 1u64)
+                    return true
+                }
+                set_notice(mut s, "Already queued on ${p.name}: ${truncate(clean_name, 40u64)}", 0u64)
+                return false
+            }
+            .None => {
+                s.download_dest = "".clone()
+                let _ = peer_download_dest_set("".clone())
+            },
+        }
+    }
     s.downloads.push(DownloadItem {
         id: id.clone(),
         gid: "".clone(),
@@ -537,7 +557,7 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 }
             } else if kind == AI_KIND_METADATA {
                 if ok {
-                    s.local_items = load_local_library()
+                    s.local_items = local_library_with_peers()
                     s.local_loaded = true
                     s.local_scan_dirty = true
                     s.ai_status = "AI metadata pass complete - missing fields and covers filled.".clone()
@@ -704,7 +724,7 @@ fn schedule_thumbs(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) {
 }
 
 fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
-    if s.retired_images.is_empty() && s.thumb_uploads.is_empty() && s.retired_stream_imgs.is_empty() && s.stream_img_uploads.is_empty() && !s.serve_qr_pending && !s.stream_qr_pending { return }
+    if s.retired_images.is_empty() && s.thumb_uploads.is_empty() && s.retired_stream_imgs.is_empty() && s.stream_img_uploads.is_empty() && !s.serve_qr_pending && !s.stream_qr_pending && !s.peer_qr_pending { return }
     let retired: Vec<ui.ImageId> = std.mem.replace<Vec<ui.ImageId>>(mut s.retired_images, [])
     let uploads: Vec<ThumbUpload> = std.mem.replace<Vec<ThumbUpload>>(mut s.thumb_uploads, [])
     let retired_stream: Vec<ui.ImageId> = std.mem.replace<Vec<ui.ImageId>>(mut s.retired_stream_imgs, [])
@@ -720,6 +740,11 @@ fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) nee
     let stream_qr_h = s.stream_qr_h
     let stream_qr_content = s.stream_qr_content.clone()
     if stream_qr_pending { s.stream_qr_pending = false }
+    let peer_qr_pending = s.peer_qr_pending
+    let peer_qr_pixels: Vec<u8> = if peer_qr_pending { std.mem.replace<Vec<u8>>(mut s.peer_qr_pixels, []) } else { [] }
+    let peer_qr_w = s.peer_qr_w
+    let peer_qr_h = s.peer_qr_h
+    if peer_qr_pending { s.peer_qr_pending = false }
     let changed = false
     let _ = r.with_window(ui.app.MAIN, |mut sh| {
         for id in retired { sh.release_image(id) }
@@ -740,6 +765,15 @@ fn flush_thumb_work(mut s: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) nee
                 if !old_sqr.is_none() { sh.release_image(old_sqr) }
                 s.stream_qr_image = sqr_id
                 s.stream_qr_image_url = stream_qr_content.clone()
+                changed = true
+            }
+        }
+        if peer_qr_pending && !peer_qr_pixels.is_empty() {
+            let pqr_id = sh.upload_image(peer_qr_pixels.view_of(), peer_qr_w, peer_qr_h)
+            if !pqr_id.is_none() {
+                let old_pqr = s.peer_qr_image
+                if !old_pqr.is_none() { sh.release_image(old_pqr) }
+                s.peer_qr_image = pqr_id
                 changed = true
             }
         }
@@ -1097,7 +1131,7 @@ priv fn local_rescan(mut s: AppState, organize: bool, announce: bool) needs { st
     let lib = serve_library_dir()
     let linked = if organize { local_organize_downloads(media.clone(), lib.clone()) } else { 0u64 }
     let n = local_run_scan(media.clone(), lib.clone())
-    s.local_items = load_local_library()
+    s.local_items = local_library_with_peers()
     s.local_loaded = true
     s.local_scan_tick = s.ticks
     let extra = if organize { " - ${linked} newly organized" } else { "" }
@@ -1170,7 +1204,7 @@ fn local_apply_subtitle_file(mut s: AppState, src_path: str) needs { std.sys.Env
     }
     let found = local_player_item(s.clone())
     if found is .None {
-        s.local_items = load_local_library()
+        s.local_items = local_library_with_peers()
     }
     let current = match local_player_item(s.clone()) {
         .Some(it) => it,
@@ -1354,7 +1388,84 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
     }
 }
 
-fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys } {
+fn local_play_remote(mut s: AppState, it: LocalItem) -> bool needs { std.sys.Env, std.sys.Fs, Mpv, ServeSys, SecretSys, WebPlayer } {
+    if Mpv.available() != 1 {
+        set_notice(mut s, "The native mpv player is required to stream from another machine.", 3u64)
+        return false
+    }
+    let url = peer_remote_stream_url(it.clone())
+    if url.is_empty() {
+        set_notice(mut s, "Machine ${it.peer_name} is not paired or has no stream URL.", 3u64)
+        return false
+    }
+    let start_ms = it.progress_ticks / 10000u64
+    let subs = it.subs.clone()
+    let sub_lines = ""
+    for sub in subs.clone() {
+        let su = peer_remote_subtitle_url(it.clone(), sub.clone())
+        if !su.is_empty() {
+            if !sub_lines.is_empty() { sub_lines.push("\n") }
+            sub_lines.push(su)
+        }
+    }
+    stop_stream_player(mut s)
+    let pb = std.bytes.of_str(url.clone())
+    let ab = std.bytes.of_str("".clone())
+    let sb = std.bytes.of_str(sub_lines.clone())
+    if Mpv.play(pb.view_of(), start_ms, ab.view_of(), sb.view_of()) != 1 {
+        set_notice(mut s, "Could not start remote stream from ${it.peer_name}.", 3u64)
+        return false
+    }
+    let source_lbl = if it.peer_name.is_empty() { "Remote machine".clone() } else { "Remote - ${it.peer_name}".clone() }
+    s.player_active = true
+    s.player_embedded = true
+    s.player_native = true
+    s.player_title = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+    s.player_season = it.season
+    s.player_episode = it.episode
+    s.player_episode_name = if it.kind == "episode" { it.name.clone() } else { "".clone() }
+    s.player_source = source_lbl.clone()
+    s.player_url = "".clone()
+    s.player_history_key = "".clone()
+    s.player_fullscreen = false
+    s.player_loading = true
+    s.player_failed = false
+    s.player_found = false
+    s.player_playing = false
+    s.player_paused = false
+    s.player_ended = false
+    s.player_time_ms = 0u64
+    s.player_duration_ms = 0u64
+    s.player_blocked = 0u32
+    s.player_local_id = it.id.clone()
+    s.player_local_folder = "".clone()
+    s.player_local_file = "".clone()
+    s.player_sub_count = subs.len()
+    s.player_subtitle_name = if subs.len() > 0u64 {
+        truncate(local_sub_display_label(subs[0u64].clone()), 48u64)
+    } else { "".clone() }
+    s.player_local_logged_ms = 0u64
+    let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
+    let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
+    s.workspace = 1u64
+    s.screen = CAT_STREAM
+    s.stream_view = STREAM_VIEW_PLAYER
+    s.stream_ctx_open = false
+    s.local_ctx_open = false
+    s.stream_play_error = "".clone()
+    reset_stream_images(mut s)
+    Mpv.clear_exit_fullscreen()
+    Mpv.set_fullscreen(0i32)
+    Mpv.set_bounds(194i32, 111i32, 0i32, 90i32)
+    set_notice(mut s, "Playing from ${source_lbl}: ${truncate(local_item_label(it), 38u64)}", 1u64)
+    true
+}
+
+fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys } {
+    if it.remote {
+        let _ = local_play_remote(mut s, it);
+        return
+    }
     // Pick up subtitle sidecars added after organizing (next to the app-library
     // video or next to the original Torlink download) before starting playback.
     local_rescan(mut s, true, false)
@@ -1365,7 +1476,7 @@ fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.
     local_play_item_now(mut s, fresh)
 }
 
-fn local_play_item_now(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys } {
+fn local_play_item_now(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys } {
     if Mpv.available() == 1 {
         stop_stream_player(mut s)
         if local_play_native(mut s, it.clone()) { return }
@@ -1443,9 +1554,24 @@ fn local_poll_ffmpeg_progress(mut s: AppState) needs { AppSys } {
     s.local_pending_mode = parse_u64_loose(f[9u64].clone())
 }
 
+fn peer_ui_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    if s.ticks % 20u64 == 0u64 {
+        s.peers = peer_load_peers()
+        s.peer_downloads = peer_load_remote_downloads()
+        s.peer_transfers = peer_load_transfers()
+    }
+    if s.ticks > 0u64 && s.ticks % 100u64 == 0u64 {
+        s.local_items = local_library_with_peers()
+        s.local_loaded = true
+    }
+    if s.ticks > 0u64 && s.ticks % 300u64 == 0u64 {
+        s.peer_candidates = tailscale_peer_candidates(s.serve_cfg.port)
+    }
+}
+
 fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs, AppSys, ServeSys, WebPlayer, Mpv } {
     if !s.local_loaded {
-        s.local_items = load_local_library()
+        s.local_items = local_library_with_peers()
         s.local_loaded = true
         s.local_scan_tick = s.ticks
     }
@@ -1726,6 +1852,45 @@ fn serve_sync_qr(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys } {
     }
 }
 
+fn peer_qr_sync(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    if s.workspace != 1u64 || s.screen != CAT_SETTINGS || s.settings_section != SETTINGS_SEC_MACHINES || s.peer_pairing_code.is_empty() { return }
+    let content = "Torlink peer pairing\nURL: ${serve_display_url(s)}\nCode: ${s.peer_pairing_code}".clone()
+    if content == s.peer_qr_content && !s.peer_qr_image.is_none() { return }
+    if s.peer_qr_pending { return }
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    let path = "${data_dir()}\\peer-qr.png".clone()
+    let tb: Vec<u8> = std.bytes.of_str(content.clone())
+    let pb: Vec<u8> = std.bytes.of_str(path.clone())
+    if ServeSys.qr_png(tb.view_of(), pb.view_of()) != 1 { return }
+    match serve_read_bytes(path.clone()) {
+        .Some(bytes) => {
+            match (try std.sys.Fs.remove(path)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            match (try image.decode(bytes.view_of(), image.Caps.default())) {
+                .Ok(img) => {
+                    s.peer_qr_pixels = img.pixels.clone()
+                    s.peer_qr_w = img.w.to_u64()
+                    s.peer_qr_h = img.h.to_u64()
+                    s.peer_qr_pending = true
+                    s.peer_qr_content = content
+                },
+                .Err(_) => (),
+            }
+        }
+        .None => {
+            match (try std.sys.Fs.remove(path)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        },
+    }
+}
+
 fn serve_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys, AppSys } {
     if s.serve_last_tick == 0u64 || s.ticks - s.serve_last_tick >= 10u64 {
         s.serve_last_tick = s.ticks
@@ -1736,6 +1901,14 @@ fn serve_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys, AppSys
         s.tray_tick = s.ticks
         let on: i32 = if s.config.close_to_tray { 1i32 } else { 0i32 }
         if AppSys.tray_configure(on) == 1 { s.tray_ready = true }
+    }
+    // Paired machines and active pairing codes need the always-on background
+    // daemon even when the Streamyfin-facing server is disabled.
+    let peer_cfg_exists = (std.sys.Fs.exists(peer_peers_path()) ?? false) || (std.sys.Fs.exists(peer_pair_code_path()) ?? false)
+    if peer_cfg_exists && !s.serve_status.running
+        && (s.serve_last_launch_tick == 0u64 || s.ticks - s.serve_last_launch_tick >= 100u64) {
+        s.serve_last_launch_tick = s.ticks
+        let _ = ServeSys.launch_serve()
     }
     if s.serve_notify_pending && s.serve_status.running {
         s.serve_notify_pending = false
@@ -1824,7 +1997,7 @@ fn ai_control_poll(mut s: AppState, eng_sink: std.sync.Sink<EngineReq>) needs { 
         if cmd == "play_local" && f.len() >= 2u64 {
             let id = f[1u64].clone()
             if s.local_items.is_empty() {
-                s.local_items = load_local_library()
+                s.local_items = local_library_with_peers()
                 s.local_loaded = true
             }
             match local_item_by_id(s.local_items.clone(), id.clone()) {
@@ -1957,7 +2130,7 @@ fn handle_msg(
     stream_sink: std.sync.Sink<StreamReq>,
     ai_sink: std.sync.Sink<AiReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, AppSys, ServeSys, SecretSys, AiSys, CliSys } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, AppSys, ServeSys, SecretSys, AiSys, CliSys, http.Client } {
     match move msg {
         Msg.Tick => {
             s.ticks += 1u64
@@ -1983,7 +2156,9 @@ fn handle_msg(
                 }
             }
             stream_qr_sync(mut s)
+            peer_qr_sync(mut s)
             local_tick(mut s, stream_sink)
+            peer_ui_tick(mut s)
             let drop_buf: Vec<u8> = Vec.filled(2048u64, 0u8)
             let drop_dst = drop_buf.slice_mut(0u64, 2048u64)
             let drop_len = AppSys.drop_poll(mut drop_dst)
@@ -3714,6 +3889,156 @@ fn handle_msg(
         Msg.AiSuggestionContextClose => {
             s.ai_sug_ctx_open = false
         }
+        Msg.PeerRefresh => {
+            s.peers = peer_load_peers()
+            s.peer_downloads = peer_load_remote_downloads()
+            s.peer_transfers = peer_load_transfers()
+            s.download_dest = peer_download_dest_get()
+            s.local_items = local_library_with_peers()
+            s.local_loaded = true
+            s.peer_msg = "Machines refreshed - ${s.peers.len()} paired.".clone()
+            s.peer_msg_ok = true
+        }
+        Msg.PeerUrlChanged(text) => {
+            s.peer_url_input = text
+        }
+        Msg.PeerCodeChanged(text) => {
+            s.peer_code_input = text
+        }
+        Msg.PeerStartPairing => {
+            let (code, expires) = peer_start_pairing()
+            s.peer_pairing_code = code.clone()
+            s.peer_msg = "Pairing code active: ${code} (valid for 5 minutes). Enter this URL and code on the other machine.".clone()
+            s.peer_msg_ok = true
+            let _ = ServeSys.launch_serve()
+            set_notice(mut s, "Pairing code ready: ${code} - valid for 5 minutes.", 1u64)
+            let _ = expires
+        }
+        Msg.PeerPairSubmit => {
+            let url = s.peer_url_input.trim().clone()
+            let code = s.peer_code_input.trim().clone()
+            if url.is_empty() || code.is_empty() {
+                s.peer_msg = "Enter the other machine's URL and its pairing code.".clone()
+                s.peer_msg_ok = false
+            } else {
+                let local_url = serve_display_url(s.clone())
+                match peer_pair_with(url, code, local_url) {
+                    .Ok(p) => {
+                        s.peers = peer_load_peers()
+                        s.peer_url_input = "".clone()
+                        s.peer_code_input = "".clone()
+                        s.peer_msg = "Paired with ${p.name}. User data/settings will sync automatically; media stays on each machine.".clone()
+                        s.peer_msg_ok = true
+                        let _ = ServeSys.launch_serve()
+                        set_notice(mut s, "Machine paired: ${truncate(p.name, 40u64)}", 1u64)
+                    },
+                    .Err(e) => {
+                        s.peer_msg = truncate(e, 160u64)
+                        s.peer_msg_ok = false
+                        set_notice(mut s, "Pairing failed: ${truncate(s.peer_msg.clone(), 70u64)}", 3u64)
+                    },
+                }
+            }
+        }
+        Msg.PeerRemove(id) => {
+            let _ = peer_remove(id.clone())
+            if s.local_machine == id { s.local_machine = "".clone() }
+            s.peers = peer_load_peers()
+            s.peer_msg = "Machine removed.".clone()
+            s.peer_msg_ok = true
+            set_notice(mut s, "Removed paired machine.", 0u64)
+        }
+        Msg.PeerSyncNow => {
+            s.peers = peer_load_peers()
+            s.peer_downloads = peer_load_remote_downloads()
+            s.peer_transfers = peer_load_transfers()
+            s.local_items = local_library_with_peers()
+            s.peer_candidates = tailscale_peer_candidates(s.serve_cfg.port)
+            s.peer_msg = "Background sync runs every few seconds; list refreshed.".clone()
+            s.peer_msg_ok = true
+            let _ = ServeSys.launch_serve()
+            set_notice(mut s, "Machines synced / refresh requested.", 1u64)
+        }
+        Msg.PeerUseCandidate(url) => {
+            s.peer_url_input = url.clone()
+            s.peer_msg = "Candidate selected: ${truncate(url, 60u64)} - press Show pairing code on that PC and enter its code.".clone()
+            s.peer_msg_ok = true
+        }
+        Msg.PeerRetryRemote(id) => {
+            if peer_remote_download_retry(id.clone()) {
+                s.peer_downloads = peer_load_remote_downloads()
+                set_notice(mut s, "Will retry the remote download when the machine is reachable.", 1u64)
+            }
+        }
+        Msg.PeerRetryTransfer(id) => {
+            if peer_retry_transfer(id.clone()) {
+                s.peer_transfers = peer_load_transfers()
+                let _ = ServeSys.launch_serve()
+                set_notice(mut s, "Retrying download to this device...", 1u64)
+            }
+        }
+        Msg.PeerSetDest(dest) => {
+            s.download_dest = dest.clone()
+            let _ = peer_download_dest_set(dest.clone())
+            let name = if dest.is_empty() || dest == "__local" {
+                "This PC".clone()
+            } else {
+                match peer_by_id(dest.clone()) { .Some(p) => p.name.clone(), .None => "This PC".clone() }
+            }
+            set_notice(mut s, "New downloads will save to ${name}.", 0u64)
+        }
+        Msg.PeerPauseRemote(id) => {
+            for j in s.peer_downloads.clone() {
+                if j.id == id {
+                    let _ = peer_remote_download_control(j.machine_id.clone(), j.id.clone(), "pause".clone())
+                    break
+                }
+            }
+            s.peer_downloads = peer_load_remote_downloads()
+            set_notice(mut s, "Pause requested for remote download.", 0u64)
+        }
+        Msg.PeerResumeRemote(id) => {
+            for j in s.peer_downloads.clone() {
+                if j.id == id {
+                    let _ = peer_remote_download_control(j.machine_id.clone(), j.id.clone(), "resume".clone())
+                    break
+                }
+            }
+            s.peer_downloads = peer_load_remote_downloads()
+            set_notice(mut s, "Resume requested for remote download.", 1u64)
+        }
+        Msg.PeerCancelRemote(id) => {
+            for j in s.peer_downloads.clone() {
+                if j.id == id {
+                    let _ = peer_remote_download_control(j.machine_id.clone(), j.id.clone(), "cancel".clone())
+                    break
+                }
+            }
+            s.peer_downloads = peer_load_remote_downloads()
+            set_notice(mut s, "Remove requested for remote download.", 0u64)
+        }
+        Msg.LocalMachineFilter(machine) => {
+            s.local_machine = machine
+        }
+        Msg.LocalDownloadToDevice(it) => {
+            s.local_ctx_open = false
+            if !it.remote {
+                set_notice(mut s, "This item is already on this device.", 0u64)
+            } else {
+                match peer_by_id(it.peer_id.clone()) {
+                    .Some(p) => {
+                        if peer_enqueue_transfer(p.clone(), it.clone()) {
+                            s.peer_transfers = peer_load_transfers()
+                            let _ = ServeSys.launch_serve()
+                            set_notice(mut s, "Downloading ${truncate(local_item_label(it), 42u64)} from ${p.name} to this device...", 1u64)
+                        } else {
+                            set_notice(mut s, "This item is already queued for download to this device.", 0u64)
+                        }
+                    },
+                    .None => set_notice(mut s, "The machine that owns this item is no longer paired.", 3u64),
+                }
+            }
+        }
         Msg.LocalRefresh => {
             s.palette_open = false
             local_rescan(mut s, true, true)
@@ -3800,7 +4125,7 @@ fn handle_msg(
             s.settings_filter = text
         }
         Msg.PickSettingsSection(sec) => {
-            s.settings_section = if sec > SETTINGS_SEC_ABOUT { SETTINGS_SEC_ABOUT } else { sec }
+            s.settings_section = if sec > SETTINGS_SEC_MACHINES { SETTINGS_SEC_MACHINES } else { sec }
             s.settings_filter = "".clone()
         }
         Msg.PaletteOpen => {
@@ -3873,7 +4198,7 @@ fn handle_msg(
         }
         Msg.StatsRefresh => {
             if !s.local_loaded {
-                s.local_items = load_local_library()
+                s.local_items = local_library_with_peers()
                 s.local_loaded = true
             }
             s.stats_events = stats_load_events(s.local_items.clone(), s.now_secs)
@@ -3925,7 +4250,7 @@ fn handle_msg(
             }
         }
         Msg.StatsTonight => {
-            let raw_items = if s.local_loaded { s.local_items.clone() } else { load_local_library() }
+            let raw_items = if s.local_loaded { s.local_items.clone() } else { local_library_with_peers() }
             let items = stream_filter_not_interested_local(s.stream_data.clone(), raw_items)
             let evs = if s.stats_loaded { s.stats_events.clone() } else { watch_history_load() }
             match stats_tonight_pick(evs, items, s.now_secs / 60u64 + s.ticks, 120u64) {
@@ -4126,7 +4451,7 @@ fn run_ui_turn(
     stream_sink: std.sync.Sink<StreamReq>,
     ai_sink: std.sync.Sink<AiReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, AppSys, ServeSys, SecretSys, AiSys, CliSys } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, AppSys, ServeSys, SecretSys, AiSys, CliSys, http.Client } {
     if r.should_exit() { return false }
     let clean = false
     defer { if !clean { r.abort_turn() } }
@@ -4246,6 +4571,7 @@ pub fn main() -> u8 {
         AppSys,
         ServeSys,
         SecretSys,
+        PeerSys,
         std.sys.Host,
         std.tasks.PoolTasks,
         http.DnsLookup,
@@ -4272,6 +4598,16 @@ pub fn main() -> u8 {
             let force = args.len() >= 2u64 && (args[1u64] == "--force" || args[1u64] == "-f")
             return prefetch_mode(force)
         }
+        if args.len() >= 1u64 && args[0u64] == "--peer-pair" && args.len() >= 4u64 {
+            match peer_pair_with(args[1u64].clone(), args[2u64].clone(), args[3u64].clone()) {
+                .Ok(_) => return 0,
+                .Err(_) => return 1,
+            }
+        }
+        if args.len() >= 1u64 && args[0u64] == "--peer-sync-once" {
+            peer_sync_tick_once()
+            return 0
+        }
         if args.len() >= 1u64 {
             let a0 = args[0u64].clone()
             if a0 == "mcp" || a0 == "--mcp" { return ai_mcp_serve() }
@@ -4291,7 +4627,7 @@ pub fn main() -> u8 {
             state.workspace = 1u64
             state.screen = CAT_STREAM
             state.stream_view = STREAM_VIEW_LOCAL
-            state.local_items = load_local_library()
+            state.local_items = local_library_with_peers()
             state.local_loaded = true
         }
         if args.len() >= 1u64 && args[0u64] == "--open-settings" {
@@ -4318,8 +4654,13 @@ pub fn main() -> u8 {
         state.serve_pass_input = state.serve_cfg.password.clone()
         state.serve_port_input = "${state.serve_cfg.port}"
         state.serve_status = load_serve_status()
+        state.peers = peer_load_peers()
+        state.peer_downloads = peer_load_remote_downloads()
+        state.peer_transfers = peer_load_transfers()
+        state.download_dest = peer_download_dest_get()
         state.serve_autostart = serve_autostart_enabled()
         state.tailscale = refresh_tailscale()
+        state.peer_candidates = tailscale_peer_candidates(state.serve_cfg.port)
         let tray_on: i32 = if state.config.close_to_tray { 1i32 } else { 0i32 }
         state.tray_ready = AppSys.tray_configure(tray_on) == 1
         if state.serve_cfg.enabled { let _ = serve_launch_fresh(state.serve_status.clone()) }
@@ -4346,6 +4687,12 @@ pub fn main() -> u8 {
         let ai_sink = ai_ch.sink()
         let evt_ch = std.sync.Channel.unbounded<AppEvent>()
         let evt_sink = evt_ch.sink()
+        let eng_rpc_port = rpc_port()
+        let eng_rpc_secret = rpc_secret()
+        let eng_bt_port = match std.sys.Env.var("TORLINK_ARIA2_BT_PORT") {
+            .Some(v) => if v.trim().is_empty() { "6881-6999".clone() } else { v.trim().clone() },
+            .None => "6881-6999".clone(),
+        }
 
         let code = scope {
             let net_task = fork {
@@ -4355,7 +4702,7 @@ pub fn main() -> u8 {
             }
             let eng_task = fork {
                 let ws = evt_sink.share()
-                engine_worker(eng_ch, ws, dl_dir.clone(), exe_dir.clone())
+                engine_worker(eng_ch, ws, dl_dir.clone(), exe_dir.clone(), eng_rpc_port, eng_rpc_secret.clone(), eng_bt_port.clone())
                 0u8
             }
             let thumb_task = fork {

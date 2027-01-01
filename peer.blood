@@ -1,0 +1,2340 @@
+/// Multi-machine peer mesh: pairing, remote catalog/library, remote download
+/// routing, CRDT/LWW user-data sync, encrypted secret sync and download-to-device
+/// transfers. The HTTP server endpoints live in native/torlink_peer.inc; the
+/// background peer loop runs inside the always-on `--serve` daemon.
+namespace torlink
+
+pub shareable extern service PeerSys {
+    fn ensure_aria2(dir: [u8]) -> i32 = "torlink_peer_ensure_aria2"
+    fn encrypt(plain: [u8], key: [u8], mut out: [u8]) -> i32 = "torlink_peer_encrypt"
+    fn decrypt(cipher: [u8], key: [u8], mut out: [u8]) -> i32 = "torlink_peer_decrypt"
+    fn download_file(url: [u8], headers: [u8], dest: [u8]) -> i64 = "torlink_peer_download_file"
+}
+
+pub const PEER_STATUS_QUEUED: u64 = 0u64
+pub const PEER_STATUS_DOWNLOADING: u64 = 1u64
+pub const PEER_STATUS_PAUSED: u64 = 2u64
+pub const PEER_STATUS_FAILED: u64 = 3u64
+pub const PEER_STATUS_DONE: u64 = 6u64
+pub const PEER_STATUS_REMOVED: u64 = 9u64
+
+pub struct PeerInfo {
+    pub id: str = "",
+    pub name: str = "Torlink PC",
+    pub url: str = "",
+    pub secret: str = "",
+    pub secret_protected: str = "",
+    pub last_seen: u64 = 0u64,
+    pub last_sync: u64 = 0u64,
+    pub online: bool = false,
+    pub library_count: u64 = 0u64,
+    pub cursor: u64 = 0u64,
+    pub push_rev: u64 = 0u64,
+}
+
+pub struct RemotePeerDownload {
+    pub machine_id: str = "",
+    pub machine_name: str = "",
+    pub id: str = "",
+    pub gid: str = "",
+    pub name: str = "",
+    pub magnet: str = "",
+    pub source: str = "",
+    pub status: u64 = 0u64,
+    pub total_bytes: u64 = 0u64,
+    pub done_bytes: u64 = 0u64,
+    pub speed: u64 = 0u64,
+    pub peers: u64 = 0u64,
+    pub eta: u64 = 0u64,
+    pub error: str = "",
+    pub added_at: u64 = 0u64,
+    pub dispatched: bool = false,
+}
+
+pub struct PeerTransfer {
+    pub id: str = "",
+    pub peer_id: str = "",
+    pub peer_name: str = "",
+    pub item_id: str = "",
+    pub name: str = "",
+    pub status: u64 = 0u64,
+    pub total_bytes: u64 = 0u64,
+    pub done_bytes: u64 = 0u64,
+    pub error: str = "",
+}
+
+struct PeerSyncRec {
+    key: str = "",
+    value: str = "",
+    updated_at: u64 = 0u64,
+    origin: str = "",
+    rev: u64 = 0u64,
+    tombstone: bool = false,
+}
+
+struct LocalPeerJob {
+    id: str = "",
+    gid: str = "",
+    name: str = "",
+    magnet: str = "",
+    source: str = "",
+    status: u64 = 0u64,
+    total_bytes: u64 = 0u64,
+    done_bytes: u64 = 0u64,
+    speed: u64 = 0u64,
+    peers: u64 = 0u64,
+    eta: u64 = 0u64,
+    error: str = "",
+    added_at: u64 = 0u64,
+}
+
+// ---------------- paths ----------------
+
+pub fn peer_peers_path() -> str needs { std.sys.Env } { "${data_dir()}\\peers.tsv" }
+pub fn peer_status_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-status.tsv" }
+pub fn peer_pair_code_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-pair.txt" }
+pub fn peer_library_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-library.tsv" }
+pub fn peer_downloads_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-downloads.tsv" }
+pub fn peer_local_jobs_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-local-jobs.tsv" }
+pub fn peer_inbox_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-download-inbox.tsv" }
+pub fn peer_actions_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-download-actions.tsv" }
+pub fn peer_local_downloads_json_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-local-downloads.json" }
+pub fn peer_sync_records_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-sync-records.tsv" }
+pub fn peer_transfers_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-transfers.tsv" }
+pub fn peer_remote_secrets_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-remote-secrets.tsv" }
+pub fn peer_secret_sent_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-secret-sent.tsv" }
+pub fn peer_transfer_cache_dir() -> str needs { std.sys.Env } { "${local_app_data()}\\torlink\\cache\\peer-transfers" }
+
+fn peer_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn peer_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let (folder, _file) = local_split_path(path.clone())
+    if folder != "." && !folder.is_empty() {
+        match (try std.sys.Fs.make_dir_all(folder)) {
+            .Ok(_) => (),
+            .Err(_) => return false,
+        }
+    }
+    match (try std.sys.write_text(path, text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn peer_data_dir_ensure() needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir())) { .Ok(_) => (), .Err(_) => () }
+}
+
+fn peer_now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000_000u64 }
+}
+
+fn peer_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000u64 }
+}
+
+fn peer_clean(s: str) -> str {
+    s.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim().clone()
+}
+
+fn peer_hex_encode_str(s: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    secret_hex_encode(b.view_of())
+}
+
+fn peer_hex_decode_str(h: str) -> str {
+    let b = secret_hex_decode(h.clone())
+    if b.is_empty() { return "".clone() }
+    match (try std.text.from_utf8(b)) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+}
+
+pub fn peer_local_id() -> str needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let cfg = load_serve_cfg()
+    if cfg.server_id.len() == 32u64 { return cfg.server_id.clone() }
+    secret_random_hex(32u64)
+}
+
+pub fn peer_local_name() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("COMPUTERNAME") {
+        .Some(v) => if v.trim().is_empty() { "Torlink PC".clone() } else { v.trim().clone() },
+        .None => "Torlink PC".clone(),
+    }
+}
+
+// ---------------- peer list / status storage ----------------
+
+pub fn peer_load_peers() -> Vec<PeerInfo> needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let out: Vec<PeerInfo> = []
+    let text = match peer_read_opt(peer_peers_path()) { .Some(t) => t, .None => return out }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 4u64 { continue }
+        let p = PeerInfo {}
+        p.id = f[0u64].trim().clone()
+        p.name = f[1u64].trim().clone()
+        p.url = f[2u64].trim().clone()
+        p.secret_protected = f[3u64].trim().clone()
+        p.secret = secret_unprotect_hex(p.secret_protected.clone())
+        if p.id.is_empty() || p.url.is_empty() { continue }
+        out.push(p.clone())
+    }
+    // Merge non-secret status.
+    if peer_read_opt(peer_status_path()) is .Some(st) {
+        for line in st.lines() {
+            let f = line.split("\t")
+            if f.len() < 7u64 { continue }
+            for i in 0..out.len() {
+                if out[i].id == f[0u64] {
+                    out[i].last_seen = parse_u64_loose(f[1u64].clone())
+                    out[i].online = f[2u64] == "1"
+                    out[i].library_count = parse_u64_loose(f[3u64].clone())
+                    out[i].last_sync = parse_u64_loose(f[4u64].clone())
+                    out[i].cursor = parse_u64_loose(f[5u64].clone())
+                    out[i].push_rev = parse_u64_loose(f[6u64].clone())
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn peer_save_peers(peers: Vec<PeerInfo>) -> bool needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    peer_data_dir_ensure()
+    let text = ""
+    for p in peers.clone() {
+        if p.id.is_empty() || p.url.is_empty() { continue }
+        let prot = if !p.secret_protected.is_empty() { p.secret_protected.clone() } else { secret_protect_hex(p.secret.clone()) }
+        text.push("${peer_clean(p.id.clone())}\t${peer_clean(p.name.clone())}\t${peer_clean(p.url.clone())}\t${prot}\n")
+    }
+    if !peer_write_text(peer_peers_path(), text) { return false }
+    let st = ""
+    for p in peers {
+        st.push("${peer_clean(p.id.clone())}\t${p.last_seen}\t${if p.online { "1" } else { "0" }}\t${p.library_count}\t${p.last_sync}\t${p.cursor}\t${p.push_rev}\n")
+    }
+    peer_write_text(peer_status_path(), st)
+}
+
+pub fn peer_save_peer(p: PeerInfo) -> bool needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let peers = peer_load_peers()
+    let out: Vec<PeerInfo> = []
+    let replaced = false
+    for e in peers {
+        if e.id == p.id {
+            out.push(p.clone())
+            replaced = true
+        } else {
+            out.push(e.clone())
+        }
+    }
+    if !replaced { out.push(p.clone()) }
+    peer_save_peers(out)
+}
+
+pub fn peer_remove(id: str) -> bool needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let peers = peer_load_peers()
+    let out: Vec<PeerInfo> = []
+    for e in peers {
+        if e.id != id { out.push(e.clone()) }
+    }
+    let saved = peer_save_peers(out)
+    // Drop cached catalog rows, queued remote jobs and transfers for the
+    // revoked machine; its secret is gone from peers.tsv so requests fail.
+    let lib = match peer_read_opt(peer_library_path()) { .Some(t) => t, .None => "".clone() }
+    let keep_lib = ""
+    for line in lib.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() >= 2u64 && f[0u64] == id { continue }
+        keep_lib.push("${line}\n")
+    }
+    let _ = peer_write_text(peer_library_path(), keep_lib)
+    let jobs = peer_load_remote_downloads()
+    let keep_jobs: Vec<RemotePeerDownload> = []
+    for j in jobs {
+        if j.machine_id != id { keep_jobs.push(j.clone()) }
+    }
+    let _ = peer_save_remote_downloads(keep_jobs)
+    let transfers = peer_load_transfers()
+    let keep_tr: Vec<PeerTransfer> = []
+    for t in transfers {
+        if t.peer_id != id { keep_tr.push(t.clone()) }
+    }
+    let _ = peer_save_transfers(keep_tr)
+    if peer_download_dest_get() == id {
+        let _ = peer_download_dest_set("".clone())
+    }
+    saved
+}
+
+pub fn peer_by_id(id: str) -> Option<PeerInfo> needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    for p in peer_load_peers() {
+        if p.id == id { return .Some(p.clone()) }
+    }
+    .None
+}
+
+// ---------------- pairing ----------------
+
+pub fn peer_start_pairing() -> (str, u64) needs { std.sys.Env, std.sys.Fs, SecretSys, std.sys.Clock } {
+    peer_data_dir_ensure()
+    let code = secret_random_hex(8u64)
+    let expires = peer_now_secs() + 300u64
+    let _ = peer_write_text(peer_pair_code_path(), "${code}\t${expires}\n".clone())
+    (code, expires)
+}
+
+@derive(std.Json)
+struct PeerPairResp {
+    device_id: str = "",
+    device_name: str = "",
+    name: str = "",
+    secret: str = "",
+    challenge: str = "",
+    error: str = "",
+}
+
+fn peer_http_json(method: str, url: str, pid: str, secret: str, body: str, timeout_ms: u64) -> Result<(u16, str), str> needs { http.Client } {
+    let raw = if method == "POST" { http.ClientRequest.post(url.clone()) } else { http.ClientRequest.get(url.clone()) }
+    let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header".clone()),
+    }
+    let h2 = match (try h1.with_header("Accept", "application/json")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header".clone()),
+    }
+    let h3 = if pid.is_empty() { h2 } else {
+        match (try h2.with_header("X-Torlink-Peer-Id", pid.clone())) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("bad peer id header".clone()),
+        }
+    }
+    let h4 = if secret.is_empty() { h3 } else {
+        match (try h3.with_header("X-Torlink-Peer-Secret", secret.clone())) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("bad peer secret header".clone()),
+        }
+    }
+    let h5 = if method == "POST" {
+        let a = match (try h4.with_header("Content-Type", "application/json")) {
+            .Ok(r) => r,
+            .Err(_) => return .Err("bad content type header".clone()),
+        }
+        a.with_text_body(body.clone())
+    } else {
+        h4
+    }
+    let req = h5
+        .with_timeout(http.ClientTimeout { total_ms: timeout_ms, connect_ms: 4000u64, headers_ms: timeout_ms, idle_ms: timeout_ms })
+        .with_max_response_bytes(16u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    let status = resp.status
+    let text = match (try resp.text()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    .Ok((status, text))
+}
+
+pub fn peer_pair_with(url_raw: str, code: str, local_url: str) -> Result<PeerInfo, str> needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys, std.sys.Clock } {
+    let mut_base = url_raw.trim().clone().replace("\\", "").trim().clone()
+    while mut_base.ends_with("/") && mut_base.len() > 8u64 {
+        mut_base = mut_base[0u64..mut_base.len() - 1u64].clone()
+    }
+    if !mut_base.starts_with("http://") && !mut_base.starts_with("https://") {
+        return .Err("Machine URL must start with http:// or https://".clone())
+    }
+    let clean_code = code.trim().clone()
+    if clean_code.is_empty() { return .Err("Enter the pairing code shown on the other machine.".clone()) }
+    let local_id = peer_local_id()
+    let local_name = peer_local_name()
+    let body = "{\"code\":${jstr(clean_code.clone())},\"device_id\":${jstr(local_id.clone())},\"device_name\":${jstr(local_name.clone())},\"url\":${jstr(local_url.clone())}}"
+    let init_url = "${mut_base}/peer/v1/pair/init"
+    match peer_http_json("POST".clone(), init_url.clone(), "".clone(), "".clone(), body.clone(), 8000u64) {
+        .Ok((status, text)) => {
+            if status < 200u16 || status >= 300u16 {
+                let r = match (try std.json.decode<PeerPairResp>(text.clone())) { .Ok(v) => v, .Err(_) => PeerPairResp {} }
+                return .Err(if !r.error.is_empty() { r.error.clone() } else { "Pairing failed (HTTP ${status})".clone() })
+            }
+        }
+        .Err(e) => return .Err("Could not reach machine: ${e}"),
+    }
+    let confirm_url = "${mut_base}/peer/v1/pair/confirm"
+    let (status, text) = match peer_http_json("POST".clone(), confirm_url.clone(), "".clone(), "".clone(), body, 8000u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("Could not confirm pairing: ${e}"),
+    }
+    let r = match (try std.json.decode<PeerPairResp>(text.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("Invalid pairing response".clone()),
+    }
+    if status < 200u16 || status >= 300u16 || r.secret.is_empty() {
+        return .Err(if !r.error.is_empty() { r.error.clone() } else { "Pairing rejected (HTTP ${status})".clone() })
+    }
+    let p = PeerInfo {}
+    p.id = r.device_id.clone()
+    p.name = if r.name.is_empty() { if r.device_name.is_empty() { "Torlink PC".clone() } else { r.device_name.clone() } } else { r.name.clone() }
+    p.url = mut_base
+    p.secret = r.secret.clone()
+    p.secret_protected = secret_protect_hex(r.secret.clone())
+    p.last_sync = peer_now_secs()
+    p.online = true
+    if !peer_save_peer(p.clone()) { return .Err("Could not save paired machine".clone()) }
+    .Ok(p)
+}
+
+// ---------------- encryption helpers ----------------
+
+fn peer_encrypt_hex(plain: str, key: str) -> str needs { PeerSys, SecretSys } {
+    if plain.is_empty() || key.is_empty() { return "".clone() }
+    let pb: Vec<u8> = std.bytes.of_str(plain)
+    let kb: Vec<u8> = std.bytes.of_str(key.clone())
+    let buf: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let dst = buf.slice_mut(0u64, 8192u64)
+    let n = PeerSys.encrypt(pb.view_of(), kb.view_of(), mut dst)
+    if n <= 0 { return "".clone() }
+    let view = buf.view_of()
+    secret_hex_encode(view[0u64..n.to_u64()])
+}
+
+fn peer_decrypt_hex(cipher_hex: str, key: str) -> str needs { PeerSys } {
+    if cipher_hex.is_empty() || key.is_empty() { return "".clone() }
+    let cb = secret_hex_decode(cipher_hex.clone())
+    if cb.is_empty() { return "".clone() }
+    let kb: Vec<u8> = std.bytes.of_str(key.clone())
+    let buf: Vec<u8> = Vec.filled(16384u64, 0u8)
+    let dst = buf.slice_mut(0u64, 16384u64)
+    let n = PeerSys.decrypt(cb.view_of(), kb.view_of(), mut dst)
+    if n <= 0 { return "".clone() }
+    let view = buf.view_of()
+    match (try std.text.from_utf8_slice(view[0u64..n.to_u64()])) {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }
+}
+
+@derive(std.Json)
+struct PeerSyncRecDTO {
+    key: str = "",
+    value: str = "",
+    updated_at: u64 = 0u64,
+    origin: str = "",
+    rev: u64 = 0u64,
+    tombstone: bool = false,
+}
+
+@derive(std.Json)
+struct PeerSyncGetResp {
+    device_id: str = "",
+    records: Vec<PeerSyncRecDTO> = [],
+    cursor: u64 = 0u64,
+}
+
+@derive(std.Json)
+struct PeerSubDTO {
+    index: u64 = 0u64,
+    lang: str = "",
+    codec: str = "",
+    title: str = "",
+}
+
+@derive(std.Json)
+struct PeerItemDTO {
+    id: str = "",
+    kind: str = "",
+    base_name: str = "",
+    name: str = "",
+    title: str = "",
+    year: u64 = 0u64,
+    series_id: str = "",
+    series_name: str = "",
+    season: u64 = 0u64,
+    episode: u64 = 0u64,
+    container: str = "",
+    size: u64 = 0u64,
+    runtime_ticks: u64 = 0u64,
+    runtime_mins: u64 = 0u64,
+    overview: str = "",
+    genres: str = "",
+    rating: str = "",
+    tmdb_id: str = "",
+    subs: Vec<PeerSubDTO> = [],
+}
+
+@derive(std.Json)
+struct PeerLibraryDTO {
+    device_id: str = "",
+    device_name: str = "",
+    items: Vec<PeerItemDTO> = [],
+}
+
+@derive(std.Json)
+struct PeerDownloadDTO {
+    id: str = "",
+    name: str = "",
+    status: u64 = 0u64,
+    total_bytes: u64 = 0u64,
+    done_bytes: u64 = 0u64,
+    speed: u64 = 0u64,
+    peers: u64 = 0u64,
+    eta: u64 = 0u64,
+    error: str = "",
+    added_at: u64 = 0u64,
+}
+
+@derive(std.Json)
+struct PeerDownloadsDTO {
+    downloads: Vec<PeerDownloadDTO> = [],
+}
+
+// ---------------- remote library cache ----------------
+
+pub fn peer_canonical_key(it: LocalItem) -> str {
+    let kind = if it.kind == "episode" { "episode".clone() } else { "movie".clone() }
+    let tmdb = it.tmdb_id.trim().clone()
+    if !tmdb.is_empty() {
+        if kind == "episode" {
+            return "episode:tmdb:${tmdb}:s${it.season}e${it.episode}".clone()
+        }
+        return "movie:tmdb:${tmdb}".clone()
+    }
+    if kind == "episode" {
+        let s = search_norm_text(it.series_name.clone())
+        return "episode:title:${s}:s${it.season}e${it.episode}".clone()
+    }
+    let t = search_norm_text(it.title.clone())
+    let base = if t.is_empty() { search_norm_text(it.base_name.clone()) } else { t }
+    "movie:title:${base}:${it.year}".clone()
+}
+
+pub fn peer_canonical_key_fields(kind: str, tmdb_id: str, title_or_series: str, year: u64, season: u64, episode: u64) -> str {
+    let k = if kind == "episode" { "episode".clone() } else { "movie".clone() }
+    let tmdb = tmdb_id.trim().clone()
+    if !tmdb.is_empty() {
+        if k == "episode" { return "episode:tmdb:${tmdb}:s${season}e${episode}".clone() }
+        return "movie:tmdb:${tmdb}".clone()
+    }
+    let t = search_norm_text(title_or_series.clone())
+    if k == "episode" { "episode:title:${t}:s${season}e${episode}".clone() } else { "movie:title:${t}:${year}".clone() }
+}
+
+pub fn peer_load_remote_items() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<LocalItem> = []
+    let text = match peer_read_opt(peer_library_path()) { .Some(t) => t, .None => return out }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 21u64 { continue }
+        let it = LocalItem {}
+        it.peer_id = f[0u64].clone()
+        it.remote = true
+        it.remote_item_id = f[1u64].clone()
+        it.id = it.remote_item_id.clone()
+        it.canonical_key = f[2u64].clone()
+        it.kind = f[3u64].clone()
+        it.title = f[4u64].clone()
+        it.base_name = f[5u64].clone()
+        it.name = f[6u64].clone()
+        it.year = parse_u64_loose(f[7u64].clone())
+        it.series_name = f[8u64].clone()
+        it.season = parse_u64_loose(f[9u64].clone())
+        it.episode = parse_u64_loose(f[10u64].clone())
+        it.container = f[11u64].clone()
+        it.size = parse_u64_loose(f[12u64].clone())
+        it.runtime_ticks = parse_u64_loose(f[13u64].clone())
+        if it.runtime_ticks > 0u64 { it.runtime_text = format_runtime(it.runtime_ticks / 600_000_000u64) }
+        it.overview = f[14u64].clone()
+        it.genres = f[15u64].clone()
+        it.rating_text = f[16u64].clone()
+        it.tmdb_id = f[17u64].clone()
+        it.poster = f[18u64].clone()
+        it.peer_name = f[19u64].clone()
+        it.peer_url = f[20u64].clone()
+        // subtitles encoded as index|lang|codec|title^...
+        if f.len() > 21u64 && !f[21u64].is_empty() {
+            for s in f[21u64].split("^") {
+                let sf = s.split("|")
+                if sf.len() < 4u64 { continue }
+                it.subs.push(LocalSub {
+                    index: parse_u64_loose(sf[0u64].clone()),
+                    lang: sf[1u64].clone(),
+                    codec: sf[2u64].clone(),
+                    title: sf[3u64].clone(),
+                    path: "".clone(),
+                })
+            }
+        }
+        // Load shared state for remote item id.
+        out.push(it.clone())
+    }
+    // Attach state rows (serve-state.tsv) for remote-only items.
+    if peer_read_opt(local_state_tsv_path()) is .Some(st) {
+        for line in st.lines() {
+            let f = line.split("\t")
+            if f.len() < 4u64 { continue }
+            let id = f[0u64].clone()
+            for i in 0..out.len() {
+                if out[i].id == id {
+                    out[i].progress_ticks = parse_u64_loose(f[1u64].clone())
+                    out[i].played = local_parse_bool(f[2u64].clone())
+                    out[i].favorite = local_parse_bool(f[3u64].clone())
+                    if f.len() > 4u64 { out[i].last_played = parse_u64_loose(f[4u64].clone()) }
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn peer_save_remote_items(peer: PeerInfo, items: Vec<PeerItemDTO>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    peer_data_dir_ensure()
+    let existing = match peer_read_opt(peer_library_path()) { .Some(t) => t, .None => "".clone() }
+    let keep = ""
+    for line in existing.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 2u64 { continue }
+        if f[0u64] != peer.id { keep.push("${line}\n") }
+    }
+    let add = ""
+    for d in items {
+        let jpg_path = "${serve_art_dir()}\\peer_${peer.id}_${d.id}.jpg".clone()
+        let png_path = "${serve_art_dir()}\\peer_${peer.id}_${d.id}.png".clone()
+        let poster_state = if std.sys.Fs.exists(jpg_path.clone()) ?? false {
+            jpg_path
+        } else if std.sys.Fs.exists(png_path.clone()) ?? false {
+            png_path
+        } else { "".clone() }
+        let subs_s = ""
+        for s in d.subs.clone() {
+            if !subs_s.is_empty() { subs_s.push("^") }
+            subs_s.push("${s.index}|${peer_clean(s.lang.clone())}|${peer_clean(s.codec.clone())}|${peer_clean(s.title.clone())}")
+        }
+        let title = if !d.title.is_empty() { d.title.clone() } else if !d.name.is_empty() { d.name.clone() } else { d.base_name.clone() }
+        add.push("${peer.id}\t${d.id}\t${peer_canonical_key_fields(d.kind.clone(), d.tmdb_id.clone(), if d.kind == "episode" { d.series_name.clone() } else { title.clone() }, d.year, d.season, d.episode)}\t${d.kind}\t${peer_clean(title)}\t${peer_clean(d.base_name.clone())}\t${peer_clean(d.name.clone())}\t${d.year}\t${peer_clean(d.series_name.clone())}\t${d.season}\t${d.episode}\t${peer_clean(d.container.clone())}\t${d.size}\t${d.runtime_ticks}\t${peer_clean(d.overview.clone())}\t${peer_clean(d.genres.clone())}\t${peer_clean(d.rating.clone())}\t${peer_clean(d.tmdb_id.clone())}\t${poster_state}\t${peer_clean(peer.name.clone())}\t${peer_clean(peer.url.clone())}\t${peer_clean(subs_s)}\n")
+    }
+    peer_write_text(peer_library_path(), "${keep}${add}".clone())
+}
+
+fn serve_art_dir() -> str needs { std.sys.Env } { "${data_dir()}\\serve-art" }
+
+fn peer_fetch_poster(peer: PeerInfo, item_id: str) -> bool needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys } {
+    let jp = "${serve_art_dir()}\\peer_${peer.id}_${item_id}.jpg".clone()
+    if std.sys.Fs.exists(jp.clone()) ?? false { return true }
+    let local_id = peer_local_id()
+    let url = "${peer.url}/peer/v1/media/${item_id}/image/Primary?peer_id=${url_encode(local_id.clone())}&peer_secret=${url_encode(peer.secret.clone())}"
+    let raw = http.ClientRequest.get(url)
+    let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) { .Ok(r) => r, .Err(_) => return false }
+    let req = h1
+        .with_timeout(http.ClientTimeout { total_ms: 8000u64, connect_ms: 4000u64, headers_ms: 6000u64, idle_ms: 6000u64 })
+        .with_max_response_bytes(8u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) { .Ok(r) => r, .Err(_) => return false }
+    if resp.status < 200u16 || resp.status >= 300u16 { return false }
+    let bytes = resp.bytes().to_vec()
+    if bytes.len() < 16u64 || bytes.len() > 8u64 * 1024u64 * 1024u64 { return false }
+    match (try std.sys.Fs.make_dir_all(serve_art_dir())) { .Ok(_) => (), .Err(_) => return false }
+    match (try std.sys.Fs.write(jp, bytes)) { .Ok(_) => true, .Err(_) => false }
+}
+
+pub fn peer_refresh_library(peer: PeerInfo) -> u64 needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys } {
+    let url = "${peer.url}/peer/v1/library"
+    let local_id = peer_local_id()
+    let (status, text) = match peer_http_json("GET".clone(), url, local_id, peer.secret.clone(), "".clone(), 10000u64) {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    if status < 200u16 || status >= 300u16 { return 0u64 }
+    let dto = match (try std.json.decode<PeerLibraryDTO>(text.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    let count = dto.items.len()
+    let poster_n = if count < 80u64 { count } else { 80u64 }
+    for i in 0..poster_n {
+        let it = dto.items[i].clone()
+        let _ = peer_fetch_poster(peer.clone(), it.id.clone())
+    }
+    let _ = peer_save_remote_items(peer.clone(), dto.items)
+    count
+}
+
+// ---------------- remote download queue / local aria2 bridge ----------------
+
+pub fn peer_load_remote_downloads() -> Vec<RemotePeerDownload> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<RemotePeerDownload> = []
+    let text = match peer_read_opt(peer_downloads_path()) { .Some(t) => t, .None => return out }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 15u64 { continue }
+        let j = RemotePeerDownload {}
+        j.machine_id = f[0u64].clone()
+        j.machine_name = f[1u64].clone()
+        j.id = f[2u64].clone()
+        j.gid = f[3u64].clone()
+        j.name = f[4u64].clone()
+        j.magnet = f[5u64].clone()
+        j.source = f[6u64].clone()
+        j.status = parse_u64_loose(f[7u64].clone())
+        j.total_bytes = parse_u64_loose(f[8u64].clone())
+        j.done_bytes = parse_u64_loose(f[9u64].clone())
+        j.speed = parse_u64_loose(f[10u64].clone())
+        j.peers = parse_u64_loose(f[11u64].clone())
+        j.eta = parse_u64_loose(f[12u64].clone())
+        j.error = f[13u64].clone()
+        j.added_at = parse_u64_loose(f[14u64].clone())
+        j.dispatched = f.len() > 15u64 && f[15u64] == "1"
+        out.push(j.clone())
+    }
+    out
+}
+
+pub fn peer_save_remote_downloads(jobs: Vec<RemotePeerDownload>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    peer_data_dir_ensure()
+    let text = ""
+    for j in jobs {
+        text.push("${peer_clean(j.machine_id.clone())}\t${peer_clean(j.machine_name.clone())}\t${peer_clean(j.id.clone())}\t${peer_clean(j.gid.clone())}\t${peer_clean(j.name.clone())}\t${peer_clean(j.magnet.clone())}\t${peer_clean(j.source.clone())}\t${j.status}\t${j.total_bytes}\t${j.done_bytes}\t${j.speed}\t${j.peers}\t${j.eta}\t${peer_clean(j.error.clone())}\t${j.added_at}\t${if j.dispatched { "1" } else { "0" }}\n")
+    }
+    peer_write_text(peer_downloads_path(), text)
+}
+
+pub fn peer_prefs_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-prefs.tsv" }
+
+pub fn peer_download_dest_get() -> str needs { std.sys.Env, std.sys.Fs } {
+    if peer_read_opt(peer_prefs_path()) is .Some(t) {
+        for line in t.lines() {
+            let f = line.split("\t")
+            if f.len() >= 2u64 && f[0u64] == "download_dest" { return f[1u64].trim().clone() }
+        }
+    }
+    "".clone()
+}
+
+pub fn peer_download_dest_set(dest: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    peer_data_dir_ensure()
+    let d = peer_clean(dest)
+    let out = "download_dest\t${d}\n".clone()
+    peer_write_text(peer_prefs_path(), out)
+}
+
+pub fn peer_remote_download_controls_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-download-control.tsv" }
+
+pub fn peer_remote_download_control(machine_id: str, id: str, op: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    peer_data_dir_ensure()
+    let path = peer_remote_download_controls_path()
+    let prev = match peer_read_opt(path.clone()) { .Some(t) => t, .None => "".clone() }
+    peer_write_text(path, "${prev}${peer_clean(machine_id)}\t${peer_clean(id)}\t${peer_clean(op)}\n".clone())
+}
+
+pub fn peer_remote_download_enqueue(peer: PeerInfo, id: str, name: str, magnet: str, source: str, now: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let jobs = peer_load_remote_downloads()
+    let out: Vec<RemotePeerDownload> = []
+    for j in jobs {
+        if j.id == id && j.machine_id == peer.id {
+            if j.status == PEER_STATUS_REMOVED || j.status == PEER_STATUS_FAILED { continue }
+            return false
+        }
+        out.push(j.clone())
+    }
+    out.push(RemotePeerDownload {
+        machine_id: peer.id.clone(),
+        machine_name: peer.name.clone(),
+        id: id.clone(),
+        name: name.clone(),
+        magnet: magnet.clone(),
+        source: source.clone(),
+        status: PEER_STATUS_QUEUED,
+        added_at: now,
+        dispatched: false,
+    })
+    peer_save_remote_downloads(out)
+}
+
+pub fn peer_remote_download_retry(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let jobs = peer_load_remote_downloads()
+    let out: Vec<RemotePeerDownload> = []
+    let found = false
+    for j in jobs {
+        if j.id == id {
+            let jj = j.clone()
+            jj.dispatched = false
+            jj.status = PEER_STATUS_QUEUED
+            jj.error = "".clone()
+            jj.total_bytes = 0u64
+            jj.done_bytes = 0u64
+            jj.speed = 0u64
+            jj.peers = 0u64
+            jj.eta = 0u64
+            jj.gid = "".clone()
+            out.push(jj)
+            found = true
+        } else {
+            out.push(j.clone())
+        }
+    }
+    if found { let _ = peer_save_remote_downloads(out) }
+    found
+}
+
+fn peer_load_local_jobs() -> Vec<LocalPeerJob> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<LocalPeerJob> = []
+    let text = match peer_read_opt(peer_local_jobs_path()) { .Some(t) => t, .None => return out }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 8u64 { continue }
+        let j = LocalPeerJob {}
+        j.id = f[0u64].clone()
+        j.gid = f[1u64].clone()
+        j.name = f[2u64].clone()
+        j.magnet = f[3u64].clone()
+        j.source = f[4u64].clone()
+        j.status = parse_u64_loose(f[5u64].clone())
+        j.added_at = parse_u64_loose(f[6u64].clone())
+        j.error = f[7u64].clone()
+        out.push(j.clone())
+    }
+    out
+}
+
+fn peer_save_local_jobs(jobs: Vec<LocalPeerJob>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let text = ""
+    for j in jobs {
+        text.push("${peer_clean(j.id.clone())}\t${peer_clean(j.gid.clone())}\t${peer_clean(j.name.clone())}\t${peer_clean(j.magnet.clone())}\t${peer_clean(j.source.clone())}\t${j.status}\t${j.added_at}\t${peer_clean(j.error.clone())}\n")
+    }
+    peer_write_text(peer_local_jobs_path(), text)
+}
+
+fn peer_publish_local_jobs(jobs: Vec<LocalPeerJob>) needs { std.sys.Env, std.sys.Fs } {
+    let out = "{\"downloads\":[".clone()
+    let first = true
+    for j in jobs {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"id\":${jstr(j.id.clone())},\"name\":${jstr(j.name.clone())},\"status\":${j.status},\"total_bytes\":${j.total_bytes},\"done_bytes\":${j.done_bytes},\"speed\":${j.speed},\"peers\":${j.peers},\"eta\":${j.eta},\"error\":${jstr(j.error.clone())},\"added_at\":${j.added_at}}")
+    }
+    out.push("]}")
+    let _ = peer_write_text(peer_local_downloads_json_path(), out)
+}
+
+fn peer_remove_file(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+fn peer_local_downloads_tick() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, ServeSys, PeerSys } {
+    peer_data_dir_ensure()
+    let cfg = load_config()
+    let dl_dir = if cfg.download_dir.trim().is_empty() { default_download_dir() } else { cfg.download_dir.clone() }
+    let jobs = peer_load_local_jobs()
+    // Inbox: peer requested downloads to this machine.
+    if peer_read_opt(peer_inbox_path()) is .Some(inbox) {
+        peer_remove_file(peer_inbox_path())
+        for line in inbox.lines() {
+            if line.trim().is_empty() { continue }
+            let body = match (try line.find("\t")) {
+                .Ok(ti) => line[ti + 1u64..line.len()].clone(),
+                .Err(_) => line.clone(),
+            }
+            let id = ""
+            let name = ""
+            let magnet = ""
+            let source = ""
+            let raw: Vec<u8> = std.bytes.of_str(body)
+            let root = std.json.Cursor.new(raw)
+            match (try root.opt_str("id")) { .Ok(.Some(v)) => id = v, _ => () }
+            match (try root.opt_str("name")) { .Ok(.Some(v)) => name = v, _ => () }
+            match (try root.opt_str("magnet")) { .Ok(.Some(v)) => magnet = v, _ => () }
+            match (try root.opt_str("source")) { .Ok(.Some(v)) => source = v, _ => () }
+            if id.is_empty() || magnet.is_empty() { continue }
+            let kept_jobs: Vec<LocalPeerJob> = []
+            for j in jobs.clone() {
+                if j.id != id { kept_jobs.push(j.clone()) }
+            }
+            jobs = kept_jobs
+            if !(std.sys.Fs.exists(dl_dir.clone()) ?? false) {
+                match (try std.sys.Fs.make_dir_all(dl_dir.clone())) { .Ok(_) => (), .Err(_) => () }
+            }
+            let db: Vec<u8> = std.bytes.of_str(dl_dir.clone())
+            let _ = PeerSys.ensure_aria2(db.view_of())
+            let params = "[${jstr(magnet.clone())}],{\"dir\":${jstr(dl_dir.clone())}}"
+            match rpc_simple("aria2.addUri", params) {
+                .Ok(gid) => {
+                    jobs.push(LocalPeerJob {
+                        id: id.clone(), gid: gid.clone(), name: name.clone(), magnet: magnet.clone(),
+                        source: source.clone(), status: PEER_STATUS_QUEUED, added_at: peer_now_secs(), error: "".clone(),
+                    })
+                }
+                .Err(e) => {
+                    jobs.push(LocalPeerJob {
+                        id: id.clone(), gid: "".clone(), name: name.clone(), magnet: magnet.clone(),
+                        source: source.clone(), status: PEER_STATUS_FAILED, added_at: peer_now_secs(), error: e,
+                    })
+                }
+            }
+        }
+    }
+    // Actions requested by peers.
+    if peer_read_opt(peer_actions_path()) is .Some(acts) {
+        peer_remove_file(peer_actions_path())
+        for line in acts.lines() {
+            let f = line.split("\t")
+            if f.len() < 2u64 { continue }
+            let aid = f[0u64].trim().clone()
+            let op = f[1u64].trim().clone()
+            for i in 0..jobs.len() {
+                if jobs[i].id != aid || jobs[i].gid.is_empty() { continue }
+                let params = jstr(jobs[i].gid.clone())
+                let method = if op == "pause" { "aria2.pause".clone() } else if op == "resume" { "aria2.unpause".clone() } else { "aria2.forceRemove".clone() }
+                let _ = rpc_simple(method, params)
+                if op == "pause" { jobs[i].status = PEER_STATUS_PAUSED }
+                else if op == "resume" { jobs[i].status = PEER_STATUS_DOWNLOADING }
+                else { jobs[i].status = PEER_STATUS_REMOVED }
+            }
+        }
+    }
+    // Poll aria2 statuses.
+    let completions: Vec<LocalPeerJob> = []
+    for i in 0..jobs.len() {
+        if jobs[i].status == PEER_STATUS_DONE || jobs[i].status == PEER_STATUS_FAILED || jobs[i].status == PEER_STATUS_REMOVED || jobs[i].gid.is_empty() { continue }
+        if peer_poll_gid(jobs[i].id.clone(), jobs[i].gid.clone()) is .Some(u) {
+            jobs[i].gid = if u.gid.is_empty() { jobs[i].gid.clone() } else { u.gid.clone() }
+            jobs[i].total_bytes = u.total_bytes
+            jobs[i].done_bytes = u.done_bytes
+            jobs[i].speed = u.speed
+            jobs[i].peers = u.peers
+            jobs[i].eta = u.eta
+            jobs[i].error = u.error.clone()
+            let ph = u.phase
+            if ph == 6u64 || ph == 3u64 {
+                jobs[i].status = PEER_STATUS_DONE
+                completions.push(jobs[i].clone())
+            } else if ph == 4u64 {
+                jobs[i].status = PEER_STATUS_FAILED
+            } else if ph == 2u64 {
+                jobs[i].status = PEER_STATUS_PAUSED
+            } else if ph == 1u64 || ph == 0u64 {
+                jobs[i].status = PEER_STATUS_DOWNLOADING
+            }
+        }
+    }
+    for c in completions {
+        // Organize the completed remote-requested download into this machine's
+        // app library via the same managed-media + organizer path.
+        if peer_poll_gid(c.id.clone(), c.gid.clone()) is .Some(u) {
+            if !u.files.is_empty() {
+                let _ = serve_managed_media_add(u.files)
+            }
+        }
+        let lib = serve_library_dir()
+        let _ = local_organize_downloads(dl_dir.clone(), lib.clone())
+        let _ = local_run_scan(dl_dir.clone(), lib)
+    }
+    let _ = peer_save_local_jobs(jobs.clone())
+    peer_publish_local_jobs(jobs)
+}
+
+fn peer_remote_downloads_tick(peer: PeerInfo) -> bool needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys } {
+    let jobs = peer_load_remote_downloads()
+    let changed = false
+    let local_id = peer_local_id()
+    // Dispatch queued jobs for this peer.
+    for i in 0..jobs.len() {
+        if jobs[i].machine_id != peer.id || jobs[i].dispatched { continue }
+        let body = "{\"id\":${jstr(jobs[i].id.clone())},\"name\":${jstr(jobs[i].name.clone())},\"magnet\":${jstr(jobs[i].magnet.clone())},\"source\":${jstr(jobs[i].source.clone())}}"
+        match peer_http_json("POST".clone(), "${peer.url}/peer/v1/downloads", local_id.clone(), peer.secret.clone(), body, 8000u64) {
+            .Ok((code, _)) => if code >= 200u16 && code < 300u16 {
+                jobs[i].dispatched = true
+                jobs[i].status = PEER_STATUS_QUEUED
+                changed = true
+            },
+            .Err(_) => (),
+        }
+    }
+    // Poll remote queue.
+    match peer_http_json("GET".clone(), "${peer.url}/peer/v1/downloads", local_id, peer.secret.clone(), "".clone(), 8000u64) {
+        .Ok((code, text)) => if code >= 200u16 && code < 300u16 {
+            if (try std.json.decode<PeerDownloadsDTO>(text.clone())) is .Ok(dto) {
+                for i in 0..jobs.len() {
+                    if jobs[i].machine_id != peer.id { continue }
+                    for r in dto.downloads.clone() {
+                        if r.id != jobs[i].id { continue }
+                        if jobs[i].status != r.status || jobs[i].total_bytes != r.total_bytes
+                            || jobs[i].done_bytes != r.done_bytes || jobs[i].speed != r.speed
+                            || jobs[i].peers != r.peers || jobs[i].eta != r.eta
+                            || jobs[i].error != r.error {
+                            changed = true
+                        }
+                        jobs[i].status = r.status
+                        jobs[i].total_bytes = r.total_bytes
+                        jobs[i].done_bytes = r.done_bytes
+                        jobs[i].speed = r.speed
+                        jobs[i].peers = r.peers
+                        jobs[i].eta = r.eta
+                        jobs[i].error = r.error.clone()
+                        if r.status == PEER_STATUS_DONE { jobs[i].status = PEER_STATUS_DONE }
+                        break
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+    if changed { peer_save_remote_downloads(jobs) }
+    changed
+}
+
+fn peer_process_download_controls() needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys } {
+    let path = peer_remote_download_controls_path()
+    if peer_read_opt(path.clone()) is .None { return }
+    let text = match peer_read_opt(path.clone()) { .Some(t) => t, .None => "".clone() }
+    peer_remove_file(path)
+    let jobs = peer_load_remote_downloads()
+    let changed = false
+    let retry = ""
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 3u64 { continue }
+        let mid = f[0u64].trim().clone()
+        let id = f[1u64].trim().clone()
+        let op = f[2u64].trim().clone()
+        let p = match peer_by_id(mid.clone()) { .Some(v) => v, .None => continue }
+        if p.url.is_empty() { continue }
+        let local_id = peer_local_id()
+        let ok = false
+        match peer_http_json("POST".clone(), "${p.url}/peer/v1/downloads/${id}/${op}", local_id, p.secret.clone(), "{}".clone(), 6000u64) {
+            .Ok((code, _)) => if code >= 200u16 && code < 300u16 {
+                ok = true
+                for i in 0..jobs.len() {
+                    if jobs[i].machine_id == mid && jobs[i].id == id {
+                        if op == "pause" { jobs[i].status = PEER_STATUS_PAUSED }
+                        else if op == "resume" { jobs[i].status = PEER_STATUS_DOWNLOADING }
+                        else { jobs[i].status = PEER_STATUS_REMOVED }
+                        changed = true
+                    }
+                }
+            },
+            .Err(_) => (),
+        }
+        if !ok {
+            retry.push("${mid}\t${id}\t${op}\n")
+        }
+    }
+    if !retry.is_empty() {
+        let newer = match peer_read_opt(path.clone()) { .Some(t) => t, .None => "".clone() }
+        let _ = peer_write_text(path, "${retry}${newer}".clone())
+    }
+    if changed { let _ = peer_save_remote_downloads(jobs) }
+}
+
+pub fn peer_sync_ago(ts: u64, now: u64) -> str {
+    if ts == 0u64 { return "never".clone() }
+    let d = if now > ts { now - ts } else { 0u64 }
+    if d < 10u64 { return "just now".clone() }
+    if d < 60u64 { return "${d}s ago".clone() }
+    if d < 3600u64 { return "${d / 60u64}m ago".clone() }
+    if d < 86400u64 { return "${d / 3600u64}h ago".clone() }
+    "${d / 86400u64}d ago".clone()
+}
+
+pub fn peer_online_count(peers: Vec<PeerInfo>) -> u64 {
+    let n = 0u64
+    for p in peers {
+        if p.online { n += 1u64 }
+    }
+    n
+}
+
+pub fn peer_filter_machine(items: Vec<LocalItem>, machine: str) -> Vec<LocalItem> {
+    if machine.is_empty() { return items.clone() }
+    let out: Vec<LocalItem> = []
+    for it in items {
+        if machine == "__local" {
+            if !it.remote { out.push(it.clone()) }
+        } else if it.remote && it.peer_id == machine {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+// ---------------- sync store and domain snapshots ----------------
+
+fn peer_sync_load_records() -> Vec<PeerSyncRec> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<PeerSyncRec> = []
+    let text = match peer_read_opt(peer_sync_records_path()) { .Some(t) => t, .None => return out }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 6u64 { continue }
+        let r = PeerSyncRec {}
+        r.key = f[0u64].clone()
+        r.value = peer_hex_decode_str(f[1u64].clone())
+        r.updated_at = parse_u64_loose(f[2u64].clone())
+        r.origin = f[3u64].clone()
+        r.rev = parse_u64_loose(f[4u64].clone())
+        r.tombstone = f[5u64].trim() == "1"
+        out.push(r.clone())
+    }
+    out
+}
+
+fn peer_sync_save_records(recs: Vec<PeerSyncRec>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    peer_data_dir_ensure()
+    let text = ""
+    for r in recs {
+        text.push("${peer_clean(r.key.clone())}\t${peer_hex_encode_str(r.value.clone())}\t${r.updated_at}\t${peer_clean(r.origin.clone())}\t${r.rev}\t${if r.tombstone { "1" } else { "0" }}\n")
+    }
+    peer_write_text(peer_sync_records_path(), text)
+}
+
+fn peer_sync_find(recs: Vec<PeerSyncRec>, key: str) -> Option<u64> {
+    for i in 0..recs.len() {
+        if recs[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn peer_sync_max_rev(recs: Vec<PeerSyncRec>) -> u64 {
+    let mx = 0u64
+    for r in recs { if r.rev > mx { mx = r.rev } }
+    mx
+}
+
+fn peer_sync_set_local(recs: Vec<PeerSyncRec>, key: str, value: str, origin: str, now_ms: u64) -> (Vec<PeerSyncRec>, bool) {
+    let out = recs.clone()
+    let existing = peer_sync_find(out.clone(), key.clone())
+    if existing is .Some(idx) {
+        if out[idx].value == value && !out[idx].tombstone { return (out, false) }
+        let nr = out[idx].clone()
+        nr.value = value.clone()
+        nr.updated_at = now_ms
+        nr.origin = origin.clone()
+        nr.rev = peer_sync_max_rev(out.clone()) + 1u64
+        nr.tombstone = false
+        out[idx] = nr
+    } else {
+        if value.is_empty() { return (out, false) }
+        if out.len() >= 4096u64 { return (out, false) }
+        out.push(PeerSyncRec { key: key.clone(), value: value.clone(), updated_at: now_ms, origin: origin.clone(), rev: peer_sync_max_rev(out.clone()) + 1u64, tombstone: false })
+    }
+    (out, true)
+}
+
+fn peer_sync_merge_remote(recs: Vec<PeerSyncRec>, key: str, value: str, updated_at: u64, origin: str, tombstone: bool) -> (Vec<PeerSyncRec>, bool) {
+    let out = recs.clone()
+    if key.is_empty() || key.starts_with("secret:") { return (out, false) }
+    let existing = peer_sync_find(out.clone(), key.clone())
+    if existing is .Some(ei) {
+        if out[ei].value == value && out[ei].tombstone == tombstone && out[ei].updated_at == updated_at && out[ei].origin == origin {
+            return (out, false)
+        }
+    }
+    let take = match existing {
+        .Some(idx) => {
+            if updated_at > out[idx].updated_at { true }
+            else if updated_at == out[idx].updated_at && origin > out[idx].origin { true }
+            else { false }
+        }
+        .None => true,
+    }
+    if !take { return (out, false) }
+    let idx = match existing {
+        .Some(i) => i,
+        .None => {
+            if out.len() >= 4096u64 { return (out, false) }
+            out.push(PeerSyncRec {})
+            out.len() - 1u64
+        },
+    }
+    let nr = PeerSyncRec {}
+    nr.key = key.clone()
+    nr.value = value.clone()
+    nr.updated_at = updated_at
+    nr.origin = origin.clone()
+    nr.rev = peer_sync_max_rev(out.clone()) + 1u64
+    nr.tombstone = tombstone
+    out[idx] = nr
+    (out, true)
+}
+
+fn peer_state_file_parse(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 5u64 || f[0u64].len() != 32u64 { continue }
+        let val = "${f[1u64]}|${f[2u64]}|${f[3u64]}|${f[4u64]}"
+        out.push((f[0u64].clone(), val))
+    }
+    out
+}
+
+pub fn peer_read_local_state_rows() -> Vec<(str, u64, bool, bool, u64)> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<(str, u64, bool, bool, u64)> = []
+    let text = match peer_read_opt(local_state_tsv_path()) { .Some(t) => t, .None => return out }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 5u64 || f[0u64].len() != 32u64 { continue }
+        out.push((f[0u64].clone(), parse_u64_loose(f[1u64].clone()), local_parse_bool(f[2u64].clone()), local_parse_bool(f[3u64].clone()), parse_u64_loose(f[4u64].clone())))
+    }
+    out
+}
+
+struct PeerBaseline {
+    key: str = "",
+    value: str = "",
+}
+
+pub fn peer_baseline_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-local-baseline.tsv" }
+
+fn peer_baseline_load() -> Vec<PeerBaseline> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<PeerBaseline> = []
+    let text = match peer_read_opt(peer_baseline_path()) { .Some(t) => t, .None => return out }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 2u64 { continue }
+        out.push(PeerBaseline { key: f[0u64].clone(), value: peer_hex_decode_str(f[1u64].clone()) })
+    }
+    out
+}
+
+fn peer_baseline_index(items: Vec<PeerBaseline>, key: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn peer_baseline_get(items: Vec<PeerBaseline>, key: str) -> Option<str> {
+    match peer_baseline_index(items, key) {
+        .Some(i) => .Some(items[i].value.clone()),
+        .None => .None,
+    }
+}
+
+fn peer_baseline_put(items: Vec<PeerBaseline>, key: str, value: str) -> (Vec<PeerBaseline>, bool) {
+    let out = items.clone()
+    match peer_baseline_index(out.clone(), key.clone()) {
+        .Some(i) => {
+            if out[i].value == value { return (out, false) }
+            out[i] = PeerBaseline { key: key.clone(), value: value.clone() }
+            (out, true)
+        }
+        .None => {
+            out.push(PeerBaseline { key: key.clone(), value: value.clone() })
+            (out, true)
+        }
+    }
+}
+
+fn peer_baseline_save(items: Vec<PeerBaseline>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let text = ""
+    for b in items {
+        text.push("${peer_clean(b.key.clone())}\t${peer_hex_encode_str(b.value.clone())}\n")
+    }
+    peer_write_text(peer_baseline_path(), text)
+}
+
+fn peer_write_if_changed(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let cur = match peer_read_opt(path.clone()) { .Some(t) => t, .None => "".clone() }
+    if cur == text { return false }
+    peer_write_text(path, text)
+}
+
+priv fn peer_state_file_upsert(id: str, pos: u64, played: bool, fav: bool, lastp: u64) needs { std.sys.Env, std.sys.Fs } {
+    let path = local_state_tsv_path()
+    let old = match peer_read_opt(path.clone()) { .Some(t) => t, .None => "".clone() }
+    let out = ""
+    let found = false
+    for line in old.lines() {
+        let f = line.split("\t")
+        if f.len() < 1u64 { continue }
+        if f[0u64] == id {
+            out.push("${id}\t${pos}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${lastp}\n")
+            found = true
+        } else if !line.trim().is_empty() {
+            out.push("${line}\n")
+        }
+    }
+    if !found {
+        out.push("${id}\t${pos}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${lastp}\n")
+    }
+    let _ = peer_write_text(path, out)
+}
+
+fn peer_sync_rec_value(recs: Vec<PeerSyncRec>, key: str) -> str {
+    match peer_sync_find(recs, key) {
+        .Some(i) => recs[i].value.clone(),
+        .None => "".clone(),
+    }
+}
+
+fn peer_is_collection_key(key: str) -> bool {
+    key == "stream:watchlist" || key == "stream:playlist" || key == "stream:watched"
+        || key == "stream:recent" || key == "stream:not_interested"
+}
+
+fn peer_tomb_key(coll: str, elem_key: str) -> str {
+    "tomb:${coll}:${cache_hash_hex("${coll}|${elem_key}")}".clone()
+}
+
+fn peer_tomb_dead(recs: Vec<PeerSyncRec>, coll: str, elem_key: str) -> bool {
+    peer_sync_rec_value(recs, peer_tomb_key(coll, elem_key)) == "1"
+}
+
+fn peer_tomb_set(recs: Vec<PeerSyncRec>, coll: str, elem_key: str, value: str, origin: str, now_ms: u64) -> (Vec<PeerSyncRec>, bool) {
+    let tk = peer_tomb_key(coll.clone(), elem_key)
+    let cur = peer_sync_rec_value(recs.clone(), tk.clone())
+    if value == "0" && cur.is_empty() { return (recs.clone(), false) }
+    if cur == value { return (recs.clone(), false) }
+    peer_sync_set_local(recs, tk, value, origin, now_ms)
+}
+
+fn peer_media_key(m: StreamMedia) -> str {
+    let kind = if m.media_type.is_empty() { "movie".clone() } else { m.media_type.clone() }
+    if m.id != 0u64 { return "${kind}:${m.id}".clone() }
+    let t = if !m.title.is_empty() { m.title.clone() } else { m.name.clone() }
+    "${kind}:t:${search_norm_text(t)}:${media_year(m)}".clone()
+}
+
+fn peer_media_sort(items: Vec<StreamMedia>) -> Vec<StreamMedia> {
+    let out: Vec<StreamMedia> = []
+    for m in items {
+        let k = peer_media_key(m.clone())
+        let next: Vec<StreamMedia> = []
+        let placed = false
+        for x in out {
+            if !placed && k < peer_media_key(x.clone()) {
+                next.push(m.clone())
+                placed = true
+            }
+            next.push(x.clone())
+        }
+        if !placed { next.push(m.clone()) }
+        out = next
+    }
+    out
+}
+
+fn peer_str_sort(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in items {
+        let next: Vec<str> = []
+        let placed = false
+        for x in out {
+            if !placed && m < x { next.push(m.clone()); placed = true }
+            next.push(x.clone())
+        }
+        if !placed { next.push(m.clone()) }
+        out = next
+    }
+    out
+}
+
+fn peer_ni_sort(items: Vec<NotInterestedMovie>) -> Vec<NotInterestedMovie> {
+    let out: Vec<NotInterestedMovie> = []
+    for m in items {
+        let k = peer_ni_key(m.clone())
+        let next: Vec<NotInterestedMovie> = []
+        let placed = false
+        for x in out {
+            if !placed && k < peer_ni_key(x.clone()) {
+                next.push(m.clone())
+                placed = true
+            }
+            next.push(x.clone())
+        }
+        if !placed { next.push(m.clone()) }
+        out = next
+    }
+    out
+}
+fn peer_media_union(a: Vec<StreamMedia>, b: Vec<StreamMedia>, recs: Vec<PeerSyncRec>, coll: str) -> Vec<StreamMedia> {
+    let out: Vec<StreamMedia> = []
+    let keys: Vec<str> = []
+    for m in a {
+        let k = peer_media_key(m.clone())
+        if peer_tomb_dead(recs.clone(), coll.clone(), k.clone()) { continue }
+        if keys.contains(k.clone()) { continue }
+        keys.push(k)
+        out.push(m.clone())
+    }
+    for m in b {
+        let k = peer_media_key(m.clone())
+        if keys.contains(k.clone()) { continue }
+        if peer_tomb_dead(recs.clone(), coll.clone(), k.clone()) { continue }
+        keys.push(k)
+        out.push(m.clone())
+    }
+    peer_media_sort(out)
+}
+
+fn peer_media_decode(val: str) -> Vec<StreamMedia> {
+    if val.trim().is_empty() { return [] }
+    match (try std.json.decode<Vec<StreamMedia>>(val)) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+fn peer_media_filter_dead(items: Vec<StreamMedia>, recs: Vec<PeerSyncRec>, coll: str) -> Vec<StreamMedia> {
+    peer_media_union(items, [], recs, coll)
+}
+
+fn peer_snapshot_media_coll(recs_in: Vec<PeerSyncRec>, baseline_in: Vec<PeerBaseline>, coll: str, items: Vec<StreamMedia>, origin: str, now_ms: u64) -> (Vec<PeerSyncRec>, Vec<PeerBaseline>, bool) {
+    let recs = recs_in.clone()
+    let changed = false
+    let has_record = peer_sync_find(recs.clone(), coll.clone()) is .Some(_)
+    let record_val = peer_sync_rec_value(recs.clone(), coll.clone())
+    let record_items = peer_media_decode(record_val)
+    let cur_val = std.json.encode<Vec<StreamMedia>>(peer_media_sort(items.clone()))
+    let base_items = match peer_baseline_get(baseline_in.clone(), coll.clone()) {
+        .Some(b) => peer_media_decode(b),
+        .None => [],
+    }
+    let base_val = std.json.encode<Vec<StreamMedia>>(peer_media_sort(base_items.clone()))
+    let local_changed = !has_record || cur_val != base_val
+    if local_changed {
+        let base_keys: Vec<str> = []
+        for b in base_items.clone() { base_keys.push(peer_media_key(b)) }
+        let cur_keys: Vec<str> = []
+        for c in items.clone() { cur_keys.push(peer_media_key(c)) }
+        for b in base_items.clone() {
+            let k = peer_media_key(b)
+            if !cur_keys.contains(k.clone()) {
+                let (r2, ch) = peer_tomb_set(recs.clone(), coll.clone(), k, "1".clone(), origin.clone(), now_ms)
+                recs = r2
+                if ch { changed = true }
+            }
+        }
+        for c in items.clone() {
+            let k = peer_media_key(c)
+            if !base_keys.contains(k.clone()) {
+                let (r2, ch) = peer_tomb_set(recs.clone(), coll.clone(), k, "0".clone(), origin.clone(), now_ms)
+                recs = r2
+                if ch { changed = true }
+            }
+        }
+        let merged = peer_media_union(items.clone(), record_items, recs.clone(), coll.clone())
+        let merged_val = std.json.encode<Vec<StreamMedia>>(merged)
+        let (r3, ch2) = peer_sync_set_local(recs.clone(), coll.clone(), merged_val, origin.clone(), now_ms)
+        recs = r3
+        if ch2 { changed = true }
+    }
+    let (b2, _bch) = peer_baseline_put(baseline_in, coll, cur_val)
+    (recs, b2, changed)
+}
+
+fn peer_str_key(s: str) -> str { s.trim().clone() }
+
+fn peer_str_union(a: Vec<str>, b: Vec<str>, recs: Vec<PeerSyncRec>, coll: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in a {
+        let k = peer_str_key(s.clone())
+        if k.is_empty() { continue }
+        if out.contains(k.clone()) { continue }
+        if peer_tomb_dead(recs.clone(), coll.clone(), k.clone()) { continue }
+        out.push(k)
+    }
+    for s in b {
+        let k = peer_str_key(s.clone())
+        if k.is_empty() { continue }
+        if out.contains(k.clone()) { continue }
+        if peer_tomb_dead(recs.clone(), coll.clone(), k.clone()) { continue }
+        out.push(k)
+    }
+    peer_str_sort(out)
+}
+
+fn peer_str_decode(val: str) -> Vec<str> {
+    if val.trim().is_empty() { return [] }
+    match (try std.json.decode<Vec<str>>(val)) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+fn peer_str_filter_dead(items: Vec<str>, recs: Vec<PeerSyncRec>, coll: str) -> Vec<str> {
+    peer_str_union(items, [], recs, coll)
+}
+
+fn peer_snapshot_str_coll(recs_in: Vec<PeerSyncRec>, baseline_in: Vec<PeerBaseline>, coll: str, items: Vec<str>, origin: str, now_ms: u64) -> (Vec<PeerSyncRec>, Vec<PeerBaseline>, bool) {
+    let recs = recs_in.clone()
+    let changed = false
+    let has_record = peer_sync_find(recs.clone(), coll.clone()) is .Some(_)
+    let record_val = peer_sync_rec_value(recs.clone(), coll.clone())
+    let record_items = peer_str_decode(record_val)
+    let cur_clean: Vec<str> = []
+    for s in items.clone() { let k = peer_str_key(s); if !k.is_empty() { cur_clean.push(k) } }
+    let cur_clean_sorted = peer_str_sort(cur_clean.clone())
+    let cur_val = std.json.encode<Vec<str>>(cur_clean_sorted.clone())
+    let base_items = match peer_baseline_get(baseline_in.clone(), coll.clone()) {
+        .Some(b) => peer_str_decode(b),
+        .None => [],
+    }
+    let base_val = std.json.encode<Vec<str>>(peer_str_sort(base_items.clone()))
+    let local_changed = !has_record || cur_val != base_val
+    if local_changed {
+        for b in base_items.clone() {
+            let k = peer_str_key(b)
+            if !cur_clean.contains(k.clone()) {
+                let (r2, ch) = peer_tomb_set(recs.clone(), coll.clone(), k, "1".clone(), origin.clone(), now_ms)
+                recs = r2
+                if ch { changed = true }
+            }
+        }
+        for c in cur_clean.clone() {
+            if !base_items.contains(c.clone()) {
+                let (r2, ch) = peer_tomb_set(recs.clone(), coll.clone(), c.clone(), "0".clone(), origin.clone(), now_ms)
+                recs = r2
+                if ch { changed = true }
+            }
+        }
+        let merged = peer_str_union(cur_clean_sorted.clone(), record_items, recs.clone(), coll.clone())
+        let merged_val = std.json.encode<Vec<str>>(merged)
+        let (r3, ch2) = peer_sync_set_local(recs.clone(), coll.clone(), merged_val, origin.clone(), now_ms)
+        recs = r3
+        if ch2 { changed = true }
+    }
+    let (b2, _bch) = peer_baseline_put(baseline_in, coll, cur_val)
+    (recs, b2, changed)
+}
+
+fn peer_ni_key(n: NotInterestedMovie) -> str {
+    let kind = if n.media_type.is_empty() { "movie".clone() } else { n.media_type.clone() }
+    if n.id != 0u64 { return "${kind}:${n.id}".clone() }
+    "${kind}:t:${search_norm_text(n.title.clone())}:${n.year}".clone()
+}
+
+fn peer_ni_union(a: Vec<NotInterestedMovie>, b: Vec<NotInterestedMovie>, recs: Vec<PeerSyncRec>, coll: str) -> Vec<NotInterestedMovie> {
+    let out: Vec<NotInterestedMovie> = []
+    let keys: Vec<str> = []
+    for m in a {
+        let k = peer_ni_key(m.clone())
+        if peer_tomb_dead(recs.clone(), coll.clone(), k.clone()) { continue }
+        if keys.contains(k.clone()) { continue }
+        keys.push(k)
+        out.push(m.clone())
+    }
+    for m in b {
+        let k = peer_ni_key(m.clone())
+        if keys.contains(k.clone()) { continue }
+        if peer_tomb_dead(recs.clone(), coll.clone(), k.clone()) { continue }
+        keys.push(k)
+        out.push(m.clone())
+    }
+    peer_ni_sort(out)
+}
+
+fn peer_ni_decode(val: str) -> Vec<NotInterestedMovie> {
+    if val.trim().is_empty() { return [] }
+    match (try std.json.decode<Vec<NotInterestedMovie>>(val)) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+fn peer_ni_filter_dead(items: Vec<NotInterestedMovie>, recs: Vec<PeerSyncRec>, coll: str) -> Vec<NotInterestedMovie> {
+    peer_ni_union(items, [], recs, coll)
+}
+
+fn peer_snapshot_ni_coll(recs_in: Vec<PeerSyncRec>, baseline_in: Vec<PeerBaseline>, coll: str, items: Vec<NotInterestedMovie>, origin: str, now_ms: u64) -> (Vec<PeerSyncRec>, Vec<PeerBaseline>, bool) {
+    let recs = recs_in.clone()
+    let changed = false
+    let has_record = peer_sync_find(recs.clone(), coll.clone()) is .Some(_)
+    let record_val = peer_sync_rec_value(recs.clone(), coll.clone())
+    let record_items = peer_ni_decode(record_val)
+    let cur_val = std.json.encode<Vec<NotInterestedMovie>>(peer_ni_sort(items.clone()))
+    let base_items = match peer_baseline_get(baseline_in.clone(), coll.clone()) {
+        .Some(b) => peer_ni_decode(b),
+        .None => [],
+    }
+    let base_val = std.json.encode<Vec<NotInterestedMovie>>(peer_ni_sort(base_items.clone()))
+    let local_changed = !has_record || cur_val != base_val
+    if local_changed {
+        let base_keys: Vec<str> = []
+        for b in base_items.clone() { base_keys.push(peer_ni_key(b)) }
+        let cur_keys: Vec<str> = []
+        for c in items.clone() { cur_keys.push(peer_ni_key(c)) }
+        for b in base_items.clone() {
+            let k = peer_ni_key(b)
+            if !cur_keys.contains(k.clone()) {
+                let (r2, ch) = peer_tomb_set(recs.clone(), coll.clone(), k, "1".clone(), origin.clone(), now_ms)
+                recs = r2
+                if ch { changed = true }
+            }
+        }
+        for c in items.clone() {
+            let k = peer_ni_key(c)
+            if !base_keys.contains(k.clone()) {
+                let (r2, ch) = peer_tomb_set(recs.clone(), coll.clone(), k, "0".clone(), origin.clone(), now_ms)
+                recs = r2
+                if ch { changed = true }
+            }
+        }
+        let merged = peer_ni_union(items.clone(), record_items, recs.clone(), coll.clone())
+        let merged_val = std.json.encode<Vec<NotInterestedMovie>>(merged)
+        let (r3, ch2) = peer_sync_set_local(recs.clone(), coll.clone(), merged_val, origin.clone(), now_ms)
+        recs = r3
+        if ch2 { changed = true }
+    }
+    let (b2, _bch) = peer_baseline_put(baseline_in, coll, cur_val)
+    (recs, b2, changed)
+}
+fn peer_snapshot_scalar(recs: Vec<PeerSyncRec>, baseline: Vec<PeerBaseline>, key: str, value: str, origin: str, now_ms: u64) -> (Vec<PeerSyncRec>, Vec<PeerBaseline>, bool) {
+    let out = recs.clone()
+    let existing = peer_sync_find(out.clone(), key.clone())
+    let base = peer_baseline_get(baseline.clone(), key.clone())
+    let local_changed = match base {
+        .Some(b) => b != value,
+        .None => existing is .None,
+    }
+    let rec_changed = false
+    if local_changed || existing is .None {
+        let (r2, ch) = peer_sync_set_local(out.clone(), key.clone(), value.clone(), origin.clone(), now_ms)
+        out = r2
+        if ch { rec_changed = true }
+    }
+    let (b2, _bch) = peer_baseline_put(baseline, key, value)
+    (out, b2, rec_changed)
+}
+
+fn peer_sync_snapshot_local(recs: Vec<PeerSyncRec>, origin: str, now_ms: u64) -> (Vec<PeerSyncRec>, bool) needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let out = recs.clone()
+    let changed = false
+    let baseline = peer_baseline_load()
+    // Per-item state records (progress / played / favorite).
+    if peer_read_opt(local_state_tsv_path()) is .Some(st) {
+        for (id, val) in peer_state_file_parse(st) {
+            let (r2, b2, ch) = peer_snapshot_scalar(out.clone(), baseline.clone(), "state:${id}", val, origin.clone(), now_ms)
+            out = r2
+            baseline = b2
+            if ch { changed = true }
+        }
+    }
+    // Stream user data and synced app settings.
+    let sd = load_stream_data()
+    let cfg = load_config()
+    let (r_wl, b_wl, ch_wl) = peer_snapshot_media_coll(out.clone(), baseline.clone(), "stream:watchlist".clone(), sd.watchlist.clone(), origin.clone(), now_ms)
+    out = r_wl
+    baseline = b_wl
+    if ch_wl { changed = true }
+    let (r_pl, b_pl, ch_pl) = peer_snapshot_media_coll(out.clone(), baseline.clone(), "stream:playlist".clone(), sd.playlist.clone(), origin.clone(), now_ms)
+    out = r_pl
+    baseline = b_pl
+    if ch_pl { changed = true }
+    let (r_wa, b_wa, ch_wa) = peer_snapshot_str_coll(out.clone(), baseline.clone(), "stream:watched".clone(), sd.watched.clone(), origin.clone(), now_ms)
+    out = r_wa
+    baseline = b_wa
+    if ch_wa { changed = true }
+    let (r_re, b_re, ch_re) = peer_snapshot_str_coll(out.clone(), baseline.clone(), "stream:recent".clone(), sd.recent_searches.clone(), origin.clone(), now_ms)
+    out = r_re
+    baseline = b_re
+    if ch_re { changed = true }
+    let (r_ni, b_ni, ch_ni) = peer_snapshot_ni_coll(out.clone(), baseline.clone(), "stream:not_interested".clone(), sd.not_interested_movies.clone(), origin.clone(), now_ms)
+    out = r_ni
+    baseline = b_ni
+    if ch_ni { changed = true }
+    let entries: Vec<(str, str)> = [
+        ("stream:history".clone(), std.json.encode<Vec<StreamHistory>>(sd.history.clone())),
+        ("stream:prefs".clone(), "${sd.lang}|${sd.source}".clone()),
+        ("setting:trackers".clone(), std.json.encode<Vec<str>>(cfg.trackers.clone())),
+        ("setting:indexers".clone(), std.json.encode<Vec<IndexerCfg>>(cfg.indexers.clone())),
+        ("setting:close_to_tray".clone(), if cfg.close_to_tray { "1".clone() } else { "0".clone() }),
+        ("setting:sequential_download".clone(), if cfg.sequential_download { "1".clone() } else { "0".clone() }),
+        ("setting:ai_provider".clone(), cfg.ai_provider.clone()),
+        ("setting:ai_model".clone(), cfg.ai_model.clone()),
+        ("setting:ai_hermes_provider".clone(), cfg.ai_hermes_provider.clone()),
+        ("setting:ai_daily_suggestions".clone(), if cfg.ai_daily_suggestions { "1".clone() } else { "0".clone() }),
+    ]
+    for (key, val) in entries {
+        let (r2, b2, ch) = peer_snapshot_scalar(out.clone(), baseline.clone(), key, val, origin.clone(), now_ms)
+        out = r2
+        baseline = b2
+        if ch { changed = true }
+    }
+    // Saved searches / aliases / AI chat / Jellyfin user data and display prefs.
+    let files: Vec<(str, str)> = [
+        ("search:saved".clone(), search_saved_path()),
+        ("search:aliases".clone(), search_aliases_path()),
+        ("search:history".clone(), search_history_path()),
+        ("ai:chat".clone(), ai_chat_path()),
+        ("ai:suggestions".clone(), ai_suggestions_path()),
+        ("ai:collections".clone(), ai_collections_path()),
+        ("serve:display_prefs".clone(), "${data_dir()}\\serve-display-prefs.tsv".clone()),
+        ("serve:watchlists".clone(), "${data_dir()}\\serve-watchlists.tsv".clone()),
+        ("serve:watchlist_items".clone(), "${data_dir()}\\serve-watchlist-items.tsv".clone()),
+        ("serve:collections".clone(), "${data_dir()}\\serve-collections.tsv".clone()),
+    ]
+    for (key, path) in files {
+        let txt = match peer_read_opt(path) { .Some(t) => t, .None => "".clone() }
+        let (r2, b2, ch) = peer_snapshot_scalar(out.clone(), baseline.clone(), key, txt, origin.clone(), now_ms)
+        out = r2
+        baseline = b2
+        if ch { changed = true }
+    }
+    // Watch history is append-only; union local + record content.
+    let wh_local = match peer_read_opt(watch_history_path()) { .Some(t) => t, .None => "".clone() }
+    if !wh_local.trim().is_empty() {
+        let existing = peer_sync_find(out.clone(), "watch:history".clone())
+        let old = if existing is .Some(i) { out[i].value.clone() } else { "".clone() }
+        let merged = peer_union_lines(old.clone(), wh_local.clone())
+        if merged != old {
+            let (r2, ch) = peer_sync_set_local(out.clone(), "watch:history", merged, origin.clone(), now_ms)
+            out = r2
+            if ch { changed = true }
+        }
+    }
+    let _ = peer_baseline_save(baseline);
+    (out, changed)
+}
+
+fn peer_union_lines(a: str, b: str) -> str {
+    let out = ""
+    for line in a.lines() {
+        let t = line.trim().clone()
+        if t.is_empty() { continue }
+        if !out.contains("${t}\n") { out.push("${t}\n") }
+    }
+    for line in b.lines() {
+        let t = line.trim().clone()
+        if t.is_empty() { continue }
+        if !out.contains("${t}\n") { out.push("${t}\n") }
+    }
+    out
+}
+
+fn peer_sync_apply_local(recs: Vec<PeerSyncRec>, origin: str, now: u64) needs { std.sys.Env, std.sys.Fs, SecretSys, ServeSys } {
+    // Apply remote records to local state/files. The local baseline records
+    // what was last applied so incoming changes are not misread as local edits.
+    let state_cmds = ""
+    let local_states = peer_read_local_state_rows()
+    let stream_local = load_stream_data()
+    let sd = stream_local.clone()
+    let stream_dirty = false
+    let cfg = load_config()
+    let cfg_new = cfg.clone()
+    let cfg_dirty = false
+    let baseline = peer_baseline_load()
+    for r in recs.clone() {
+        let key = r.key.clone()
+        if r.tombstone { continue }
+        if r.origin == origin && !peer_is_collection_key(key.clone()) { continue }
+        let val = r.value.clone()
+        let handled = true
+        if key.starts_with("state:") {
+            let id = key[6u64..key.len()].clone()
+            let f = val.split("|")
+            if f.len() >= 4u64 {
+                let pos = parse_u64_loose(f[0u64].clone())
+                let played = local_parse_bool(f[1u64].clone())
+                let fav = local_parse_bool(f[2u64].clone())
+                let lastp = parse_u64_loose(f[3u64].clone())
+                let cur = peer_state_cur(local_states.clone(), id.clone())
+                let same = match cur {
+                    .Some((p, pl, fv, lp)) => p == pos && pl == played && fv == fav && lp == lastp,
+                    .None => false,
+                }
+                if !same {
+                    state_cmds.push("state\t${id}\t${pos}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${lastp}\n")
+                    peer_state_file_upsert(id.clone(), pos, played, fav, lastp)
+                }
+            }
+        } else if key == "stream:watchlist" {
+            let rec_items = peer_media_decode(val.clone())
+            let merged = peer_media_union(sd.watchlist.clone(), rec_items, recs.clone(), key.clone())
+            let merged_val = std.json.encode<Vec<StreamMedia>>(merged.clone())
+            if merged_val != std.json.encode<Vec<StreamMedia>>(sd.watchlist.clone()) {
+                sd.watchlist = merged
+                stream_dirty = true
+            }
+        } else if key == "stream:playlist" {
+            let rec_items = peer_media_decode(val.clone())
+            let merged = peer_media_union(sd.playlist.clone(), rec_items, recs.clone(), key.clone())
+            let merged_val = std.json.encode<Vec<StreamMedia>>(merged.clone())
+            if merged_val != std.json.encode<Vec<StreamMedia>>(sd.playlist.clone()) {
+                sd.playlist = merged
+                stream_dirty = true
+            }
+        } else if key == "stream:watched" {
+            let rec_items = peer_str_decode(val.clone())
+            let merged = peer_str_union(sd.watched.clone(), rec_items, recs.clone(), key.clone())
+            let merged_val = std.json.encode<Vec<str>>(merged.clone())
+            if merged_val != std.json.encode<Vec<str>>(sd.watched.clone()) {
+                sd.watched = merged
+                stream_dirty = true
+            }
+        } else if key == "stream:recent" {
+            let rec_items = peer_str_decode(val.clone())
+            let merged = peer_str_union(sd.recent_searches.clone(), rec_items, recs.clone(), key.clone())
+            let merged_val = std.json.encode<Vec<str>>(merged.clone())
+            if merged_val != std.json.encode<Vec<str>>(sd.recent_searches.clone()) {
+                sd.recent_searches = merged
+                stream_dirty = true
+            }
+        } else if key == "stream:history" {
+            if val != std.json.encode<Vec<StreamHistory>>(sd.history.clone()) {
+                match (try std.json.decode<Vec<StreamHistory>>(val.clone())) { .Ok(v) => { sd.history = v; stream_dirty = true }, .Err(_) => () }
+            }
+        } else if key == "stream:not_interested" {
+            let rec_items = peer_ni_decode(val.clone())
+            let merged = peer_ni_union(sd.not_interested_movies.clone(), rec_items, recs.clone(), key.clone())
+            let merged_val = std.json.encode<Vec<NotInterestedMovie>>(merged.clone())
+            if merged_val != std.json.encode<Vec<NotInterestedMovie>>(sd.not_interested_movies.clone()) {
+                sd.not_interested_movies = merged
+                stream_dirty = true
+            }
+        } else if key == "stream:prefs" {
+            let f = val.split("|")
+            if f.len() >= 2u64 {
+                if sd.lang != f[0u64] || sd.source != f[1u64] {
+                    sd.lang = f[0u64].clone()
+                    sd.source = f[1u64].clone()
+                    stream_dirty = true
+                }
+            }
+        } else if key == "setting:trackers" {
+            if val != std.json.encode<Vec<str>>(cfg.trackers.clone()) {
+                match (try std.json.decode<Vec<str>>(val.clone())) { .Ok(v) => { cfg_new.trackers = v; cfg_dirty = true }, .Err(_) => () }
+            }
+        } else if key == "setting:indexers" {
+            if val != std.json.encode<Vec<IndexerCfg>>(cfg.indexers.clone()) {
+                match (try std.json.decode<Vec<IndexerCfg>>(val.clone())) { .Ok(v) => { cfg_new.indexers = v; cfg_dirty = true }, .Err(_) => () }
+            }
+        } else if key == "setting:close_to_tray" {
+            let v = val == "1"
+            if cfg_new.close_to_tray != v { cfg_new.close_to_tray = v; cfg_dirty = true }
+        } else if key == "setting:sequential_download" {
+            let v = val == "1"
+            if cfg_new.sequential_download != v { cfg_new.sequential_download = v; cfg_dirty = true }
+        } else if key == "setting:ai_provider" {
+            if cfg_new.ai_provider != val { cfg_new.ai_provider = val.clone(); cfg_dirty = true }
+        } else if key == "setting:ai_model" {
+            if cfg_new.ai_model != val { cfg_new.ai_model = val.clone(); cfg_dirty = true }
+        } else if key == "setting:ai_hermes_provider" {
+            if cfg_new.ai_hermes_provider != val { cfg_new.ai_hermes_provider = val.clone(); cfg_dirty = true }
+        } else if key == "setting:ai_daily_suggestions" {
+            let v = val == "1"
+            if cfg_new.ai_daily_suggestions != v { cfg_new.ai_daily_suggestions = v; cfg_dirty = true }
+        } else if key == "search:saved" {
+            let _ = peer_write_if_changed(search_saved_path(), val.clone())
+        } else if key == "search:aliases" {
+            let _ = peer_write_if_changed(search_aliases_path(), val.clone())
+        } else if key == "search:history" {
+            let _ = peer_write_if_changed(search_history_path(), val.clone())
+        } else if key == "ai:chat" {
+            let _ = peer_write_if_changed(ai_chat_path(), val.clone())
+        } else if key == "ai:suggestions" {
+            let _ = peer_write_if_changed(ai_suggestions_path(), val.clone())
+        } else if key == "ai:collections" {
+            let _ = peer_write_if_changed(ai_collections_path(), val.clone())
+        } else if key == "serve:display_prefs" {
+            let _ = peer_write_if_changed("${data_dir()}\\serve-display-prefs.tsv".clone(), val.clone())
+        } else if key == "serve:watchlists" {
+            let _ = peer_write_if_changed("${data_dir()}\\serve-watchlists.tsv".clone(), val.clone())
+        } else if key == "serve:watchlist_items" {
+            let _ = peer_write_if_changed("${data_dir()}\\serve-watchlist-items.tsv".clone(), val.clone())
+        } else if key == "serve:collections" {
+            let _ = peer_write_if_changed("${data_dir()}\\serve-collections.tsv".clone(), val.clone())
+        } else if key == "watch:history" {
+            let cur = match peer_read_opt(watch_history_path()) { .Some(t) => t, .None => "".clone() }
+            let merged = peer_union_lines(cur.clone(), val.clone())
+            if merged != cur { let _ = peer_write_text(watch_history_path(), merged) }
+        } else {
+            handled = false
+        }
+        if handled {
+            let (b2, _bch) = peer_baseline_put(baseline.clone(), key.clone(), val.clone())
+            baseline = b2
+        }
+    }
+    let wl_f = peer_media_filter_dead(sd.watchlist.clone(), recs.clone(), "stream:watchlist".clone())
+    if std.json.encode<Vec<StreamMedia>>(wl_f.clone()) != std.json.encode<Vec<StreamMedia>>(sd.watchlist.clone()) { sd.watchlist = wl_f; stream_dirty = true }
+    let pl_f = peer_media_filter_dead(sd.playlist.clone(), recs.clone(), "stream:playlist".clone())
+    if std.json.encode<Vec<StreamMedia>>(pl_f.clone()) != std.json.encode<Vec<StreamMedia>>(sd.playlist.clone()) { sd.playlist = pl_f; stream_dirty = true }
+    let wa_f = peer_str_filter_dead(sd.watched.clone(), recs.clone(), "stream:watched".clone())
+    if std.json.encode<Vec<str>>(wa_f.clone()) != std.json.encode<Vec<str>>(sd.watched.clone()) { sd.watched = wa_f; stream_dirty = true }
+    let re_f = peer_str_filter_dead(sd.recent_searches.clone(), recs.clone(), "stream:recent".clone())
+    if std.json.encode<Vec<str>>(re_f.clone()) != std.json.encode<Vec<str>>(sd.recent_searches.clone()) { sd.recent_searches = re_f; stream_dirty = true }
+    let ni_f = peer_ni_filter_dead(sd.not_interested_movies.clone(), recs.clone(), "stream:not_interested".clone())
+    if std.json.encode<Vec<NotInterestedMovie>>(ni_f.clone()) != std.json.encode<Vec<NotInterestedMovie>>(sd.not_interested_movies.clone()) { sd.not_interested_movies = ni_f; stream_dirty = true }
+    if !state_cmds.is_empty() {
+        let path = serve_control_path()
+        let prev = match peer_read_opt(path.clone()) { .Some(t) => t, .None => "".clone() }
+        let _ = peer_write_text(path, "${prev}${state_cmds}".clone())
+    }
+    if stream_dirty {
+        sd.api_key = stream_local.api_key.clone()
+        sd.api_key_protected = stream_local.api_key_protected.clone()
+        sd.os_api_key = stream_local.os_api_key.clone()
+        sd.os_api_key_protected = stream_local.os_api_key_protected.clone()
+        let _ = save_stream_data(sd)
+    }
+    if cfg_dirty {
+        cfg_new.download_dir = cfg.download_dir.clone()
+        let _ = save_config(cfg_new)
+    }
+    let _ = peer_baseline_save(baseline);
+    let _ = origin; let _ = now;
+}
+fn peer_state_cur(rows: Vec<(str, u64, bool, bool, u64)>, id: str) -> Option<(u64, bool, bool, u64)> {
+    for r in rows {
+        if r.0 == id { return .Some((r.1, r.2, r.3, r.4)) }
+    }
+    .None
+}
+
+// ---------------- peer sync with one peer ----------------
+
+fn peer_status_update(p: PeerInfo) needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let _ = peer_save_peer(p);
+}
+
+fn peer_sync_with(peer: PeerInfo, local_id: str, recs_in: Vec<PeerSyncRec>, now_ms: u64, now_secs: u64) -> (Vec<PeerSyncRec>, PeerInfo) needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys, ServeSys, PeerSys } {
+    let recs = recs_in.clone()
+    let p = peer.clone()
+    let changed = false
+    // Pull remote records.
+    let curl = "${p.url}/peer/v1/sync?since=${p.cursor}"
+    match peer_http_json("GET".clone(), curl, local_id.clone(), p.secret.clone(), "".clone(), 10000u64) {
+        .Ok((code, text)) => if code >= 200u16 && code < 300u16 {
+            p.online = true
+            p.last_seen = now_secs
+            p.last_sync = now_secs
+            if (try std.json.decode<PeerSyncGetResp>(text.clone())) is .Ok(resp) {
+                for r in resp.records.clone() {
+                    let (r2, ch) = peer_sync_merge_remote(recs.clone(), r.key.clone(), r.value.clone(), r.updated_at, r.origin.clone(), r.tombstone)
+                    recs = r2
+                    if ch { changed = true }
+                }
+                if resp.cursor > p.cursor { p.cursor = resp.cursor }
+            }
+        } else {
+            p.online = false
+        },
+        .Err(_) => { p.online = false },
+    }
+    // Push local non-secret records changed since last push cursor.
+    if p.online {
+        let push = "{\"records\":[".clone()
+        let pushed_any = false
+        for r in recs.clone() {
+            if r.origin != local_id || r.rev <= p.push_rev || r.key.starts_with("secret:") { continue }
+            if pushed_any { push.push(",") }
+            pushed_any = true
+            push.push("{\"key\":${jstr(r.key.clone())},\"value\":${jstr(r.value.clone())},\"updated_at\":${r.updated_at},\"origin\":${jstr(r.origin.clone())},\"rev\":${r.rev},\"tombstone\":${if r.tombstone { "true" } else { "false" }}}")
+        }
+        push.push("]}")
+        if pushed_any {
+            match peer_http_json("POST".clone(), "${p.url}/peer/v1/sync", local_id.clone(), p.secret.clone(), push, 12000u64) {
+                .Ok((code, _)) => if code >= 200u16 && code < 300u16 {
+                    let mx = peer_sync_max_rev(recs.clone())
+                    if mx > p.push_rev { p.push_rev = mx; changed = true }
+                },
+                .Err(_) => (),
+            }
+        }
+        // Encrypted secrets: TMDB and OpenSubtitles. Send only when changed.
+        let sd = load_stream_data()
+        let secrets: Vec<(str, str)> = [
+            ("tmdb".clone(), sd.api_key.clone()),
+            ("opensubtitles".clone(), sd.os_api_key.clone()),
+        ]
+        for (name, plain) in secrets {
+            if plain.is_empty() { continue }
+            let sig = cache_hash_hex("${name}|${plain}".clone())
+            let old_sig = peer_secret_sent_get(p.id.clone(), name.clone())
+            if old_sig == sig { continue }
+            let enc = peer_encrypt_hex(plain.clone(), p.secret.clone())
+            if enc.is_empty() { continue }
+            let rec_key = "secret:${peer_clean(local_id.clone())}:${name}"
+            let ts = if now_ms > 0u64 { now_ms } else { 1u64 }
+            let body = "{\"records\":[{\"key\":${jstr(rec_key)},\"value\":${jstr(enc)},\"updated_at\":${ts},\"origin\":${jstr(local_id.clone())},\"rev\":1,\"tombstone\":false}]}"
+            match peer_http_json("POST".clone(), "${p.url}/peer/v1/sync", local_id.clone(), p.secret.clone(), body, 12000u64) {
+                .Ok((code, _)) => if code >= 200u16 && code < 300u16 {
+                    peer_secret_sent_set(p.id.clone(), name.clone(), sig)
+                },
+                .Err(_) => (),
+            }
+        }
+    }
+    // Merge in-memory recs (pulled records) into the file, preserving any
+    // inbound remote records C may have accepted concurrently.
+    let fresh = peer_sync_load_records()
+    let merged_file = fresh.clone()
+    let file_changed = false
+    for r in recs.clone() {
+        let (m2, ch) = peer_sync_merge_remote(merged_file.clone(), r.key.clone(), r.value.clone(), r.updated_at, r.origin.clone(), r.tombstone)
+        merged_file = m2
+        if ch { file_changed = true }
+    }
+    if file_changed || changed { let _ = peer_sync_save_records(merged_file) }
+    let final_recs = peer_sync_load_records()
+    peer_sync_apply_local(final_recs.clone(), local_id.clone(), now_secs)
+    (final_recs, p)
+}
+
+fn peer_secret_sent_get(peer_id: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let text = match peer_read_opt(peer_secret_sent_path()) { .Some(t) => t, .None => return "".clone() }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() >= 3u64 && f[0u64] == peer_id && f[1u64] == name { return f[2u64].clone() }
+    }
+    "".clone()
+}
+
+fn peer_secret_sent_set(peer_id: str, name: str, sig: str) needs { std.sys.Env, std.sys.Fs } {
+    let text = match peer_read_opt(peer_secret_sent_path()) { .Some(t) => t, .None => "".clone() }
+    let out = ""
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() >= 3u64 && f[0u64] == peer_id && f[1u64] == name { continue }
+        if !line.trim().is_empty() { out.push("${line}\n") }
+    }
+    out.push("${peer_id}\t${name}\t${sig}\n")
+    let _ = peer_write_text(peer_secret_sent_path(), out)
+}
+
+fn peer_apply_incoming_secrets(local_id: str) needs { std.sys.Env, std.sys.Fs, SecretSys, PeerSys } {
+    let recs = peer_sync_load_records()
+    let peers = peer_load_peers()
+    for r in recs {
+        if !r.key.starts_with("secret:") { continue }
+        let rest = r.key[7u64..r.key.len()].clone()
+        let f = rest.split(":")
+        if f.len() < 2u64 { continue }
+        let sender = f[0u64].clone()
+        let name = f[1u64].clone()
+        if sender == local_id { continue }
+        let psec = ""
+        for p in peers.clone() { if p.id == sender { psec = p.secret.clone(); break } }
+        if psec.is_empty() { continue }
+        let plain = peer_decrypt_hex(r.value.clone(), psec)
+        if plain.is_empty() { continue }
+        if name == "tmdb" || name == "opensubtitles" {
+            let sd = load_stream_data()
+            if name == "tmdb" {
+                if sd.api_key == plain { continue }
+                sd.api_key = plain.clone()
+            } else {
+                if sd.os_api_key == plain { continue }
+                sd.os_api_key = plain.clone()
+            }
+            let _ = save_stream_data(sd)
+        }
+    }
+}
+
+pub fn peer_merge_library(local_items: Vec<LocalItem>, remote_items: Vec<LocalItem>) -> Vec<LocalItem> {
+    let out: Vec<LocalItem> = []
+    let keys: Vec<str> = []
+    for it in local_items.clone() {
+        let k = if it.canonical_key.is_empty() { peer_canonical_key(it.clone()) } else { it.canonical_key.clone() }
+        out.push(it.clone())
+        keys.push(k)
+    }
+    for rit in remote_items {
+        if rit.id.is_empty() || rit.peer_id.is_empty() { continue }
+        let k = if rit.canonical_key.is_empty() { peer_canonical_key(rit.clone()) } else { rit.canonical_key.clone() }
+        if keys.contains(k.clone()) { continue }
+        keys.push(k)
+        out.push(rit.clone())
+    }
+    out
+}
+
+pub fn local_library_with_peers() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } {
+    peer_merge_library(load_local_library(), peer_load_remote_items())
+}
+
+pub fn peer_remote_stream_url(item: LocalItem) -> str needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    if !item.remote && item.peer_id.is_empty() { return "".clone() }
+    let p = match peer_by_id(if !item.peer_id.is_empty() { item.peer_id.clone() } else { "".clone() }) {
+        .Some(v) => v,
+        .None => return "".clone(),
+    }
+    if p.url.is_empty() || p.secret.is_empty() { return "".clone() }
+    let base = if !p.url.is_empty() { p.url.clone() } else { item.peer_url.clone() }
+    let local_id = peer_local_id()
+    "${base}/peer/v1/media/${item.id}/stream?peer_id=${url_encode(local_id)}&peer_secret=${url_encode(p.secret.clone())}".clone()
+}
+
+pub fn peer_remote_subtitle_url(item: LocalItem, sub: LocalSub) -> str needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    if !item.remote || sub.index < 2u64 { return "".clone() }
+    let p = match peer_by_id(item.peer_id.clone()) { .Some(v) => v, .None => return "".clone() }
+    let base = if !p.url.is_empty() { p.url.clone() } else { item.peer_url.clone() }
+    let local_id = peer_local_id()
+    "${base}/peer/v1/media/${item.id}/subtitles/${sub.index}?peer_id=${url_encode(local_id)}&peer_secret=${url_encode(p.secret.clone())}".clone()
+}
+
+// ---------------- download-to-device transfers ----------------
+
+pub fn peer_load_transfers() -> Vec<PeerTransfer> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<PeerTransfer> = []
+    let text = match peer_read_opt(peer_transfers_path()) { .Some(t) => t, .None => return out }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 9u64 { continue }
+        out.push(PeerTransfer {
+            id: f[0u64].clone(), peer_id: f[1u64].clone(), peer_name: f[2u64].clone(),
+            item_id: f[3u64].clone(), name: f[4u64].clone(),
+            status: parse_u64_loose(f[5u64].clone()), total_bytes: parse_u64_loose(f[6u64].clone()),
+            done_bytes: parse_u64_loose(f[7u64].clone()), error: f[8u64].clone(),
+        })
+    }
+    out
+}
+
+pub fn peer_save_transfers(jobs: Vec<PeerTransfer>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    peer_data_dir_ensure()
+    let text = ""
+    for j in jobs {
+        text.push("${peer_clean(j.id.clone())}\t${peer_clean(j.peer_id.clone())}\t${peer_clean(j.peer_name.clone())}\t${peer_clean(j.item_id.clone())}\t${peer_clean(j.name.clone())}\t${j.status}\t${j.total_bytes}\t${j.done_bytes}\t${peer_clean(j.error.clone())}\n")
+    }
+    peer_write_text(peer_transfers_path(), text)
+}
+
+pub fn peer_retry_transfer(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let jobs = peer_load_transfers()
+    let out: Vec<PeerTransfer> = []
+    let found = false
+    for t in jobs {
+        if t.id == id {
+            let tt = t.clone()
+            tt.status = 0u64
+            tt.total_bytes = 0u64
+            tt.done_bytes = 0u64
+            tt.error = "".clone()
+            out.push(tt)
+            found = true
+        } else {
+            out.push(t.clone())
+        }
+    }
+    if found { let _ = peer_save_transfers(out) }
+    found
+}
+
+pub fn peer_enqueue_transfer(peer: PeerInfo, item: LocalItem) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let jobs = peer_load_transfers()
+    let id = cache_hash_hex("transfer|${peer.id}|${item.id}".clone())
+    for j in jobs.clone() {
+        if j.id == id && (j.status == 0u64 || j.status == 1u64 || j.status == 2u64) { return false }
+    }
+    let out = jobs.clone()
+    out.push(PeerTransfer { id, peer_id: peer.id.clone(), peer_name: peer.name.clone(), item_id: item.id.clone(), name: item.title.clone(), status: 0u64, total_bytes: 0u64, done_bytes: 0u64, error: "".clone() })
+    peer_save_transfers(out)
+}
+
+fn peer_sanitize_filename(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8 || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 || b == 42u8 {
+            out.push(" ")
+        } else { out.push(s[i..i + 1u64].clone()) }
+    }
+    let t = out.trim().clone()
+    if t.is_empty() { "Untitled".clone() } else { t }
+}
+
+fn peer_transfer_dest(item: LocalItem) -> str needs { std.sys.Env, ServeSys } {
+    let lib = serve_library_dir()
+    let ext = if item.container.is_empty() { "mkv".clone() } else { item.container.clone() }
+    if item.kind == "episode" {
+        let show = if item.series_name.is_empty() { "Unknown Series".clone() } else { peer_sanitize_filename(item.series_name.clone()) }
+        let season_dir = if item.season == 0u64 { "Specials".clone() } else { "Season ${if item.season < 10u64 { "0${item.season}" } else { "${item.season}" }}".clone() }
+        let epname = if item.name.is_empty() { "Episode ${item.episode}".clone() } else { peer_sanitize_filename(item.name.clone()) }
+        return "${lib}\\TV Shows\\${show}\\${season_dir}\\${show} - S${if item.season < 10u64 { "0${item.season}" } else { "${item.season}" }}E${if item.episode < 10u64 { "0${item.episode}" } else { "${item.episode}" }} - ${epname}.${ext}".clone()
+    }
+    let title = if !item.title.is_empty() { item.title.clone() } else if !item.base_name.is_empty() { item.base_name.clone() } else { item.name.clone() }
+    let clean = peer_sanitize_filename(title)
+    if item.year > 0u64 {
+        let dir = "${clean} (${item.year})".clone()
+        return "${lib}\\Movies\\${dir}\\${dir}.${ext}".clone()
+    }
+    "${lib}\\Movies\\${clean}\\${clean}.${ext}".clone()
+}
+
+fn peer_transfer_tick() needs { std.sys.Env, std.sys.Fs, ServeSys, SecretSys, PeerSys } {
+    let jobs = peer_load_transfers()
+    let peers = peer_load_peers()
+    let remote_items = peer_load_remote_items()
+    // Start queued transfer jobs sequentially.
+    for i in 0..jobs.len() {
+        if jobs[i].status != 0u64 { continue }
+        let p = PeerInfo {}
+        let found_peer = false
+        for e in peers.clone() {
+            if e.id == jobs[i].peer_id { p = e.clone(); found_peer = true; break }
+        }
+        if !found_peer { jobs[i].status = 3u64; jobs[i].error = "paired machine not found".clone(); continue }
+        let item = LocalItem {}
+        let found_item = false
+        for it in remote_items.clone() {
+            if it.peer_id == jobs[i].peer_id && it.id == jobs[i].item_id { item = it.clone(); found_item = true; break }
+        }
+        if !found_item { jobs[i].status = 3u64; jobs[i].error = "remote item is no longer in the catalog".clone(); continue }
+        let dest = peer_transfer_dest(item.clone())
+        if dest.is_empty() { jobs[i].status = 3u64; jobs[i].error = "could not build destination path".clone(); continue }
+        jobs[i].status = 1u64
+        if item.size > 0u64 { jobs[i].total_bytes = item.size }
+        let _ = peer_save_transfers(jobs.clone())
+        // Fetch media via WinHTTP streaming helper.
+        let local_id = peer_local_id()
+        let url = "${p.url}/peer/v1/media/${item.id}/stream?peer_id=${url_encode(local_id.clone())}&peer_secret=${url_encode(p.secret.clone())}"
+        let ub: Vec<u8> = std.bytes.of_str(url.clone())
+        let hb: Vec<u8> = std.bytes.of_str("".clone())
+        let db: Vec<u8> = std.bytes.of_str(dest.clone())
+        let n = PeerSys.download_file(ub.view_of(), hb.view_of(), db.view_of())
+        if n <= 0 {
+            jobs[i].status = 3u64
+            jobs[i].error = "download failed".clone()
+            let _ = peer_save_transfers(jobs.clone())
+            continue
+        }
+        jobs[i].done_bytes = n.to_u64()
+        jobs[i].total_bytes = n.to_u64()
+        // Fetch matching subtitles as local sidecars.
+        let (folder, file) = local_split_path(dest.clone())
+        let stem = if file.len() > 0u64 {
+            let cut = file.len()
+            for k in 0..file.len() { if file.byte(k) == '.' { cut = k } }
+            file[0u64..cut].clone()
+        } else { item.id.clone() }
+        for sub in item.subs.clone() {
+            if sub.codec.is_empty() { continue }
+            let lang = if sub.lang.is_empty() || sub.lang == "und" { "und".clone() } else { sub.lang.clone() }
+            let sdest = "${folder}\\${stem}.${lang}.${sub.codec}".clone()
+            let surl = "${p.url}/peer/v1/media/${item.id}/subtitles/${sub.index}?peer_id=${url_encode(local_id.clone())}&peer_secret=${url_encode(p.secret.clone())}"
+            let sub_url_b: Vec<u8> = std.bytes.of_str(surl)
+            let sub_dest_b: Vec<u8> = std.bytes.of_str(sdest)
+            let _ = PeerSys.download_file(sub_url_b.view_of(), hb.view_of(), sub_dest_b.view_of())
+        }
+        jobs[i].status = 2u64
+        jobs[i].error = "".clone()
+        let cfg = load_config()
+        let lib = serve_library_dir()
+        let _ = local_organize_downloads(cfg.download_dir.clone(), lib.clone())
+        let _ = local_run_scan(cfg.download_dir, lib);
+    }
+    let _ = peer_save_transfers(jobs);
+}
+
+// ---------------- peer daemon tick / loop ----------------
+
+pub fn peer_sync_tick_once() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, ServeSys, SecretSys, PeerSys } {
+    peer_data_dir_ensure()
+    let local_id = peer_local_id()
+    let now_ms = peer_now_ms()
+    let now_secs = peer_now_secs()
+    let recs0 = peer_sync_load_records()
+    // Snapshot local changes first (baseline prevents overwriting unapplied
+    // remote records), then apply remote or queued incoming records.
+    let (recs, changed) = peer_sync_snapshot_local(recs0.clone(), local_id.clone(), now_ms)
+    if changed { let _ = peer_sync_save_records(recs.clone()) }
+    peer_apply_incoming_secrets(local_id.clone())
+    peer_sync_apply_local(recs.clone(), local_id.clone(), now_secs)
+    // Process local downloads requested by peers and remote control actions.
+    peer_local_downloads_tick()
+    peer_process_download_controls()
+    // Per-peer: library refresh, sync, remote download proxy.
+    let peers = peer_load_peers()
+    let current_recs = recs.clone()
+    for p in peers {
+        let pp = p.clone()
+        let lib_n = peer_refresh_library(p.clone())
+        if lib_n > 0u64 || pp.online { pp.library_count = lib_n }
+        let (r2, p2) = peer_sync_with(pp.clone(), local_id.clone(), current_recs.clone(), now_ms, now_secs)
+        let _ = r2
+        let final_peer = p2.clone()
+        let _ = peer_remote_downloads_tick(final_peer.clone())
+        peer_status_update(final_peer)
+    }
+    peer_transfer_tick()
+}
+
+pub fn peer_daemon_loop() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, ServeSys, SecretSys, PeerSys, std.tasks.Tasks } {
+    let running = true
+    while running {
+        if ServeSys.active() == 0 { break }
+        peer_sync_tick_once()
+        match (try std.tasks.sleep(std.time.millis(2000i64))) {
+            .Ok(_) => (),
+            .Err(_) => break,
+        }
+    }
+}
+
+test "peer canonical keys and library merge keep local copy on duplicates" {
+    let local = LocalItem { id: "local1".clone(), kind: "movie".clone(), title: "Dune".clone(), year: 2021u64, tmdb_id: "438631".clone(), path: "C:\\lib\\Dune.mkv".clone() }
+    let remote_dup = LocalItem { id: "remote1".clone(), remote: true, peer_id: "peerA".clone(), peer_name: "A".clone(), kind: "movie".clone(), title: "Dune".clone(), year: 2021u64, tmdb_id: "438631".clone(), canonical_key: "movie:tmdb:438631".clone() }
+    let remote_only = LocalItem { id: "remote2".clone(), remote: true, peer_id: "peerA".clone(), peer_name: "A".clone(), kind: "movie".clone(), title: "Arrival".clone(), year: 2016u64, tmdb_id: "329865".clone(), canonical_key: "movie:tmdb:329865".clone() }
+    assert peer_canonical_key(local.clone()) == "movie:tmdb:438631"
+    let ep = LocalItem { kind: "episode".clone(), series_name: "Severance".clone(), season: 1u64, episode: 2u64, tmdb_id: "95396".clone() }
+    assert peer_canonical_key(ep) == "episode:tmdb:95396:s1e2"
+    let merged = peer_merge_library([local.clone()], [remote_dup.clone(), remote_only.clone()])
+    assert merged.len() == 2u64
+    assert !merged[0u64].remote && merged[0u64].path == "C:\\lib\\Dune.mkv"
+    assert merged[1u64].remote && merged[1u64].peer_id == "peerA"
+    let only_remote = peer_filter_machine(merged.clone(), "peerA".clone())
+    assert only_remote.len() == 1u64 && only_remote[0u64].id == "remote2"
+    let only_local = peer_filter_machine(merged, "__local".clone())
+    assert only_local.len() == 1u64 && only_local[0u64].id == "local1"
+}
+
+test "peer sync LWW merge is deterministic and skips secret records" {
+    let recs: Vec<PeerSyncRec> = []
+    let (r1, ch1) = peer_sync_merge_remote(recs.clone(), "setting:ai_model".clone(), "one".clone(), 100u64, "aaa".clone(), false)
+    assert ch1 && r1[0u64].value == "one"
+    let (r2, ch2) = peer_sync_merge_remote(r1.clone(), "setting:ai_model".clone(), "old".clone(), 50u64, "zzz".clone(), false)
+    assert !ch2 && r2[0u64].value == "one"
+    let (r3, ch3) = peer_sync_merge_remote(r2.clone(), "setting:ai_model".clone(), "tie".clone(), 100u64, "zzz".clone(), false)
+    assert ch3 && r3[0u64].value == "tie"
+    let (r4, ch4) = peer_sync_merge_remote(r3.clone(), "secret:aaa:tmdb".clone(), "cipher".clone(), 999u64, "aaa".clone(), false)
+    assert !ch4 && r4.len() == r3.len()
+}
+
+test "peer watchlist additive merge tracks deletions with tombstones" {
+    let a = StreamMedia { id: 101u64, media_type: "movie".clone(), title: "One".clone() }
+    let b = StreamMedia { id: 202u64, media_type: "movie".clone(), title: "Two".clone() }
+    let recs: Vec<PeerSyncRec> = []
+    let base: Vec<PeerBaseline> = []
+    let (r1, b1, ch1) = peer_snapshot_media_coll(recs.clone(), base.clone(), "stream:watchlist".clone(), [a.clone()], "aaa".clone(), 100u64)
+    assert ch1
+    // Another machine adds a second item offline; merge union must keep both.
+    let (r2, b2, ch2) = peer_snapshot_media_coll(r1.clone(), base.clone(), "stream:watchlist".clone(), [b.clone()], "bbb".clone(), 200u64)
+    assert ch2
+    let val = peer_sync_rec_value(r2.clone(), "stream:watchlist".clone())
+    let merged = peer_media_decode(val)
+    assert merged.len() == 2u64
+    // Removing 'a' on machine A creates a tombstone and drops it from the record.
+    let (r3, b3, ch3) = peer_snapshot_media_coll(r2.clone(), b1.clone(), "stream:watchlist".clone(), [b.clone()], "aaa".clone(), 300u64)
+    assert ch3
+    assert peer_tomb_dead(r3.clone(), "stream:watchlist".clone(), peer_media_key(a.clone()))
+    let merged2 = peer_media_union([a.clone()], [b.clone()], r3.clone(), "stream:watchlist".clone())
+    assert merged2.len() == 1u64 && merged2[0u64].id == 202u64
+    // Re-adding 'a' clears the tombstone.
+    let (r4, b4, ch4) = peer_snapshot_media_coll(r3.clone(), b3.clone(), "stream:watchlist".clone(), [a.clone(), b.clone()], "aaa".clone(), 400u64)
+    assert ch4
+    assert !peer_tomb_dead(r4.clone(), "stream:watchlist".clone(), peer_media_key(a.clone()))
+    let merged3 = peer_media_union([], [a, b], r4, "stream:watchlist".clone())
+    assert merged3.len() == 2u64
+}

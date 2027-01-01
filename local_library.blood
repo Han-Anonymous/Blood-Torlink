@@ -5,6 +5,7 @@
 namespace torlink
 
 pub struct LocalSub {
+    pub index: u64 = 0u64,
     pub lang: str = "",
     pub codec: str = "",
     pub title: str = "",
@@ -41,6 +42,14 @@ pub struct LocalItem {
     pub studios: str = "",
     pub tagline: str = "",
     pub subs: Vec<LocalSub> = [],
+    // Peer/location fields: local items leave these empty; remote catalog items
+    // set remote=true and carry the owning peer identity.
+    pub peer_id: str = "",
+    pub peer_name: str = "",
+    pub peer_url: str = "",
+    pub remote: bool = false,
+    pub remote_item_id: str = "",
+    pub canonical_key: str = "",
 }
 
 struct LocalStateRow {

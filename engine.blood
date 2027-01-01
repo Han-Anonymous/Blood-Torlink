@@ -4,6 +4,23 @@ namespace torlink
 pub const RPC_PORT: u16 = 16800u16
 pub const RPC_SECRET: str = "torlink-local"
 
+pub fn rpc_port() -> u16 needs { std.sys.Env } {
+    match std.sys.Env.var("TORLINK_RPC_PORT") {
+        .Some(v) => {
+            let p = parse_u64_loose(v.trim().clone())
+            if p > 0u64 && p <= 65535u64 { p.to_u16() } else { RPC_PORT }
+        }
+        .None => RPC_PORT,
+    }
+}
+
+pub fn rpc_secret() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TORLINK_RPC_SECRET") {
+        .Some(v) => if v.trim().is_empty() { RPC_SECRET.clone() } else { v.trim().clone() },
+        .None => RPC_SECRET.clone(),
+    }
+}
+
 pub const DL_QUEUED: u64 = 0u64
 pub const DL_DOWNLOADING: u64 = 1u64
 pub const DL_PAUSED: u64 = 2u64
@@ -145,8 +162,8 @@ fn jstr(s: str) -> str {
     std.json.encode<str>(s.clone())
 }
 
-fn rpc_post(body: str) -> Result<str, str> needs { http.Client } {
-    let raw_req = http.ClientRequest.post("http://127.0.0.1:${RPC_PORT}/jsonrpc")
+fn rpc_post(port: u16, body: str) -> Result<str, str> needs { http.Client } {
+    let raw_req = http.ClientRequest.post("http://127.0.0.1:${port}/jsonrpc")
     let hdr_req = match (try raw_req.with_header("Content-Type", "application/json")) {
         .Ok(r) => r,
         .Err(_) => return .Err("bad RPC header".clone()),
@@ -184,22 +201,34 @@ fn rpc_error_of(body: str) -> Option<str> {
     if msg.is_empty() { .Some("aria2 RPC error".clone()) } else { .Some(msg) }
 }
 
-fn rpc_call(method: str, params_json: str) -> Result<str, str> needs { http.Client } {
-    let token = jstr("token:${RPC_SECRET}")
+fn rpc_call(port: u16, secret: str, method: str, params_json: str) -> Result<str, str> needs { http.Client } {
+    let token = jstr("token:${secret}")
     let body = if params_json.is_empty() {
         "{\"jsonrpc\":\"2.0\",\"id\":\"torlink\",\"method\":${jstr(method)},\"params\":[${token}]}".clone()
     } else {
         "{\"jsonrpc\":\"2.0\",\"id\":\"torlink\",\"method\":${jstr(method)},\"params\":[${token},${params_json}]}".clone()
     }
-    let text = rpc_post(body)?
+    let text = rpc_post(port, body)?
     match rpc_error_of(text.clone()) {
         .Some(msg) => .Err(msg),
         .None => .Ok(text),
     }
 }
 
-pub fn rpc_simple(method: str, params_json: str) -> Result<str, str> needs { http.Client } {
-    let text = rpc_call(method, params_json)?
+pub fn peer_rpc_call(method: str, params_json: str) -> Result<str, str> needs { http.Client, std.sys.Env } {
+    rpc_call(rpc_port(), rpc_secret(), method, params_json)
+}
+
+pub fn peer_poll_gid(id: str, gid: str) -> Option<TransferUpdate> needs { http.Client, std.sys.Env } {
+    poll_tracked(rpc_port(), rpc_secret(), id.clone(), gid, 0u64)
+}
+
+pub fn rpc_simple(method: str, params_json: str) -> Result<str, str> needs { http.Client, std.sys.Env } {
+    rpc_simple_with(rpc_port(), rpc_secret(), method, params_json)
+}
+
+fn rpc_simple_with(port: u16, secret: str, method: str, params_json: str) -> Result<str, str> needs { http.Client } {
+    let text = rpc_call(port, secret, method, params_json)?
     let raw: Vec<u8> = std.bytes.of_str(text)
     let root = std.json.Cursor.new(raw)
     let res = match (try root.get_field("result")) {
@@ -310,9 +339,9 @@ priv fn aria_phase(status: str, seeder: bool, has_follow: bool) -> u64 {
     else { 5u64 }
 }
 
-fn poll_tracked(id: str, gid: str, kind: u64) -> Option<TransferUpdate> needs { http.Client } {
+fn poll_tracked(port: u16, secret: str, id: str, gid: str, kind: u64) -> Option<TransferUpdate> needs { http.Client } {
     let params = "${jstr(gid)},${STATUS_KEYS}"
-    let text = match rpc_call("aria2.tellStatus", params) {
+    let text = match rpc_call(port, secret, "aria2.tellStatus", params) {
         .Ok(v) => v,
         .Err(e) => return .Some(TransferUpdate {
             id: id.clone(), gid: gid.clone(), kind, phase: 5u64,
@@ -367,12 +396,12 @@ pub fn exe_dir_of(path: str) -> str {
     if at == std.u64.MAX { "".clone() } else { path[0u64..at].clone() }
 }
 
-fn try_spawn_aria2(program: str, download_dir: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+fn try_spawn_aria2(program: str, download_dir: str, port: u16, secret: str, bt_port: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     std.sys.arg(mut cmd, "--enable-rpc=true")
     std.sys.arg(mut cmd, "--rpc-listen-all=false")
-    std.sys.arg(mut cmd, "--rpc-listen-port=${RPC_PORT}")
-    std.sys.arg(mut cmd, "--rpc-secret=${RPC_SECRET}")
+    std.sys.arg(mut cmd, "--rpc-listen-port=${port}")
+    std.sys.arg(mut cmd, "--rpc-secret=${secret}")
     std.sys.arg(mut cmd, "--dir=${download_dir}")
     std.sys.arg(mut cmd, "--continue=true")
     std.sys.arg(mut cmd, "--seed-ratio=0.0")
@@ -382,15 +411,15 @@ fn try_spawn_aria2(program: str, download_dir: str) -> Result<std.sys.IoChild, s
     std.sys.arg(mut cmd, "--quiet=true")
     std.sys.arg(mut cmd, "--bt-enable-lpd=false")
     std.sys.arg(mut cmd, "--enable-dht=true")
-    std.sys.arg(mut cmd, "--listen-port=6881-6999")
-    std.sys.arg(mut cmd, "--dht-listen-port=6881-6999")
+    std.sys.arg(mut cmd, "--listen-port=${bt_port}")
+    std.sys.arg(mut cmd, "--dht-listen-port=${bt_port}")
     match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
         .Ok(child) => .Ok(child),
         .Err(e) => .Err(std.text.show(e)),
     }
 }
 
-fn spawn_aria2(download_dir: str, exe_dir: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+fn spawn_aria2(download_dir: str, exe_dir: str, port: u16, secret: str, bt_port: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
     let dir = exe_dir.clone()
     let cands: Vec<str> = [
         "tools\\aria2c.exe".clone(),
@@ -402,7 +431,7 @@ fn spawn_aria2(download_dir: str, exe_dir: str) -> Result<std.sys.IoChild, str> 
     ]
     let last = "aria2c not found (place aria2c.exe in tools\\ beside the app)".clone()
     for c in cands {
-        match try_spawn_aria2(c.clone(), download_dir.clone()) {
+        match try_spawn_aria2(c.clone(), download_dir.clone(), port, secret.clone(), bt_port.clone()) {
             .Ok(child) => return .Ok(child),
             .Err(e) => { last = e }
         }
@@ -410,9 +439,9 @@ fn spawn_aria2(download_dir: str, exe_dir: str) -> Result<std.sys.IoChild, str> 
     .Err(last)
 }
 
-fn wait_aria2_ready() -> bool needs { http.Client, std.tasks.Tasks } {
+fn wait_aria2_ready(port: u16, secret: str) -> bool needs { http.Client, std.tasks.Tasks } {
     for _i in 0..40u64 {
-        match rpc_call("aria2.getVersion", "") {
+        match rpc_call(port, secret.clone(), "aria2.getVersion", "") {
             .Ok(_) => return true,
             .Err(_) => (),
         }
@@ -450,14 +479,14 @@ fn tracked_drop(mut tracked: Vec<Tracked>, id: str) {
     tracked = kept
 }
 
-priv fn engine_do_add(move id: str, magnet: str, dir: str, sequential: bool, kind: u64, mut tracked: Vec<Tracked>, evts: std.sync.Sink<AppEvent>, ready: bool, why: str) needs { http.Client } {
+priv fn engine_do_add(move id: str, magnet: str, dir: str, sequential: bool, kind: u64, mut tracked: Vec<Tracked>, evts: std.sync.Sink<AppEvent>, ready: bool, why: str, port: u16, secret: str) needs { http.Client } {
     if !ready {
         let _ = evts.send(AppEvent.EngineAdded { id, ok: false, gid: "".clone(), message: why.clone() })
         return
     }
     let opts = if sequential { "{\"dir\":${jstr(dir)},\"bt-prioritize-piece\":\"head,tail\"}" } else { "{\"dir\":${jstr(dir)}}" }
     let params = "[${jstr(magnet)}],${opts}"
-    match rpc_simple("aria2.addUri", params) {
+    match rpc_simple_with(port, secret, "aria2.addUri", params) {
         .Ok(gid) => {
             tracked_set_gid(mut tracked, id.clone(), gid.clone(), kind)
             let _ = evts.send(AppEvent.EngineAdded { id: id.clone(), ok: true, gid: gid.clone(), message: "".clone() })
@@ -468,7 +497,7 @@ priv fn engine_do_add(move id: str, magnet: str, dir: str, sequential: bool, kin
     }
 }
 
-fn engine_do_action(action: u64, move id: str, gid: str, mut tracked: Vec<Tracked>, evts: std.sync.Sink<AppEvent>, ready: bool, why: str) needs { http.Client } {
+fn engine_do_action(action: u64, move id: str, gid: str, mut tracked: Vec<Tracked>, evts: std.sync.Sink<AppEvent>, ready: bool, why: str, port: u16, secret: str) needs { http.Client } {
     if !ready {
         let _ = evts.send(AppEvent.EngineActionResult { id, action, ok: false, gid: "".clone(), message: why.clone() })
         return
@@ -479,7 +508,7 @@ fn engine_do_action(action: u64, move id: str, gid: str, mut tracked: Vec<Tracke
     }
     let params = "${jstr(gid)}"
     if action == ACT_CANCELLED || action == ACT_FORGOTTEN {
-        match rpc_simple("aria2.forceRemove", params.clone()) {
+        match rpc_simple_with(port, secret.clone(), "aria2.forceRemove", params.clone()) {
             .Ok(_) => (),
             .Err(e) => {
                 if !e.contains("not found") && !e.contains("is not found") && !e.contains("cannot be removed") {
@@ -488,13 +517,13 @@ fn engine_do_action(action: u64, move id: str, gid: str, mut tracked: Vec<Tracke
                 }
             }
         }
-        let _ = rpc_simple("aria2.removeDownloadResult", params)
+        let _ = rpc_simple_with(port, secret.clone(), "aria2.removeDownloadResult", params)
         tracked_drop(mut tracked, id.clone())
         let _ = evts.send(AppEvent.EngineActionResult { id: id.clone(), action, ok: true, gid: gid.clone(), message: "".clone() })
         return
     }
     let method = if action == ACT_PAUSED || action == ACT_SEED_PAUSED { "aria2.pause" } else { "aria2.unpause" }
-    match rpc_simple(method, params) {
+    match rpc_simple_with(port, secret, method, params) {
         .Ok(_) => {
             let _ = evts.send(AppEvent.EngineActionResult { id: id.clone(), action, ok: true, gid: gid.clone(), message: "".clone() })
         }
@@ -531,12 +560,12 @@ fn engine_run_down(why: str, reqs: std.sync.Channel<EngineReq>, move evts: std.s
     std.sync.Sink.release(move evts)
 }
 
-fn engine_run(move child: std.sys.IoChild, reqs: std.sync.Channel<EngineReq>, move evts: std.sync.Sink<AppEvent>, download_dir: str) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
-    let ready = wait_aria2_ready()
-    let why = if ready { "".clone() } else { "aria2c did not answer on local port ${RPC_PORT}".clone() }
+fn engine_run(move child: std.sys.IoChild, reqs: std.sync.Channel<EngineReq>, move evts: std.sync.Sink<AppEvent>, download_dir: str, port: u16, secret: str) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
+    let ready = wait_aria2_ready(port, secret.clone())
+    let why = if ready { "".clone() } else { "aria2c did not answer on local port ${port}".clone() }
     let _ = evts.send(AppEvent.EngineReady { ok: ready, message: why.clone() })
     if ready {
-        let _ = rpc_simple("aria2.changeGlobalOption", "{\"max-concurrent-downloads\":\"6\"}")
+        let _ = rpc_simple_with(port, secret.clone(), "aria2.changeGlobalOption", "{\"max-concurrent-downloads\":\"6\"}")
     }
     let tracked: Vec<Tracked> = []
     let running = true
@@ -555,7 +584,7 @@ fn engine_run(move child: std.sys.IoChild, reqs: std.sync.Channel<EngineReq>, mo
                         let tid = tracked[i].id.clone()
                         let tgid = tracked[i].gid.clone()
                         let tkind = tracked[i].kind
-                        if poll_tracked(tid, tgid, tkind) is .Some(u) {
+                        if poll_tracked(port, secret.clone(), tid, tgid, tkind) is .Some(u) {
                             tracked[i].gid = u.gid.clone()
                             if tkind == 0u64 && (u.phase == 3u64 || u.phase == 6u64) {
                                 tracked[i].kind = 1u64
@@ -567,37 +596,37 @@ fn engine_run(move child: std.sys.IoChild, reqs: std.sync.Channel<EngineReq>, mo
                 }
             }
             EngineReq.Add { id, magnet, dir, sequential } => {
-                engine_do_add(move id, magnet, dir, sequential, 0u64, mut tracked, evts, ready, why.clone())
+                engine_do_add(move id, magnet, dir, sequential, 0u64, mut tracked, evts, ready, why.clone(), port, secret.clone())
             }
             EngineReq.Retry { id, magnet, dir, sequential } => {
-                engine_do_add(move id, magnet, dir, sequential, 0u64, mut tracked, evts, ready, why.clone())
+                engine_do_add(move id, magnet, dir, sequential, 0u64, mut tracked, evts, ready, why.clone(), port, secret.clone())
             }
             EngineReq.AddSeed { id, magnet, dir } => {
-                engine_do_add(move id, magnet, dir, false, 1u64, mut tracked, evts, ready, why.clone())
+                engine_do_add(move id, magnet, dir, false, 1u64, mut tracked, evts, ready, why.clone(), port, secret.clone())
             }
             EngineReq.Pause { id } => {
                 let gid = tracked_gid(tracked, id.clone())
-                engine_do_action(ACT_PAUSED, move id, gid, mut tracked, evts, ready, why.clone())
+                engine_do_action(ACT_PAUSED, move id, gid, mut tracked, evts, ready, why.clone(), port, secret.clone())
             }
             EngineReq.Resume { id } => {
                 let gid = tracked_gid(tracked, id.clone())
-                engine_do_action(ACT_RESUMED, move id, gid, mut tracked, evts, ready, why.clone())
+                engine_do_action(ACT_RESUMED, move id, gid, mut tracked, evts, ready, why.clone(), port, secret.clone())
             }
             EngineReq.Cancel { id } => {
                 let gid = tracked_gid(tracked, id.clone())
-                engine_do_action(ACT_CANCELLED, move id, gid, mut tracked, evts, ready, why.clone())
+                engine_do_action(ACT_CANCELLED, move id, gid, mut tracked, evts, ready, why.clone(), port, secret.clone())
             }
             EngineReq.SeedPause { id } => {
                 let gid = tracked_gid(tracked, id.clone())
-                engine_do_action(ACT_SEED_PAUSED, move id, gid, mut tracked, evts, ready, why.clone())
+                engine_do_action(ACT_SEED_PAUSED, move id, gid, mut tracked, evts, ready, why.clone(), port, secret.clone())
             }
             EngineReq.SeedResume { id } => {
                 let gid = tracked_gid(tracked, id.clone())
-                engine_do_action(ACT_SEED_RESUMED, move id, gid, mut tracked, evts, ready, why.clone())
+                engine_do_action(ACT_SEED_RESUMED, move id, gid, mut tracked, evts, ready, why.clone(), port, secret.clone())
             }
             EngineReq.ForgetSeed { id } => {
                 let gid = tracked_gid(tracked, id.clone())
-                engine_do_action(ACT_FORGOTTEN, move id, gid, mut tracked, evts, ready, why.clone())
+                engine_do_action(ACT_FORGOTTEN, move id, gid, mut tracked, evts, ready, why.clone(), port, secret.clone())
             }
             EngineReq.Shutdown => break,
         }
@@ -606,9 +635,9 @@ fn engine_run(move child: std.sys.IoChild, reqs: std.sync.Channel<EngineReq>, mo
     std.sync.Sink.release(move evts)
 }
 
-pub fn engine_worker(reqs: std.sync.Channel<EngineReq>, move evts: std.sync.Sink<AppEvent>, download_dir: str, exe_dir: str) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
-    match spawn_aria2(download_dir.clone(), exe_dir) {
-        .Ok(child) => engine_run(move child, reqs, move evts, download_dir),
+pub fn engine_worker(reqs: std.sync.Channel<EngineReq>, move evts: std.sync.Sink<AppEvent>, download_dir: str, exe_dir: str, port: u16, secret: str, bt_port: str) needs { http.Client, std.sys.Process, std.tasks.Tasks } {
+    match spawn_aria2(download_dir.clone(), exe_dir, port, secret.clone(), bt_port) {
+        .Ok(child) => engine_run(move child, reqs, move evts, download_dir, port, secret),
         .Err(why) => engine_run_down(why, reqs, move evts),
     }
 }

@@ -43,6 +43,9 @@ torlink-cli settings set sequentialDownload false
 torlink-cli settings set stream.source vidrift
 torlink-cli settings set stream.lang en-US
 torlink-cli help
+# Peer mesh automation/test modes (desktop exe; use an isolated LOCALAPPDATA for tests)
+torlink.exe --peer-pair http://100.x.y.z:8096 <pairing-code> http://100.a.b.c:8096
+torlink.exe --peer-sync-once
 ```
 
 ### What each area does
@@ -161,7 +164,7 @@ Settings → **AI Assistant (subscription)** offers:
 - **Model picker dropdown**: selecting a provider (or clicking the model selector / **Load models**) fetches the available models from that provider — OpenCode via `opencode models`, Hermes via its provider model cache (and OpenCode's catalog for OpenCode Console). Click a model to select and save it, or type a custom model ID.
 - **Test connection** sends a tiny prompt and reports the result.
 - Note: Torlink 0.11.1 fixes a legacy `config.json` formatting bug where fields appended after `indexers` were outside the JSON object, which caused the AI provider to appear unset after saving. Existing config files are repaired automatically on load.
-- **OpenCode/Hermes tokens remain in those apps** (OpenCode's service/auth store or `%LOCALAPPDATA%\hermes\auth.json`); Torlink stores only provider/model names in `config.json`.
+- **OpenCode/Hermes tokens remain in those apps** (OpenCode's service/auth store or `%LOCALAPPDATA%\hermes\auth.json`); Torlink stores only provider/model names in `config.json`. In multi-machine peer sync those provider/model settings sync, while the subscription login itself stays local to each PC.
 
 ### AI CLI & MCP commands
 

@@ -764,6 +764,20 @@ fn draw_source_chips(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_peer_dest_row(s: AppState, prefix: str, mut v: ui.View<Msg>) {
+    v.row("${prefix}_dest_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.system_symbol("${prefix}_dest_ic", "desktopcomputer", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+        v.text("${prefix}_dest_lbl", "Save to", ts(mut v, 10.5, ui.FACE_SEMIBOLD, c_faint()))
+        let local_on = s.download_dest.is_empty() || s.download_dest == "__local"
+        action_button(mut v, "${prefix}_dest_local", if local_on { "checkmark.circle.fill" } else { "desktopcomputer" }, "This PC", .Hug, 28.0, if local_on { 4u64 } else { 3u64 }, .PeerSetDest("__local".clone()))
+        for pi in 0..s.peers.len() {
+            let p = s.peers[pi].clone()
+            let on = s.download_dest == p.id
+            action_button(mut v, "${prefix}_dest_${pi}", if on { "checkmark.circle.fill" } else { "desktopcomputer" }, truncate(p.name.clone(), 18u64), .Hug, 28.0, if on { 4u64 } else { 3u64 }, .PeerSetDest(p.id.clone()))
+        }
+    }
+}
+
 fn draw_result_row(s: AppState, r: TorrentResult, i: u64, mut v: ui.View<Msg>) {
     let sel = i == s.selected
     let row_st = v.style(ui.Style {
@@ -911,9 +925,11 @@ fn draw_detail(s: AppState, mut v: ui.View<Msg>) {
                     action_button(mut v, "d_copy", "doc.on.doc", "Copy magnet", .Fill, 30.0, 1u64, .CopyMagnet)
                     action_button(mut v, "d_source", "arrow.up.right.square", "Source site", .Fill, 30.0, 1u64, .OpenSource)
                 }
+                draw_peer_dest_row(s, "search".clone(), mut v)
                 v.row("d_dirrow", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
                     v.system_symbol("d_dir_ic", "folder", 13.0, 10.5, 1u8, ui.IconTint.Color { color: c_faint() })
-                    let dir_txt = "Saves to  ${truncate(s.config.download_dir.clone(), 30u64)}".clone()
+                    let local_on = s.download_dest.is_empty() || s.download_dest == "__local"
+                    let dir_txt = if local_on { "This PC: ${truncate(s.config.download_dir.clone(), 30u64)}".clone() } else { "Uses the selected machine's default Torlink download folder".clone() }
                     v.text("d_dir", dir_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
                 }
             }
@@ -1106,6 +1122,93 @@ fn draw_download_card(s: AppState, d: DownloadItem, i: u64, mut v: ui.View<Msg>)
     }
 }
 
+fn draw_remote_download_card(s: AppState, d: RemotePeerDownload, i: u64, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style {
+        bg: .Some(c_card()),
+        border_w: 1.0,
+        border: .Some(c_cyan().scale_alpha(0.35)),
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 11.0),
+        animate: true,
+    })
+    let done = d.status == PEER_STATUS_DONE
+    let failed = d.status == PEER_STATUS_FAILED
+    let paused = d.status == PEER_STATUS_PAUSED
+    let downloading = d.status == PEER_STATUS_DOWNLOADING
+    let stc = if done { c_good() } else if failed { c_bad() } else if paused { c_muted() } else if downloading { c_cyan() } else { c_warn() }
+    let status_lbl = if done { "Done on ${d.machine_name}" } else if failed { "Failed" } else if paused { "Paused" } else if downloading { "Downloading" } else if d.dispatched { "Queued" } else { "Waiting for ${d.machine_name}" }
+    let title_st = ts(mut v, 14.0, ui.FACE_SEMIBOLD, c_text())
+    let meta_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_muted())
+    let frac: f32 = if d.total_bytes > 0u64 { (d.done_bytes.to_f32() / d.total_bytes.to_f32()).clamp(0.0, 1.0) } else { 0.0 }
+    let stats = if done { "Completed and organized on ${d.machine_name}".clone() }
+        else if failed { if d.error.is_empty() { "Remote download failed".clone() } else { truncate(clean_text(d.error.clone()), 80u64) } }
+        else if paused { "Paused at ${format_bytes(d.done_bytes)} of ${format_bytes(d.total_bytes)}".clone() }
+        else if d.total_bytes > 0u64 { "${format_bytes(d.done_bytes)} of ${format_bytes(d.total_bytes)}  -  ${format_speed(d.speed)}  -  ${d.peers} peers  -  ETA ${format_eta(d.eta)}".clone() }
+        else { "Waiting for the remote machine to report progress...".clone() }
+    v.row("rdl_${i}", ui.Box { h: .Hug, align: .Start, gap: 12.0, style: card }) { mut v =>
+        icon_tile(mut v, "rdl_tile", if done { "checkmark.circle.fill" } else { "desktopcomputer" }, stc.scale_alpha(0.14), stc, 42.0, 11.0)
+        v.col("rdl_body", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            v.row("rdl_top", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                icon_pill(mut v, "rdl_machine", "desktopcomputer", d.machine_name.clone(), c_cyan(), 9.5)
+                v.text("rdl_title", truncate(clean_text(d.name.clone()), 54u64), title_st)
+                v.space()
+                let sz = if d.total_bytes > 0u64 { format_bytes(d.total_bytes) } else { "-".clone() }
+                v.text("rdl_size", sz, meta_st)
+                icon_pill(mut v, "rdl_status", if done { "checkmark.circle.fill" } else if failed { "exclamationmark.triangle.fill" } else if paused { "pause.fill" } else { "arrow.down.circle" }, status_lbl, stc, 10.0)
+            }
+            v.row("rdl_mid", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                ui.kit.progress_bar(mut v, "rdl_bar_${i}", frac, 330.0, .Dark)
+                v.text("rdl_stats", stats, meta_st)
+            }
+            v.row("rdl_actions", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                v.text("rdl_remote_path", "Remote default folder is used (path hidden for privacy)".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                v.space()
+                if failed {
+                    action_button(mut v, "rdl_retry_${i}", "arrow.clockwise", "Retry", .Hug, 30.0, 3u64, .PeerRetryRemote(d.id.clone()))
+                }
+                if !done && !failed && d.status != PEER_STATUS_REMOVED {
+                    if paused {
+                        action_button(mut v, "rdl_resume_${i}", "play.fill", "Resume", .Hug, 30.0, 3u64, .PeerResumeRemote(d.id.clone()))
+                    } else {
+                        action_button(mut v, "rdl_pause_${i}", "pause.fill", "Pause", .Hug, 30.0, 3u64, .PeerPauseRemote(d.id.clone()))
+                    }
+                }
+                if !done && d.status != PEER_STATUS_REMOVED {
+                    action_button(mut v, "rdl_cancel_${i}", "trash", "Remove", .Hug, 30.0, 2u64, .PeerCancelRemote(d.id.clone()))
+                }
+            }
+        }
+    }
+}
+
+fn draw_transfer_card(s: AppState, t: PeerTransfer, i: u64, mut v: ui.View<Msg>) {
+    let done = t.status == 2u64
+    let failed = t.status == 3u64
+    let stc = if done { c_good() } else if failed { c_bad() } else { c_accent2() }
+    let status_lbl = if done { "On this device" } else if failed { "Failed" } else if t.status == 1u64 { "Copying" } else { "Queued" }
+    let meta_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_muted())
+    let frac: f32 = if t.total_bytes > 0u64 { (t.done_bytes.to_f32() / t.total_bytes.to_f32()).clamp(0.0, 1.0) } else { 0.0 }
+    let stats = if done { "Copied to the local app library with sidecars".clone() } else if failed { if t.error.is_empty() { "Transfer failed".clone() } else { truncate(t.error.clone(), 80u64) } } else if t.total_bytes > 0u64 { "${format_bytes(t.done_bytes)} of ${format_bytes(t.total_bytes)}".clone() } else { "Waiting for the peer daemon..." .clone() }
+    v.row("tr_${i}", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 10.0, pad: ui.Insets.xy(11.0, 9.0), animate: true }) }) { mut v =>
+        icon_tile(mut v, "tr_ic", if done { "checkmark.circle.fill" } else { "arrow.down.circle" }, stc.scale_alpha(0.13), stc, 34.0, 9.0)
+        v.col("tr_body", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("tr_top", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                icon_pill(mut v, "tr_peer", "desktopcomputer", t.peer_name.clone(), c_cyan(), 9.0)
+                v.text("tr_title", truncate(t.name.clone(), 48u64), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                icon_pill(mut v, "tr_status", if done { "checkmark.circle.fill" } else { "arrow.down.circle" }, status_lbl, stc, 9.5)
+            }
+            v.row("tr_mid", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if t.total_bytes > 0u64 { ui.kit.progress_bar(mut v, "tr_bar_${i}", frac, 260.0, .Dark) }
+                v.text("tr_stats", stats, meta_st)
+                v.space()
+                if failed {
+                    action_button(mut v, "tr_retry_${i}", "arrow.clockwise", "Retry", .Hug, 28.0, 1u64, .PeerRetryTransfer(t.id.clone()))
+                }
+            }
+        }
+    }
+}
+
 fn draw_recent_row(s: AppState, h: HistoryItem, i: u64, mut v: ui.View<Msg>) {
     let row_st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 10.0, pad: ui.Insets.xy(11.0, 8.0), animate: true })
     let title_st = ts(mut v, 12.5, ui.FACE_MEDIUM, c_text())
@@ -1143,7 +1246,10 @@ fn draw_downloads(s: AppState, mut v: ui.View<Msg>) {
                 v.text("dl_sub", sub, sub_st)
             }
             v.space()
-            action_button(mut v, "dl_open_default", "folder", "Open download folder", .Hug, 36.0, 1u64, .OpenSettingsFolder)
+            action_button(mut v, "dl_open_local", "folder", "Open local folder", .Hug, 36.0, 1u64, .OpenSettingsFolder)
+        }
+        v.col("dl_dest_wrap", ui.Box { h: .Hug, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+            draw_peer_dest_row(s, "downloads".clone(), mut v)
         }
         v.scroll("dl_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
             if s.downloads.is_empty() {
@@ -1160,6 +1266,30 @@ fn draw_downloads(s: AppState, mut v: ui.View<Msg>) {
                 for i in 0..s.downloads.len() {
                     let d = s.downloads[i].clone()
                     draw_download_card(s, d, i, mut v)
+                }
+            }
+            let remote_n = s.peer_downloads.len()
+            if remote_n > 0u64 {
+                v.spacer("rdl_gap", .Fill, .Fixed { pt: 4.0 })
+                v.row("rdl_lbl_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.system_symbol("rdl_lbl_ic", "desktopcomputer", 15.0, 12.0, 1u8, ui.IconTint.Color { color: c_cyan() })
+                    v.text("rdl_lbl", "REMOTE MACHINE DOWNLOADS  -  ${remote_n}", section_st)
+                }
+                for i in 0..s.peer_downloads.len() {
+                    let d = s.peer_downloads[i].clone()
+                    if d.status == PEER_STATUS_REMOVED { continue }
+                    draw_remote_download_card(s, d, i, mut v)
+                }
+            }
+            if s.peer_transfers.len() > 0u64 {
+                v.spacer("tr_gap", .Fill, .Fixed { pt: 4.0 })
+                v.row("tr_lbl_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.system_symbol("tr_lbl_ic", "arrow.down.to.line", 15.0, 12.0, 1u8, ui.IconTint.Color { color: c_accent2() })
+                    v.text("tr_lbl", "DOWNLOAD TO THIS DEVICE  -  ${s.peer_transfers.len()}", section_st)
+                }
+                for i in 0..s.peer_transfers.len() {
+                    let tr = s.peer_transfers[i].clone()
+                    draw_transfer_card(s, tr, i, mut v)
                 }
             }
             if !s.history.is_empty() {
@@ -1918,6 +2048,115 @@ fn draw_android_tv_settings_card(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         v.text("atv_other_hint", "Streamyfin phone clients and other Jellyfin apps are managed in the Streamyfin & integrations section.".clone(), small_st)
+    }
+}
+
+fn draw_machines_settings_card(s: AppState, mut v: ui.View<Msg>) {
+    let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
+    let small_st = ts(mut v, 11.0, ui.FACE_REGULAR, c_faint())
+    let card = card_style(mut v)
+    let local_name = if s.serve_cfg.server_name.trim().is_empty() { s.serve_cfg.username.clone() } else { s.serve_cfg.server_name.clone() }
+    let local_id = if s.serve_cfg.server_id.len() >= 8u64 { s.serve_cfg.server_id[0u64..8u64].clone() } else { s.serve_cfg.server_id.clone() }
+    let online = peer_online_count(s.peers.clone())
+    v.col("card_machines", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
+        card_header(mut v, "cm_head", "desktopcomputer", "Machines", "Pair Torlink PCs peer-to-peer. User data and settings sync automatically (encrypted secrets included); media files stay on the machine that owns them unless you click Download to this device. Remote downloads always use the remote machine's default Torlink folder.")
+        v.row("cm_this_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_pill(mut v, "cm_this_pill", "checkmark.circle.fill", "This machine: ${truncate(local_name, 34u64)}", c_good(), 10.5)
+            v.text("cm_id", "ID ${local_id}", small_st)
+            v.space()
+            action_button(mut v, "cm_refresh", "arrow.clockwise", "Refresh", .Hug, 32.0, 1u64, .PeerRefresh)
+            action_button(mut v, "cm_sync", "arrow.triangle.2.circlepath", "Sync now", .Hug, 32.0, 1u64, .PeerSyncNow)
+        }
+        if !s.peer_msg.is_empty() {
+            let mc = if s.peer_msg_ok { c_good() } else { c_bad() }
+            v.text("cm_msg", truncate(s.peer_msg.clone(), 130u64), ts(mut v, 11.5, ui.FACE_MEDIUM, mc))
+        }
+        if !s.peer_pairing_code.is_empty() && !s.peer_qr_image.is_none() {
+            v.row("cm_qr_row", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                poster_card(mut v, "cm_qr_card", s.peer_qr_image, 96.0, 96.0, 8.0)
+                v.col("cm_qr_txt_col", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text("cm_qr_title", "Scan to pair".clone(), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                    v.text("cm_qr_url", truncate(serve_display_url(s), 64u64), small_st)
+                    v.text("cm_qr_hint", "The QR contains this machine's URL and the one-time pairing code. On the other PC open Settings > Machines and enter them within 5 minutes.".clone(), small_st)
+                }
+            }
+        }
+        v.row("cm_pair_code_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            action_button(mut v, "cm_start_pair", "key.fill", "Show pairing code", .Hug, 34.0, 1u64, .PeerStartPairing)
+            if !s.peer_pairing_code.is_empty() {
+                icon_pill(mut v, "cm_code_pill", "key.fill", "Code: ${s.peer_pairing_code}", c_warn(), 11.0)
+                v.text("cm_code_hint", "Enter this machine's URL ${serve_local_url(s.serve_cfg.port)} and this code on the other PC within 5 minutes.", small_st)
+            } else {
+                v.text("cm_code_hint", "Generate a one-time code on this machine, then enter it on the other PC with this machine's URL.", small_st)
+            }
+        }
+        v.row("cm_add_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let f_st = field_style(mut v)
+            let spec_url = ui.FieldSpec { w: .Fixed { pt: 310.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("cm_url", "http://100.x.y.z:8096", s.peer_url_input.clone(), spec_url, |move text| Msg.PeerUrlChanged(text))
+            let spec_code = ui.FieldSpec { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("cm_code", "pairing code", s.peer_code_input.clone(), spec_code, |move text| Msg.PeerCodeChanged(text))
+            action_button(mut v, "cm_pair_btn", "link", "Pair machine", .Hug, 36.0, 0u64, .PeerPairSubmit)
+        }
+        if !s.peer_candidates.is_empty() {
+            v.col("cm_disc_wrap", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                v.row("cm_disc_head", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.system_symbol("cm_disc_ic", "dot.radiowaves.left.and.right", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_accent2() })
+                    v.text("cm_disc_lbl", "TAILSCALE CANDIDATES".clone(), ts(mut v, 10.0, ui.FACE_SEMIBOLD, c_faint()))
+                }
+                let shown = if s.peer_candidates.len() > 6u64 { 6u64 } else { s.peer_candidates.len() }
+                for ci in 0..shown {
+                    let cand = s.peer_candidates[ci].clone()
+                    v.row("cm_disc_${ci}", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        icon_pill(mut v, "cm_disc_st", if cand.online { "checkmark.circle.fill" } else { "wifi.slash" }, if cand.online { "Online".clone() } else { "Offline".clone() }, if cand.online { c_good() } else { c_faint() }, 9.0)
+                        v.text("cm_disc_name", truncate(cand.name.clone(), 28u64), ts(mut v, 12.0, ui.FACE_MEDIUM, c_text()))
+                        v.text("cm_disc_url", truncate(cand.url.clone(), 42u64), small_st)
+                        v.space()
+                        action_button(mut v, "cm_disc_use_${ci}", "arrow.right.circle", "Use URL", .Hug, 28.0, 1u64, .PeerUseCandidate(cand.url.clone()))
+                    }
+                }
+            }
+        }
+        v.row("cm_list_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("cm_list_lbl", "PAIRED MACHINES".clone(), ts(mut v, 10.0, ui.FACE_SEMIBOLD, c_faint()))
+            icon_pill(mut v, "cm_count", "desktopcomputer", "${online} online / ${s.peers.len()} paired", if online > 0u64 { c_good() } else { c_faint() }, 9.5)
+            v.space()
+            let dst = "This PC".clone()
+            for pp in s.peers.clone() {
+                if pp.id == s.download_dest { dst = pp.name.clone() }
+            }
+            v.text("cm_dest_now", "Downloads save to: ${truncate(dst, 32u64)}", small_st)
+        }
+        if s.peers.is_empty() {
+            v.text("cm_empty", "No machines paired yet. Press Show pairing code here and enter the URL + code on the other Torlink PC, or enter the other PC's URL + code above.", desc_st)
+        } else {
+            for i in 0..s.peers.len() {
+                let p = s.peers[i].clone()
+                let row_st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0), animate: true })
+                v.row("cm_peer_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                    icon_tile(mut v, "cm_peer_ic", "desktopcomputer", if p.online { c_good().scale_alpha(0.14) } else { c_faint().scale_alpha(0.10) }, if p.online { c_good() } else { c_faint() }, 30.0, 8.0)
+                    v.col("cm_peer_info", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                        v.row("cm_peer_top", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("nm", truncate(p.name.clone(), 32u64), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                            icon_pill(mut v, "st", if p.online { "checkmark.circle.fill" } else { "wifi.slash" }, if p.online { "Online".clone() } else { "Offline".clone() }, if p.online { c_good() } else { c_faint() }, 9.0)
+                            if p.library_count > 0u64 { icon_pill(mut v, "lib", "folder", "${p.library_count} remote items", c_accent2(), 9.0) }
+                        }
+                        let sync_lbl = if p.online {
+                            if p.last_sync == 0u64 { "Syncing...".clone() } else { "Synced ${peer_sync_ago(p.last_sync, s.now_secs)}".clone() }
+                        } else if p.last_seen > 0u64 {
+                            "Offline - last seen ${peer_sync_ago(p.last_seen, s.now_secs)}".clone()
+                        } else { "Offline".clone() }
+                        let sub = "${p.url}  -  ${sync_lbl}".clone()
+                        v.text("cm_peer_sub", truncate(sub, 96u64), small_st)
+                    }
+                    v.space()
+                    let is_dest = s.download_dest == p.id
+                    action_button(mut v, "cm_dest_${i}", if is_dest { "checkmark.circle.fill" } else { "arrow.down.to.line" }, if is_dest { "Download dest" } else { "Set destination" }, .Hug, 30.0, if is_dest { 4u64 } else { 3u64 }, .PeerSetDest(if is_dest { "__local".clone() } else { p.id.clone() }))
+                    action_button(mut v, "cm_rem_${i}", "trash", "Remove", .Hug, 30.0, 2u64, .PeerRemove(p.id.clone()))
+                }
+            }
+        }
+        v.text("cm_hint", "Pairwise mesh: each machine pairs directly with the others. Media files are never copied automatically; use Download to this device from the Local Library right-click menu to copy a remote item. Settings like download folders, ports and autostart stay local to each machine.".clone(), small_st)
     }
 }
 
@@ -2704,6 +2943,7 @@ fn settings_section_symbol(sec: u64) -> str {
         SETTINGS_SEC_AI => "sparkles".clone(),
         SETTINGS_SEC_DOWNLOADS => "bolt.fill".clone(),
         SETTINGS_SEC_SOURCES => "globe".clone(),
+        SETTINGS_SEC_MACHINES => "desktopcomputer".clone(),
         _ => "info.circle".clone(),
     }
 }
@@ -2720,6 +2960,7 @@ fn settings_section_title(sec: u64) -> str {
         SETTINGS_SEC_AI => "AI Assistant".clone(),
         SETTINGS_SEC_DOWNLOADS => "Downloads & engine".clone(),
         SETTINGS_SEC_SOURCES => "Search sources".clone(),
+        SETTINGS_SEC_MACHINES => "Machines".clone(),
         SETTINGS_SEC_ABOUT => "About Torlink Desktop".clone(),
         _ => "Settings".clone(),
     }
@@ -2737,6 +2978,7 @@ fn settings_section_subtitle(sec: u64) -> str {
         SETTINGS_SEC_AI => "Subscription provider, model, daily AI picks, memory tools and AI automation status.".clone(),
         SETTINGS_SEC_DOWNLOADS => "Download folder, extra announce trackers, aria2 engine status and sequential/seeding preferences.".clone(),
         SETTINGS_SEC_SOURCES => "Built-in torrent indexers and custom RSS feeds checked by every search.".clone(),
+        SETTINGS_SEC_MACHINES => "Pair Torlink PCs peer-to-peer: shared user data/settings, remote downloads, remote streaming and explicit download-to-device transfers. Media files never sync automatically.".clone(),
         SETTINGS_SEC_ABOUT => "Version, credits, license information and the active config.json path.".clone(),
         _ => "Configure Torlink Desktop.".clone(),
     }
@@ -2754,6 +2996,7 @@ fn settings_section_tone(sec: u64) -> ui.Color {
         SETTINGS_SEC_AI => ui.Color.srgb(251u8, 191u8, 36u8, 1.0),
         SETTINGS_SEC_DOWNLOADS => c_blue(),
         SETTINGS_SEC_SOURCES => c_accent(),
+        SETTINGS_SEC_MACHINES => c_cyan(),
         _ => c_muted(),
     }
 }
@@ -2921,7 +3164,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
     let f = s.settings_filter.trim().clone()
     let searching = !f.is_empty()
-    let selected = if s.settings_section > SETTINGS_SEC_ABOUT { SETTINGS_SEC_ABOUT } else { s.settings_section }
+    let selected = if s.settings_section > SETTINGS_SEC_MACHINES { SETTINGS_SEC_MACHINES } else { s.settings_section }
     let show_updates = f.is_empty() || local_contains_ci("updates update version auto install restart release changelog".clone(), f.clone())
     let show_app = f.is_empty() || local_contains_ci("app system tray close notifications single instance background prefetch cache data folder installed portable".clone(), f.clone())
     let show_serve = f.is_empty() || local_contains_ci("streamyfin server jellyfin tailscale qr pair client lan password port access streamystats seerr marlin integrations".clone(), f.clone())
@@ -2934,6 +3177,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let show_trackers = f.is_empty() || local_contains_ci("trackers announce magnet udp".clone(), f.clone())
     let show_sources = f.is_empty() || local_contains_ci("search sources indexers custom rss feeds providers".clone(), f.clone())
     let show_engine = f.is_empty() || local_contains_ci("engine aria2 seeding rpc data cache sequential priority clear history".clone(), f.clone())
+    let show_machines = f.is_empty() || local_contains_ci("machines machine peer peers pair pairing sync remote download destination stream multi pc computer interop".clone(), f.clone())
     let show_about = f.is_empty() || local_contains_ci("about version credits info license config path".clone(), f.clone())
     let matched = 0u64
     if show_updates { matched += 1u64 }
@@ -2946,6 +3190,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     if show_local { matched += 1u64 }
     if show_folder || show_trackers || show_engine { matched += 1u64 }
     if show_sources { matched += 1u64 }
+    if show_machines { matched += 1u64 }
     if show_about { matched += 1u64 }
 
     let u_badge = if searching { if show_updates { "match".clone() } else { "".clone() } } else if s.update_available { "New".clone() } else { "".clone() }
@@ -2959,6 +3204,8 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let ai_badge = if searching { if show_ai { "match".clone() } else { "".clone() } } else if !s.config.ai_provider.trim().is_empty() { "On".clone() } else { "Off".clone() }
     let dl_badge = if searching { if show_folder || show_trackers || show_engine { "match".clone() } else { "".clone() } } else if s.engine_ready { "Live".clone() } else { "".clone() }
     let so_badge = if searching { if show_sources { "match".clone() } else { "".clone() } } else { "${s.sources.len() + s.custom.len()}".clone() }
+    let mac_online = peer_online_count(s.peers.clone())
+    let mac_badge = if searching { if show_machines { "match".clone() } else { "".clone() } } else if s.peers.is_empty() { "".clone() } else { "${mac_online}/${s.peers.len()}".clone() }
     let ab_badge = if searching { if show_about { "match".clone() } else { "".clone() } } else { "".clone() }
     let badge_tone = if searching { c_accent2() } else { c_faint() }
 
@@ -3016,6 +3263,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
                     settings_nav_group(mut v, "sg_integrations", "INTEGRATIONS".clone())
                     settings_nav_item(mut v, "set_nav_streamyfin", "play.circle", "Streamyfin server", SETTINGS_SEC_STREAMYFIN, !searching && selected == SETTINGS_SEC_STREAMYFIN, settings_section_tone(SETTINGS_SEC_STREAMYFIN), sy_badge.clone(), if s.serve_status.running { c_good() } else if s.serve_cfg.enabled { c_warn() } else { c_faint() })
                     settings_nav_item(mut v, "set_nav_androidtv", "tv", "Jellyfin Android TV", SETTINGS_SEC_ANDROIDTV, !searching && selected == SETTINGS_SEC_ANDROIDTV, settings_section_tone(SETTINGS_SEC_ANDROIDTV), atv_badge.clone(), if s.serve_status.running { c_good() } else if s.serve_cfg.enabled { c_warn() } else { c_faint() })
+                    settings_nav_item(mut v, "set_nav_machines", "desktopcomputer", "Machines", SETTINGS_SEC_MACHINES, !searching && selected == SETTINGS_SEC_MACHINES, settings_section_tone(SETTINGS_SEC_MACHINES), mac_badge.clone(), if mac_online > 0u64 { c_good() } else { c_faint() })
                     settings_nav_item(mut v, "set_nav_search", "magnifyingglass", "Search & Marlin", SETTINGS_SEC_SEARCH, !searching && selected == SETTINGS_SEC_SEARCH, settings_section_tone(SETTINGS_SEC_SEARCH), se_badge.clone(), if !s.marlin_token_input.trim().is_empty() { c_good() } else { c_faint() })
                     settings_nav_item(mut v, "set_nav_streaming", "tv", "Streaming & TMDB", SETTINGS_SEC_STREAMING, !searching && selected == SETTINGS_SEC_STREAMING, settings_section_tone(SETTINGS_SEC_STREAMING), st_badge.clone(), if s.stream_data.api_key.is_empty() { c_warn() } else { c_good() })
                     v.spacer("set_nav_gap2", .Fill, .Fixed { pt: 2.0 })
@@ -3072,6 +3320,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
                         if show_trackers { draw_trackers_card(s, mut v) }
                         if show_sources { draw_sources_card(s, mut v) }
                         if show_engine { draw_engine_card(s, mut v) }
+                        if show_machines { draw_machines_settings_card(s, mut v) }
                         if show_about { draw_about_card(s, mut v) }
                     } else if selected == SETTINGS_SEC_UPDATES {
                         draw_update_card(s, mut v)
@@ -3095,6 +3344,8 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
                         draw_engine_card(s, mut v)
                     } else if selected == SETTINGS_SEC_SOURCES {
                         draw_sources_card(s, mut v)
+                    } else if selected == SETTINGS_SEC_MACHINES {
+                        draw_machines_settings_card(s, mut v)
                     } else {
                         draw_about_card(s, mut v)
                     }

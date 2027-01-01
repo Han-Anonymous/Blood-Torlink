@@ -483,6 +483,68 @@ try {
     Assert $meshOk "three-machine mesh did not converge (pair counts, library, settings, local downloadDir)"
     # C downloads a remote item through A as its download destination (offline queue + reconnect already exercised via sync-once).
     Write-Host 'ok: three-machine pairwise mesh converged (2 peers each, library + settings)'
+    # Sync status file is exposed for the UI (pull-first counts, trigger, duration, online peers).
+    function Read-SyncStatus([string]$prof) {
+        $path = Get-ProfileFile $prof 'data\peer-sync-status.tsv'
+        $map = @{}
+        if (Test-Path $path) {
+            foreach ($line in Get-Content $path -ErrorAction SilentlyContinue) {
+                $f = $line -split "`t"
+                if ($f.Length -ge 2) { $map[$f[0]] = $f[1] }
+            }
+        }
+        return $map
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(4)
+    $statusOk = $false
+    $stA = @{}; $stB = @{}; $stC = @{}
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $stA = Read-SyncStatus 'a'
+        $stB = Read-SyncStatus 'b'
+        $stC = Read-SyncStatus 'c'
+        if ($stA['running'] -eq '0' -and $stB['running'] -eq '0' -and $stC['running'] -eq '0' `
+            -and $stA['peers_total'] -eq '2' -and $stB['peers_total'] -eq '2' -and $stC['peers_total'] -eq '2' `
+            -and $stA['last_ok'] -eq '1' -and $stB['last_ok'] -eq '1' -and $stC['last_ok'] -eq '1') {
+            $statusOk = $true; break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert $statusOk "sync status missing/invalid: A=$($stA | Out-String) B=$($stB | Out-String) C=$($stC | Out-String)"
+    Assert ($stA['tick_id'] -and [int]$stA['tick_id'] -gt 0 -and $stB['tick_id'] -and $stC['tick_id']) "sync status tick ids missing"
+    Assert ($stA['trigger'] -match '^(auto|event|manual|full)$') "A sync status trigger invalid"
+    # Event-driven wake: local save + wake marker on B reaches A and C near-instantly (incoming POST also wakes receivers).
+    $marker = "realtime-wake-marker-$(Get-Random)"
+    $savedB = Get-ProfileFile 'b' 'data\search-saved.tsv'
+    [IO.File]::AppendAllText($savedB, "$marker`n")
+    [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\peer-sync-wake-event.txt'), "1`n")
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $deadline = [DateTime]::UtcNow.AddMilliseconds(1500)
+    $wakeOk = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $sa = Get-Content (Get-ProfileFile 'a' 'data\search-saved.tsv') -Raw -ErrorAction SilentlyContinue
+        $sc = Get-Content (Get-ProfileFile 'c' 'data\search-saved.tsv') -Raw -ErrorAction SilentlyContinue
+        if ($sa -match $marker -and $sc -match $marker) { $wakeOk = $true; break }
+        Start-Sleep -Milliseconds 40
+    }
+    $sw.Stop()
+    Assert $wakeOk "event wake did not propagate saved-search change to A and C within 1.5s"
+    Write-Host "ok: sync status exposed; event wake propagated to A and C in $($sw.ElapsedMilliseconds) ms"
+    # Full resync wakes immediately, resets per-peer cursors/push counters and re-pushes merged records.
+    $beforeFull = Read-SyncStatus 'a'
+    [IO.File]::WriteAllText((Get-ProfileFile 'a' 'data\peer-sync-wake-full.txt'), "1`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    $fullSeen = $false
+    $fullStatus = @{}
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $s = Read-SyncStatus 'a'
+        if ($s['trigger'] -eq 'full' -and $s['running'] -eq '0' -and [int]$s['tick_id'] -gt [int]$beforeFull['tick_id']) {
+            $fullSeen = $true; $fullStatus = $s; break
+        }
+        Start-Sleep -Milliseconds 40
+    }
+    Assert $fullSeen "full resync wake did not run"
+    Assert ($fullStatus['last_ok'] -eq '1' -and [int]$fullStatus['pushed'] -gt 0) "full resync did not re-push merged records"
+    Write-Host "ok: full resync ran immediately (pushed $($fullStatus['pushed']) record(s), $($fullStatus['duration_ms']) ms)"
     Write-Host 'PASS: peer interop test complete'
 } finally {
     foreach ($p in $procs) { Stop-ProcessSafe $p }

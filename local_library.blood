@@ -357,10 +357,12 @@ priv fn local_state_apply(item_id: str, pos_ticks: u64, played: bool, fav: bool,
         let path = serve_control_path()
         let prev = match local_read_text(path.clone()) { .Some(v) => v, .None => "".clone() }
         let line = "state\t${item_id}\t${pos_ticks}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${now}\n".clone()
-        return match (try std.sys.write_text(path, "${prev}${line}".clone())) {
+        let ok = match (try std.sys.write_text(path, "${prev}${line}".clone())) {
             .Ok(_) => true,
             .Err(_) => false,
         }
+        if ok { peer_request_sync() }
+        return ok
     }
     match (try std.sys.Fs.make_dir_all(data_dir())) {
         .Ok(_) => (),
@@ -382,10 +384,12 @@ priv fn local_state_apply(item_id: str, pos_ticks: u64, played: bool, fav: bool,
     if !found {
         out.push("${item_id}\t${pos_ticks}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${now}\n")
     }
-    match (try std.sys.write_text(local_state_tsv_path(), out)) {
+    let ok = match (try std.sys.write_text(local_state_tsv_path(), out)) {
         .Ok(_) => true,
         .Err(_) => false,
     }
+    if ok { peer_request_sync() }
+    ok
 }
 
 pub fn local_split_path(path: str) -> (str, str) {

@@ -558,10 +558,12 @@ pub fn search_saved_save(list: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs
         if clean.is_empty() || text.contains("${clean}\n") { continue }
         text.push("${clean}\n")
     }
-    match (try std.sys.write_text(search_saved_path(), text)) {
+    let ok = match (try std.sys.write_text(search_saved_path(), text)) {
         .Ok(_) => true,
         .Err(_) => false,
     }
+    if ok { peer_request_sync() }
+    ok
 }
 
 pub fn search_saved_add(q: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -624,7 +626,7 @@ pub fn search_history_append(source: str, query: str, result_count: u64, ts: u64
         prev.clone()
     }
     match (try std.sys.write_text(search_history_path(), "${text}${line}".clone())) {
-        .Ok(_) => (),
+        .Ok(_) => peer_request_sync(),
         .Err(_) => (),
     }
 }
@@ -634,10 +636,12 @@ pub fn search_history_clear() -> bool needs { std.sys.Env, std.sys.Fs } {
         .Ok(_) => (),
         .Err(_) => return false,
     }
-    match (try std.sys.write_text(search_history_path(), "".clone())) {
+    let ok = match (try std.sys.write_text(search_history_path(), "".clone())) {
         .Ok(_) => true,
         .Err(_) => false,
     }
+    if ok { peer_request_sync() }
+    ok
 }
 
 pub fn search_analyze(rows: Vec<SearchHistoryRow>, now: u64) -> SearchAnalytics {

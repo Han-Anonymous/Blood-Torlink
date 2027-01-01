@@ -809,7 +809,9 @@ pub fn save_stream_data(data: StreamData) -> bool needs { std.sys.Env, std.sys.F
         copy.os_api_key_protected = "".clone()
     }
     let text = std.json.encode<StreamData>(copy)
-    stream_write_result(stream_store_path(), text)
+    let ok = stream_write_result(stream_store_path(), text)
+    if ok { peer_request_sync() }
+    ok
 }
 
 // ---------------- streaming sources (StreamBERT PLAYER_SOURCES) ----------------

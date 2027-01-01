@@ -80,6 +80,22 @@ struct PeerSyncRec {
     tombstone: bool = false,
 }
 
+pub struct PeerSyncStatus {
+    pub running: bool = false,
+    pub tick_id: u64 = 0u64,
+    pub last_attempt: u64 = 0u64,
+    pub last_sync: u64 = 0u64,
+    pub last_ok: bool = false,
+    pub trigger: str = "",
+    pub pulled: u64 = 0u64,
+    pub pushed: u64 = 0u64,
+    pub local_changed: u64 = 0u64,
+    pub peers_online: u64 = 0u64,
+    pub peers_total: u64 = 0u64,
+    pub duration_ms: u64 = 0u64,
+    pub message: str = "",
+}
+
 struct LocalPeerJob {
     id: str = "",
     gid: str = "",
@@ -113,6 +129,100 @@ pub fn peer_remote_secrets_path() -> str needs { std.sys.Env } { "${data_dir()}\
 pub fn peer_secret_sent_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-secret-sent.tsv" }
 pub fn peer_transfer_cache_dir() -> str needs { std.sys.Env } { "${local_app_data()}\\torlink\\cache\\peer-transfers" }
 pub fn peer_custom_names_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-custom-names.tsv" }
+pub fn peer_sync_status_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-sync-status.tsv" }
+pub fn peer_sync_wake_path(mode: str) -> str needs { std.sys.Env } { "${data_dir()}\\peer-sync-wake-${mode}.txt" }
+
+/// Event-driven sync signal: the background peer loop wakes within ~150 ms and
+/// runs a pull-all-then-push-merged cycle instead of waiting for the heartbeat.
+pub fn peer_request_sync_mode(mode: str) needs { std.sys.Env, std.sys.Fs } {
+    if !(std.sys.Fs.exists(peer_peers_path()) ?? false) { return }
+    let m = if mode == "full" || mode == "manual" { mode } else { "event".clone() }
+    let _ = peer_write_text(peer_sync_wake_path(m), "1\n".clone())
+}
+pub fn peer_request_sync() needs { std.sys.Env, std.sys.Fs } { peer_request_sync_mode("event".clone()) }
+pub fn peer_request_manual_sync() needs { std.sys.Env, std.sys.Fs } { peer_request_sync_mode("manual".clone()) }
+pub fn peer_request_full_sync() needs { std.sys.Env, std.sys.Fs } { peer_request_sync_mode("full".clone()) }
+
+fn peer_take_sync_wake() -> str needs { std.sys.Env, std.sys.Fs } {
+    for mode in ["full".clone(), "manual".clone(), "event".clone()] {
+        let p = peer_sync_wake_path(mode.clone())
+        if std.sys.Fs.exists(p.clone()) ?? false {
+            peer_remove_file(p)
+            return mode.clone()
+        }
+    }
+    "".clone()
+}
+
+pub fn peer_load_sync_status() -> PeerSyncStatus needs { std.sys.Env, std.sys.Fs } {
+    let st = PeerSyncStatus {}
+    let text = match peer_read_opt(peer_sync_status_path()) {
+        .Some(t) => t,
+        .None => return st,
+    }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 2u64 { continue }
+        let k = f[0u64].trim().clone()
+        let v = f[1u64].trim().clone()
+        if k == "running" { st.running = v == "1" }
+        else if k == "tick_id" { st.tick_id = parse_u64_loose(v) }
+        else if k == "last_attempt" { st.last_attempt = parse_u64_loose(v) }
+        else if k == "last_sync" { st.last_sync = parse_u64_loose(v) }
+        else if k == "last_ok" { st.last_ok = v == "1" }
+        else if k == "trigger" { st.trigger = peer_clean(v) }
+        else if k == "pulled" { st.pulled = parse_u64_loose(v) }
+        else if k == "pushed" { st.pushed = parse_u64_loose(v) }
+        else if k == "local_changed" { st.local_changed = parse_u64_loose(v) }
+        else if k == "peers_online" { st.peers_online = parse_u64_loose(v) }
+        else if k == "peers_total" { st.peers_total = parse_u64_loose(v) }
+        else if k == "duration_ms" { st.duration_ms = parse_u64_loose(v) }
+        else if k == "message" { st.message = peer_clean(v) }
+    }
+    st
+}
+
+fn peer_save_sync_status(st: PeerSyncStatus) needs { std.sys.Env, std.sys.Fs } {
+    let text = ""
+    text.push("running\t${if st.running { "1" } else { "0" }}\n")
+    text.push("tick_id\t${st.tick_id}\n")
+    text.push("last_attempt\t${st.last_attempt}\n")
+    text.push("last_sync\t${st.last_sync}\n")
+    text.push("last_ok\t${if st.last_ok { "1" } else { "0" }}\n")
+    text.push("trigger\t${peer_clean(st.trigger.clone())}\n")
+    text.push("pulled\t${st.pulled}\n")
+    text.push("pushed\t${st.pushed}\n")
+    text.push("local_changed\t${st.local_changed}\n")
+    text.push("peers_online\t${st.peers_online}\n")
+    text.push("peers_total\t${st.peers_total}\n")
+    text.push("duration_ms\t${st.duration_ms}\n")
+    text.push("message\t${peer_clean(st.message.clone())}\n")
+    let _ = peer_write_text(peer_sync_status_path(), text)
+}
+
+pub fn peer_sync_status_label(st: PeerSyncStatus, online: u64, total: u64, pending: bool) -> str {
+    if total == 0u64 { return "Not paired".clone() }
+    if pending || st.running { return "Syncing...".clone() }
+    if st.last_attempt == 0u64 { return "Waiting for first sync".clone() }
+    if online == 0u64 { return "All machines offline".clone() }
+    if st.last_ok { return "Up to date".clone() }
+    if online < total { return "${online}/${total} synced".clone() }
+    "Sync issue".clone()
+}
+
+pub fn peer_sync_status_detail(st: PeerSyncStatus, online: u64, total: u64, now: u64, pending: bool) -> str {
+    if pending || st.running { return "Pulling from all machines first, then pushing merged changes...".clone() }
+    if total == 0u64 { return "Pair another PC to sync user data and settings automatically.".clone() }
+    if st.last_attempt == 0u64 { return "Changes nudge sync immediately; background heartbeat runs every 2 seconds.".clone() }
+    let trig = "auto".clone()
+    if st.trigger == "manual" { trig = "manual".clone() }
+    else if st.trigger == "full" { trig = "full resync".clone() }
+    else if st.trigger == "event" { trig = "after change".clone() }
+    let out = "Last sync ${peer_sync_ago(st.last_sync, now)} - pulled ${st.pulled}, pushed ${st.pushed} - ${trig} - ${st.duration_ms} ms".clone()
+    if !st.message.is_empty() { out.push(" - ${st.message}") }
+    out
+}
 
 fn peer_read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read_text(path)?) } catch {
@@ -376,6 +486,7 @@ pub fn peer_rename(id: str, new_name: str) -> bool needs { std.sys.Env, std.sys.
     if !tr.is_empty() {
         let _ = peer_write_text(peer_transfers_path(), peer_rename_table_label(tr, id, 1u64, 2u64, clean))
     }
+    peer_request_sync()
     true
 }
 
@@ -412,6 +523,7 @@ pub fn peer_remove(id: str) -> bool needs { std.sys.Env, std.sys.Fs, SecretSys }
     if peer_download_dest_get() == id {
         let _ = peer_download_dest_set("".clone())
     }
+    if saved { peer_request_sync() }
     saved
 }
 
@@ -564,6 +676,7 @@ pub fn peer_pair_with(url_raw: str, code: str, local_url: str) -> Result<PeerInf
     p.last_sync = peer_now_secs()
     p.online = true
     if !peer_save_peer(p.clone()) { return .Err("Could not save paired machine".clone()) }
+    peer_request_sync_mode("manual".clone())
     .Ok(p)
 }
 
@@ -908,7 +1021,9 @@ pub fn peer_remote_download_control(machine_id: str, id: str, op: str) -> bool n
     peer_data_dir_ensure()
     let path = peer_remote_download_controls_path()
     let prev = match peer_read_opt(path.clone()) { .Some(t) => t, .None => "".clone() }
-    peer_write_text(path, "${prev}${peer_clean(machine_id)}\t${peer_clean(id)}\t${peer_clean(op)}\n".clone())
+    let ok = peer_write_text(path, "${prev}${peer_clean(machine_id)}\t${peer_clean(id)}\t${peer_clean(op)}\n".clone())
+    if ok { peer_request_sync() }
+    ok
 }
 
 pub fn peer_remote_download_enqueue(peer: PeerInfo, id: str, name: str, magnet: str, source: str, now: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -932,7 +1047,9 @@ pub fn peer_remote_download_enqueue(peer: PeerInfo, id: str, name: str, magnet: 
         added_at: now,
         dispatched: false,
     })
-    peer_save_remote_downloads(out)
+    let ok = peer_save_remote_downloads(out)
+    if ok { peer_request_sync() }
+    ok
 }
 
 pub fn peer_remote_download_retry(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -957,7 +1074,10 @@ pub fn peer_remote_download_retry(id: str) -> bool needs { std.sys.Env, std.sys.
             out.push(j.clone())
         }
     }
-    if found { let _ = peer_save_remote_downloads(out) }
+    if found {
+        let _ = peer_save_remote_downloads(out)
+        peer_request_sync()
+    }
     found
 }
 
@@ -2147,17 +2267,21 @@ fn peer_status_update(p: PeerInfo) needs { std.sys.Env, std.sys.Fs, SecretSys } 
     let _ = peer_save_peer(p);
 }
 
-fn peer_sync_with(peer: PeerInfo, local_id: str, recs_in: Vec<PeerSyncRec>, now_ms: u64, now_secs: u64) -> (Vec<PeerSyncRec>, PeerInfo) needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys, ServeSys, PeerSys, std.sys.Clock } {
+/// Phase 1 (pull): fetch changed records from one peer and merge them into the
+/// in-memory record store. All peers are pulled before anything is applied or pushed.
+fn peer_sync_pull(peer: PeerInfo, local_id: str, recs_in: Vec<PeerSyncRec>, now_secs: u64, full: bool) -> (Vec<PeerSyncRec>, PeerInfo, u64, bool) needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys, std.sys.Clock } {
     let recs = recs_in.clone()
     let p = peer.clone()
-    let changed = false
-    // Pull remote records.
-    let curl = "${p.url}/peer/v1/sync?since=${p.cursor}"
+    let pulled = 0u64
+    let ok = false
+    let since = if full { 0u64 } else { p.cursor }
+    let curl = "${p.url}/peer/v1/sync?since=${since}"
     match peer_http_json("GET".clone(), curl, local_id.clone(), p.secret.clone(), "".clone(), 10000u64) {
         .Ok((code, text)) => if code >= 200u16 && code < 300u16 {
             p.online = true
             p.last_seen = now_secs
             p.last_sync = now_secs
+            ok = true
             if (try std.json.decode<PeerSyncGetResp>(text.clone())) is .Ok(resp) {
                 let remote_name = resp.machine_name.trim().clone()
                 if !remote_name.is_empty() && remote_name != p.name
@@ -2167,73 +2291,97 @@ fn peer_sync_with(peer: PeerInfo, local_id: str, recs_in: Vec<PeerSyncRec>, now_
                 for r in resp.records.clone() {
                     let (r2, ch) = peer_sync_merge_remote(recs.clone(), r.key.clone(), r.value.clone(), r.updated_at, r.origin.clone(), r.tombstone)
                     recs = r2
-                    if ch { changed = true }
+                    if ch { pulled += 1u64 }
                 }
-                if resp.cursor > p.cursor { p.cursor = resp.cursor }
+                if full { p.cursor = resp.cursor }
+                else if resp.cursor > p.cursor { p.cursor = resp.cursor }
             }
         } else {
             p.online = false
         },
         .Err(_) => { p.online = false },
     }
-    // Push local non-secret records changed since last push cursor.
-    if p.online {
-        let push = "{\"records\":[".clone()
-        let pushed_any = false
-        for r in recs.clone() {
-            if r.origin != local_id || r.rev <= p.push_rev || r.key.starts_with("secret:") { continue }
-            if pushed_any { push.push(",") }
-            pushed_any = true
-            push.push("{\"key\":${jstr(r.key.clone())},\"value\":${jstr(r.value.clone())},\"updated_at\":${r.updated_at},\"origin\":${jstr(r.origin.clone())},\"rev\":${r.rev},\"tombstone\":${if r.tombstone { "true" } else { "false" }}}")
-        }
-        push.push("]}")
-        if pushed_any {
-            match peer_http_json("POST".clone(), "${p.url}/peer/v1/sync", local_id.clone(), p.secret.clone(), push, 12000u64) {
-                .Ok((code, _)) => if code >= 200u16 && code < 300u16 {
-                    let mx = peer_sync_max_rev(recs.clone())
-                    if mx > p.push_rev { p.push_rev = mx; changed = true }
-                },
-                .Err(_) => (),
-            }
-        }
-        // Encrypted secrets: TMDB and OpenSubtitles. Send only when changed.
-        let sd = load_stream_data()
-        let secrets: Vec<(str, str)> = [
-            ("tmdb".clone(), sd.api_key.clone()),
-            ("opensubtitles".clone(), sd.os_api_key.clone()),
-        ]
-        for (name, plain) in secrets {
-            if plain.is_empty() { continue }
-            let sig = cache_hash_hex("${name}|${plain}".clone())
-            let old_sig = peer_secret_sent_get(p.id.clone(), name.clone())
-            if old_sig == sig { continue }
-            let enc = peer_encrypt_hex(plain.clone(), p.secret.clone())
-            if enc.is_empty() { continue }
-            let rec_key = "secret:${peer_clean(local_id.clone())}:${name}"
-            let ts = if now_ms > 0u64 { now_ms } else { 1u64 }
-            let body = "{\"records\":[{\"key\":${jstr(rec_key)},\"value\":${jstr(enc)},\"updated_at\":${ts},\"origin\":${jstr(local_id.clone())},\"rev\":1,\"tombstone\":false}]}"
-            match peer_http_json("POST".clone(), "${p.url}/peer/v1/sync", local_id.clone(), p.secret.clone(), body, 12000u64) {
-                .Ok((code, _)) => if code >= 200u16 && code < 300u16 {
-                    peer_secret_sent_set(p.id.clone(), name.clone(), sig)
-                },
-                .Err(_) => (),
-            }
-        }
-    }
-    // Merge in-memory recs (pulled records) into the file, preserving any
-    // inbound remote records C may have accepted concurrently.
+    (recs, p, pulled, ok)
+}
+
+/// Merge the in-memory pulled/updated records into the on-disk record store,
+/// preserving any records remote peers POSTed to us while we were pulling.
+fn peer_sync_persist_merged(recs: Vec<PeerSyncRec>) -> Vec<PeerSyncRec> needs { std.sys.Env, std.sys.Fs, SecretSys } {
     let fresh = peer_sync_load_records()
-    let merged_file = fresh.clone()
-    let file_changed = false
+    let merged = fresh.clone()
+    let changed = false
     for r in recs.clone() {
-        let (m2, ch) = peer_sync_merge_remote(merged_file.clone(), r.key.clone(), r.value.clone(), r.updated_at, r.origin.clone(), r.tombstone)
-        merged_file = m2
-        if ch { file_changed = true }
+        let (m2, ch) = peer_sync_merge_remote(merged.clone(), r.key.clone(), r.value.clone(), r.updated_at, r.origin.clone(), r.tombstone)
+        merged = m2
+        if ch { changed = true }
     }
-    if file_changed || changed { let _ = peer_sync_save_records(merged_file) }
-    let final_recs = peer_sync_load_records()
-    peer_sync_apply_local(final_recs.clone(), local_id.clone(), now_secs)
-    (final_recs, p)
+    if changed { let _ = peer_sync_save_records(merged) }
+    peer_sync_load_records()
+}
+
+/// Phase 2 (push): send every non-secret record changed since this peer's push
+/// cursor. This includes records pulled from other machines (GitHub-style merge
+/// forwarding), so a star/mesh peer relays merged changes to every reachable peer.
+fn peer_sync_push(peer: PeerInfo, local_id: str, recs: Vec<PeerSyncRec>, now_ms: u64) -> (PeerInfo, u64, bool) needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys, PeerSys, std.sys.Clock } {
+    let p = peer.clone()
+    let pushed = 0u64
+    let ok = true
+    if !p.online { return (p, 0u64, false) }
+    let max_rev = 0u64
+    for r in recs.clone() {
+        if r.key.starts_with("secret:") { continue }
+        if r.rev > max_rev { max_rev = r.rev }
+    }
+    let push = "{\"records\":[".clone()
+    let pushed_any = false
+    let send_count = 0u64
+    for r in recs.clone() {
+        if r.key.starts_with("secret:") { continue }
+        if r.rev <= p.push_rev { continue }
+        if r.origin == p.id { continue }
+        if pushed_any { push.push(",") }
+        pushed_any = true
+        send_count += 1u64
+        push.push("{\"key\":${jstr(r.key.clone())},\"value\":${jstr(r.value.clone())},\"updated_at\":${r.updated_at},\"origin\":${jstr(r.origin.clone())},\"rev\":${r.rev},\"tombstone\":${if r.tombstone { "true" } else { "false" }}}")
+    }
+    push.push("]}")
+    if pushed_any {
+        match peer_http_json("POST".clone(), "${p.url}/peer/v1/sync", local_id.clone(), p.secret.clone(), push, 12000u64) {
+            .Ok((code, _)) => if code >= 200u16 && code < 300u16 {
+                pushed = send_count
+                if max_rev > p.push_rev { p.push_rev = max_rev }
+            } else {
+                ok = false
+            },
+            .Err(_) => { ok = false },
+        }
+    } else if max_rev > p.push_rev {
+        p.push_rev = max_rev
+    }
+    // Encrypted secrets: TMDB and OpenSubtitles. Send only when changed.
+    let sd = load_stream_data()
+    let secrets: Vec<(str, str)> = [
+        ("tmdb".clone(), sd.api_key.clone()),
+        ("opensubtitles".clone(), sd.os_api_key.clone()),
+    ]
+    for (name, plain) in secrets {
+        if plain.is_empty() { continue }
+        let sig = cache_hash_hex("${name}|${plain}".clone())
+        let old_sig = peer_secret_sent_get(p.id.clone(), name.clone())
+        if old_sig == sig { continue }
+        let enc = peer_encrypt_hex(plain.clone(), p.secret.clone())
+        if enc.is_empty() { continue }
+        let rec_key = "secret:${peer_clean(local_id.clone())}:${name}"
+        let ts = if now_ms > 0u64 { now_ms } else { 1u64 }
+        let body = "{\"records\":[{\"key\":${jstr(rec_key)},\"value\":${jstr(enc)},\"updated_at\":${ts},\"origin\":${jstr(local_id.clone())},\"rev\":1,\"tombstone\":false}]}"
+        match peer_http_json("POST".clone(), "${p.url}/peer/v1/sync", local_id.clone(), p.secret.clone(), body, 12000u64) {
+            .Ok((code, _)) => if code >= 200u16 && code < 300u16 {
+                peer_secret_sent_set(p.id.clone(), name.clone(), sig)
+            },
+            .Err(_) => (),
+        }
+    }
+    (p, pushed, ok)
 }
 
 fn peer_secret_sent_get(peer_id: str, name: str) -> str needs { std.sys.Env, std.sys.Fs } {
@@ -2398,7 +2546,9 @@ pub fn peer_transfer_apply_live(mut jobs: Vec<PeerTransfer>) needs { std.sys.Env
 
 pub fn peer_transfer_cancel(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     peer_data_dir_ensure()
-    peer_write_text(peer_transfer_cancel_path(id), "cancel\n".clone())
+    let ok = peer_write_text(peer_transfer_cancel_path(id), "cancel\n".clone())
+    if ok { peer_request_sync() }
+    ok
 }
 
 pub fn peer_retry_transfer(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -2422,6 +2572,7 @@ pub fn peer_retry_transfer(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
         peer_remove_file(peer_transfer_cancel_path(id.clone()))
         peer_remove_file(peer_transfer_progress_path(id.clone()))
         let _ = peer_save_transfers(out)
+        peer_request_sync()
     }
     found
 }
@@ -2434,7 +2585,9 @@ pub fn peer_enqueue_transfer(peer: PeerInfo, item: LocalItem) -> bool needs { st
     }
     let out = jobs.clone()
     out.push(PeerTransfer { id, peer_id: peer.id.clone(), peer_name: peer.name.clone(), item_id: item.id.clone(), name: item.title.clone(), status: PEER_TRANSFER_QUEUED, total_bytes: 0u64, done_bytes: 0u64, error: "".clone() })
-    peer_save_transfers(out)
+    let ok = peer_save_transfers(out)
+    if ok { peer_request_sync() }
+    ok
 }
 
 fn peer_sanitize_filename(s: str) -> str {
@@ -2601,42 +2754,133 @@ fn peer_transfer_tick() needs { std.sys.Env, std.sys.Fs, ServeSys, SecretSys, Pe
 // ---------------- peer daemon tick / loop ----------------
 
 pub fn peer_sync_tick_once() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, ServeSys, SecretSys, PeerSys } {
+    peer_sync_tick_once_mode("auto".clone())
+}
+
+/// One intelligent sync cycle:
+///   1. snapshot local changes,
+///   2. pull from every paired machine first (merge all remote records),
+///   3. apply the merged result locally once,
+///   4. push merged records to every reachable machine.
+pub fn peer_sync_tick_once_mode(trigger: str) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, ServeSys, SecretSys, PeerSys } {
     peer_data_dir_ensure()
     let local_id = peer_local_id()
-    let now_ms = peer_now_ms()
+    let start_ms = peer_now_ms()
     let now_secs = peer_now_secs()
+    let now_ms = start_ms
+    let full = trigger == "full"
+    let old_status = peer_load_sync_status()
+    let status = PeerSyncStatus {}
+    status.tick_id = old_status.tick_id + 1u64
+    status.running = true
+    status.last_attempt = now_secs
+    status.last_sync = old_status.last_sync
+    status.last_ok = old_status.last_ok
+    status.trigger = trigger.clone()
+    status.peers_total = old_status.peers_total
+    status.peers_online = old_status.peers_online
+    let _ = peer_save_sync_status(status.clone())
     let recs0 = peer_sync_load_records()
     // Snapshot local changes first (baseline prevents overwriting unapplied
-    // remote records), then apply remote or queued incoming records.
-    let (recs, changed) = peer_sync_snapshot_local(recs0.clone(), local_id.clone(), now_ms)
-    if changed { let _ = peer_sync_save_records(recs.clone()) }
+    // remote records), then pull all peers before applying anything.
+    let (recs, snapshot_changed) = peer_sync_snapshot_local(recs0.clone(), local_id.clone(), now_ms)
+    if snapshot_changed { let _ = peer_sync_save_records(recs.clone()) }
+    let peers = peer_load_peers()
+    if full {
+        for i in 0..peers.len() {
+            let pp = peers[i].clone()
+            pp.cursor = 0u64
+            pp.push_rev = 0u64
+            peers[i] = pp
+        }
+        peer_remove_file(peer_secret_sent_path())
+    }
+    // Phase 1: pull from all remote devices first.
+    let pulled_recs = recs.clone()
+    let pulled_total = 0u64
+    let pull_fail = 0u64
+    for i in 0..peers.len() {
+        let pp = peers[i].clone()
+        let (r2, p2, n, ok) = peer_sync_pull(pp.clone(), local_id.clone(), pulled_recs.clone(), now_secs, full)
+        pulled_recs = r2
+        peers[i] = p2
+        pulled_total += n
+        if !ok { pull_fail += 1u64 }
+    }
+    // Persist merged records, decrypt incoming secrets, and apply to local files once.
+    let final_recs = peer_sync_persist_merged(pulled_recs.clone())
     peer_apply_incoming_secrets(local_id.clone())
-    peer_sync_apply_local(recs.clone(), local_id.clone(), now_secs)
+    peer_sync_apply_local(final_recs.clone(), local_id.clone(), now_secs)
     // Process local downloads requested by peers and remote control actions.
     peer_local_downloads_tick()
     peer_process_download_controls()
-    // Per-peer: library refresh, sync, remote download proxy.
-    let peers = peer_load_peers()
-    let current_recs = recs.clone()
-    for p in peers {
-        let pp = p.clone()
-        let lib_n = peer_refresh_library(p.clone())
-        if lib_n > 0u64 || pp.online { pp.library_count = lib_n }
-        let (r2, p2) = peer_sync_with(pp.clone(), local_id.clone(), current_recs.clone(), now_ms, now_secs)
-        let _ = r2
-        let final_peer = p2.clone()
-        let _ = peer_remote_downloads_tick(final_peer.clone())
-        peer_status_update(final_peer)
+    // Phase 2: push merged records (including relayed remote changes) to every reachable peer.
+    let pushed_total = 0u64
+    let push_fail = 0u64
+    for i in 0..peers.len() {
+        let pp = peers[i].clone()
+        let (p2, n, ok) = peer_sync_push(pp.clone(), local_id.clone(), final_recs.clone(), now_ms)
+        peers[i] = p2
+        pushed_total += n
+        if !ok && pp.online { push_fail += 1u64 }
+    }
+    // Refresh remote catalogs and remote download proxy for online peers.
+    for i in 0..peers.len() {
+        let pp = peers[i].clone()
+        if pp.online {
+            let lib_n = peer_refresh_library(pp.clone())
+            peers[i].library_count = lib_n
+            let final_peer = peers[i].clone()
+            let _ = peer_remote_downloads_tick(final_peer.clone())
+        }
     }
     peer_transfer_tick()
+    if !peers.is_empty() { let _ = peer_save_peers(peers.clone()) }
+    let online = 0u64
+    for p in peers.clone() { if p.online { online += 1u64 } }
+    let total = peers.len()
+    let msg = "".clone()
+    if total == 0u64 { msg = "No paired machines".clone() }
+    else if online == 0u64 { msg = "All paired machines offline".clone() }
+    else if online < total { msg = "${total - online} machine(s) offline".clone() }
+    else if push_fail > 0u64 { msg = "Could not push to ${push_fail} machine(s)".clone() }
+    let end_ms = peer_now_ms()
+    status.running = false
+    status.last_attempt = now_secs
+    status.last_ok = pull_fail == 0u64 && push_fail == 0u64 && (total == 0u64 || online == total)
+    if online > 0u64 || total == 0u64 { status.last_sync = now_secs }
+    status.trigger = trigger.clone()
+    status.pulled = pulled_total
+    status.pushed = pushed_total
+    status.local_changed = if snapshot_changed { 1u64 } else { 0u64 }
+    status.peers_online = online
+    status.peers_total = total
+    status.duration_ms = if end_ms > start_ms { end_ms - start_ms } else { 0u64 }
+    status.message = msg
+    let _ = peer_save_sync_status(status)
 }
 
 pub fn peer_daemon_loop() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, ServeSys, SecretSys, PeerSys, std.tasks.Tasks } {
     let running = true
+    let last_periodic = peer_now_ms()
     while running {
         if ServeSys.active() == 0 { break }
-        peer_sync_tick_once()
-        match (try std.tasks.sleep(std.time.millis(2000i64))) {
+        let wake = peer_take_sync_wake()
+        let now = peer_now_ms()
+        let trigger = "".clone()
+        if wake == "full" { trigger = "full".clone() }
+        else if wake == "manual" { trigger = "manual".clone() }
+        else if wake == "event" { trigger = "event".clone() }
+        let do_sync = !trigger.is_empty()
+        if now - last_periodic >= 2000u64 {
+            if trigger.is_empty() { trigger = "auto".clone() }
+            do_sync = true
+        }
+        if do_sync {
+            peer_sync_tick_once_mode(trigger)
+            last_periodic = peer_now_ms()
+        }
+        match (try std.tasks.sleep(std.time.millis(150i64))) {
             .Ok(_) => (),
             .Err(_) => break,
         }
@@ -2730,6 +2974,22 @@ test "peer pairing labels the remote machine instead of our own name" {
     // Older server echoed the caller's own name in `name`; don't store that.
     assert peer_remote_display_name("HANZALAH-SWIFT".clone(), "Torlink Stream".clone(), "HANZALAH-SWIFT".clone()) == "Torlink Stream"
     assert peer_remote_display_name("".clone(), "".clone(), "A".clone()) == "Torlink PC"
+}
+
+test "peer sync status labels and detail describe pull-first sync state" {
+    assert peer_sync_status_label(PeerSyncStatus {}, 0u64, 0u64, false) == "Not paired"
+    let running = PeerSyncStatus { running: true, tick_id: 4u64 }
+    assert peer_sync_status_label(running.clone(), 1u64, 1u64, false) == "Syncing..."
+    let ok = PeerSyncStatus { tick_id: 3u64, last_attempt: 100u64, last_sync: 100u64, last_ok: true, trigger: "manual".clone(), pulled: 3u64, pushed: 2u64, duration_ms: 42u64 }
+    assert peer_sync_status_label(ok.clone(), 1u64, 1u64, false) == "Up to date"
+    let detail = peer_sync_status_detail(ok.clone(), 1u64, 1u64, 105u64, false)
+    assert detail.contains("pulled 3, pushed 2")
+    assert detail.contains("manual")
+    assert detail.contains("42 ms")
+    let partial = PeerSyncStatus { tick_id: 3u64, last_attempt: 100u64, last_sync: 100u64, last_ok: false, trigger: "auto".clone(), message: "1 machine(s) offline".clone() }
+    assert peer_sync_status_label(partial.clone(), 1u64, 2u64, false) == "1/2 synced"
+    assert peer_sync_status_detail(partial, 1u64, 2u64, 102u64, false).contains("1 machine(s) offline")
+    assert peer_sync_status_detail(PeerSyncStatus {}, 0u64, 0u64, 100u64, false).contains("Pair another PC")
 }
 
 test "peer machine name precedence and custom peer label rewrite" {

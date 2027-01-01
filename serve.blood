@@ -179,7 +179,10 @@ pub fn save_serve_cfg(cfg: ServeCfg) -> bool needs { std.sys.Env, std.sys.Fs, Se
     c.library_dir = serve_library_dir()
     let text = serve_cfg_to_json(c)
     match (try std.sys.write_text(serve_cfg_path(), text)) {
-        .Ok(_) => true,
+        .Ok(_) => {
+            peer_request_sync()
+            true
+        },
         .Err(_) => false,
     }
 }

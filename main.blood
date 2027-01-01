@@ -1555,8 +1555,49 @@ fn local_poll_ffmpeg_progress(mut s: AppState) needs { AppSys } {
 }
 
 fn peer_ui_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, SecretSys } {
-    if s.ticks % 20u64 == 0u64 {
+    if s.ticks % 5u64 == 0u64 {
+        s.peer_sync_status = peer_load_sync_status()
+        if s.peer_sync_pending {
+            let st = s.peer_sync_status.clone()
+            if st.tick_id > s.peer_sync_wait_tick && !st.running {
+                let mode_lbl = if s.peer_sync_wait_mode == "full" { "Full resync".clone() } else { "Sync".clone() }
+                let extra = if st.message.is_empty() { "".clone() } else { " - ${st.message}".clone() }
+                if st.last_ok {
+                    let msg = "${mode_lbl} complete: pulled ${st.pulled}, pushed ${st.pushed} in ${st.duration_ms} ms${extra}".clone()
+                    s.peer_msg = msg.clone()
+                    s.peer_msg_ok = true
+                    set_notice(mut s, truncate(msg, 84u64), 1u64)
+                } else if st.peers_online == 0u64 && st.peers_total > 0u64 {
+                    let msg = "Sync completed - all paired machines are offline".clone()
+                    s.peer_msg = msg.clone()
+                    s.peer_msg_ok = false
+                    set_notice(mut s, msg, 3u64)
+                } else {
+                    let msg = "Sync completed with issues: pulled ${st.pulled}, pushed ${st.pushed}${extra}".clone()
+                    s.peer_msg = msg.clone()
+                    s.peer_msg_ok = false
+                    set_notice(mut s, truncate(msg, 84u64), 3u64)
+                }
+                s.peer_sync_pending = false
+                s.peer_sync_wait_mode = "".clone()
+                s.peers = peer_load_peers()
+                s.peer_downloads = peer_load_remote_downloads()
+                s.peer_transfers = peer_load_transfers()
+                s.local_items = local_library_with_peers()
+                s.local_loaded = true
+            } else if s.peer_sync_wait_secs > 0u64 && s.now_secs > s.peer_sync_wait_secs + 15u64 {
+                s.peer_sync_pending = false
+                s.peer_sync_wait_mode = "".clone()
+                s.peer_msg = "Sync request timed out - check that the background server is running.".clone()
+                s.peer_msg_ok = false
+                set_notice(mut s, "Sync request timed out - check the background server.", 3u64)
+            }
+        }
+    }
+    if s.ticks % 10u64 == 0u64 {
         s.peers = peer_load_peers()
+    }
+    if s.ticks % 20u64 == 0u64 {
         s.peer_downloads = peer_load_remote_downloads()
         s.peer_transfers = peer_load_transfers()
     }
@@ -3894,6 +3935,7 @@ fn handle_msg(
         }
         Msg.PeerRefresh => {
             s.peers = peer_load_peers()
+            s.peer_sync_status = peer_load_sync_status()
             s.peer_downloads = peer_load_remote_downloads()
             s.peer_transfers = peer_load_transfers()
             s.download_dest = peer_download_dest_get()
@@ -4023,15 +4065,42 @@ fn handle_msg(
             set_notice(mut s, "Removed paired machine.", 0u64)
         }
         Msg.PeerSyncNow => {
+            s.peer_sync_status = peer_load_sync_status()
+            s.peer_sync_wait_tick = s.peer_sync_status.tick_id
+            s.peer_sync_pending = true
+            s.peer_sync_wait_mode = "manual".clone()
+            s.peer_sync_wait_secs = s.now_secs
+            let _ = peer_request_manual_sync()
+            let _ = ServeSys.launch_serve()
             s.peers = peer_load_peers()
             s.peer_downloads = peer_load_remote_downloads()
             s.peer_transfers = peer_load_transfers()
-            s.local_items = local_library_with_peers()
             s.peer_candidates = tailscale_peer_candidates(s.serve_cfg.port)
-            s.peer_msg = "Background sync runs every few seconds; list refreshed.".clone()
+            s.peer_msg = "Syncing now: pulling from all machines first, then pushing merged changes...".clone()
             s.peer_msg_ok = true
+            set_notice(mut s, "Syncing machines now (pull all, then push)...", 2u64)
+        }
+        Msg.PeerFullResync => {
+            s.peer_sync_status = peer_load_sync_status()
+            s.peer_sync_wait_tick = s.peer_sync_status.tick_id
+            s.peer_sync_pending = true
+            s.peer_sync_wait_mode = "full".clone()
+            s.peer_sync_wait_secs = s.now_secs
+            let _ = peer_request_full_sync()
             let _ = ServeSys.launch_serve()
-            set_notice(mut s, "Machines synced / refresh requested.", 1u64)
+            s.peers = peer_load_peers()
+            s.peer_downloads = peer_load_remote_downloads()
+            s.peer_transfers = peer_load_transfers()
+            s.peer_msg = "Full resync requested: re-reading every record from all machines, then pushing all local data...".clone()
+            s.peer_msg_ok = true
+            set_notice(mut s, "Full machine resync requested...", 2u64)
+        }
+        Msg.OpenMachines => {
+            s.screen = CAT_SETTINGS
+            s.settings_section = SETTINGS_SEC_MACHINES
+            s.settings_filter = "".clone()
+            s.peers = peer_load_peers()
+            s.peer_sync_status = peer_load_sync_status()
         }
         Msg.PeerUseCandidate(url) => {
             s.peer_url_input = url.clone()
@@ -4737,6 +4806,7 @@ pub fn main() -> u8 {
         state.serve_port_input = "${state.serve_cfg.port}"
         state.serve_status = load_serve_status()
         state.peers = peer_load_peers()
+        state.peer_sync_status = peer_load_sync_status()
         state.peer_downloads = peer_load_remote_downloads()
         state.peer_transfers = peer_load_transfers()
         state.download_dest = peer_download_dest_get()

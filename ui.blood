@@ -23,6 +23,35 @@ fn c_cyan() -> ui.Color { ui.Color.srgb(95u8, 208u8, 197u8, 1.0) }
 fn c_purple() -> ui.Color { ui.Color.srgb(185u8, 167u8, 230u8, 1.0) }
 fn c_blue() -> ui.Color { ui.Color.srgb(125u8, 184u8, 240u8, 1.0) }
 
+fn machines_sync_label(s: AppState) -> str {
+    let online = peer_online_count(s.peers.clone())
+    let lbl = peer_sync_status_label(s.peer_sync_status.clone(), online, s.peers.len(), s.peer_sync_pending)
+    if !s.peers.is_empty() && lbl == "Waiting for first sync" && !s.serve_status.running && !s.peer_sync_pending {
+        return "Background sync stopped".clone()
+    }
+    if !s.peers.is_empty() && lbl == "Waiting for first sync" && s.serve_status.running {
+        return "Waiting for sync".clone()
+    }
+    lbl
+}
+
+fn machines_sync_tone(lbl: str) -> ui.Color {
+    if lbl == "Up to date" { return c_good() }
+    if lbl == "Syncing..." { return c_cyan() }
+    if lbl == "All machines offline" || lbl == "Sync issue" { return c_bad() }
+    if lbl == "Not paired" { return c_faint() }
+    return c_warn()
+}
+
+fn machines_sync_symbol(lbl: str) -> str {
+    if lbl == "Up to date" { return "checkmark.circle.fill".clone() }
+    if lbl == "Syncing..." { return "arrow.triangle.2.circlepath".clone() }
+    if lbl == "All machines offline" { return "wifi.slash".clone() }
+    if lbl == "Sync issue" || lbl == "Background sync stopped" { return "exclamationmark.triangle.fill".clone() }
+    if lbl == "Not paired" { return "desktopcomputer".clone() }
+    "clock".clone()
+}
+
 fn source_color(id: str) -> ui.Color {
     match id {
         "fitgirl" => c_accent(),
@@ -617,6 +646,29 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
         nav_item(mut v, "nav_stats", "Stats", CAT_STATS, s.screen == CAT_STATS, 0u64, false)
         ai_sidebar_item(s, mut v)
         nav_item(mut v, "nav_settings", "Settings", CAT_SETTINGS, s.screen == CAT_SETTINGS, 0u64, s.update_available)
+        if !s.peers.is_empty() {
+            let sync_lbl_side = machines_sync_label(s)
+            let sync_tone_side = machines_sync_tone(sync_lbl_side.clone())
+            let sync_sym_side = machines_sync_symbol(sync_lbl_side.clone())
+            let sync_box = v.style(ui.Style {
+                bg: .Some(sync_tone_side.scale_alpha(0.08)),
+                hover_bg: .Some(sync_tone_side.scale_alpha(0.14)),
+                pressed_bg: .Some(sync_tone_side.scale_alpha(0.20)),
+                border_w: 1.0,
+                border: .Some(sync_tone_side.scale_alpha(0.20)),
+                radius: 8.0,
+                pad: ui.Insets.xy(9.0, 5.0),
+                animate: true,
+            })
+            v.row("sync_state", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: sync_box }) { mut v =>
+                v.on_click(Msg.OpenMachines)
+                v.system_symbol("sync_ic", sync_sym_side, 14.0, 11.5, 1u8, ui.IconTint.Color { color: sync_tone_side })
+                let side_txt = "Sync: ${sync_lbl_side}".clone()
+                v.text("sync_txt", truncate(side_txt, 22u64), ts(mut v, 10.5, ui.FACE_MEDIUM, sync_tone_side))
+                v.space()
+                v.text("sync_n", "${peer_online_count(s.peers.clone())}/${s.peers.len()}", ts(mut v, 9.5, ui.FACE_SEMIBOLD, sync_tone_side))
+            }
+        }
         let eng_c = if s.engine_ready { c_good() } else { c_warn() }
         let eng_txt = ts(mut v, 10.5, ui.FACE_MEDIUM, eng_c)
         let eng_box = v.style(ui.Style {
@@ -2069,14 +2121,41 @@ fn draw_machines_settings_card(s: AppState, mut v: ui.View<Msg>) {
     }
     let local_id = if s.serve_cfg.server_id.len() >= 8u64 { s.serve_cfg.server_id[0u64..8u64].clone() } else { s.serve_cfg.server_id.clone() }
     let online = peer_online_count(s.peers.clone())
+    let sync_lbl = machines_sync_label(s)
+    let sync_tone = machines_sync_tone(sync_lbl.clone())
+    let sync_sym = machines_sync_symbol(sync_lbl.clone())
+    let st = s.peer_sync_status.clone()
     v.col("card_machines", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
-        card_header(mut v, "cm_head", "desktopcomputer", "Machines", "Pair Torlink PCs peer-to-peer. User data and settings sync automatically (encrypted secrets included); media files stay on the machine that owns them unless you click Download to this device. Remote downloads always use the remote machine's default Torlink folder.")
+        card_header(mut v, "cm_head", "desktopcomputer", "Machines", "Pair Torlink PCs peer-to-peer. User data and settings sync automatically (encrypted secrets included); media files stay on the machine that owns them unless you click Download to this device. Sync is event-driven after changes with a 2-second heartbeat, pulls from every remote machine first, merges, applies once, then pushes to every reachable machine.")
         v.row("cm_this_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             icon_pill(mut v, "cm_this_pill", "checkmark.circle.fill", "This machine: ${truncate(local_name, 34u64)}", c_good(), 10.5)
             v.text("cm_id", "ID ${local_id}", small_st)
             v.space()
             action_button(mut v, "cm_refresh", "arrow.clockwise", "Refresh", .Hug, 32.0, 1u64, .PeerRefresh)
-            action_button(mut v, "cm_sync", "arrow.triangle.2.circlepath", "Sync now", .Hug, 32.0, 1u64, .PeerSyncNow)
+        }
+        let sync_bar_st = v.style(ui.Style {
+            bg: .Some(sync_tone.scale_alpha(0.08)),
+            border_w: 1.0,
+            border: .Some(sync_tone.scale_alpha(0.25)),
+            radius: 10.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+            animate: true,
+        })
+        v.row("cm_sync_row", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: sync_bar_st }) { mut v =>
+            icon_pill(mut v, "cm_sync_pill", sync_sym, sync_lbl, sync_tone, 10.5)
+            v.col("cm_sync_info", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+                let detail = peer_sync_status_detail(st.clone(), online, s.peers.len(), s.now_secs, s.peer_sync_pending)
+                v.text("cm_sync_detail", truncate(detail, 126u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+                let flow_txt = if !s.peer_sync_pending && !st.running && !st.trigger.is_empty() {
+                    "Pull all first, merge/apply once, then push merged changes. Key actions nudge sync immediately; background heartbeat every 2s.".clone()
+                } else {
+                    "GitHub-style sync: pull from all machines first, merge, apply once, then push to every reachable machine.".clone()
+                }
+                v.text("cm_sync_hint", truncate(flow_txt, 126u64), small_st)
+            }
+            v.space()
+            action_button(mut v, "cm_sync", "arrow.triangle.2.circlepath", "Sync now", .Hug, 32.0, 0u64, .PeerSyncNow)
+            action_button(mut v, "cm_full_resync", "clock.arrow.circlepath", "Full resync", .Hug, 32.0, 1u64, .PeerFullResync)
         }
         v.row("cm_name_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             let f_st = field_style(mut v)
@@ -2160,8 +2239,10 @@ fn draw_machines_settings_card(s: AppState, mut v: ui.View<Msg>) {
                             icon_pill(mut v, "st", if p.online { "checkmark.circle.fill" } else { "wifi.slash" }, if p.online { "Online".clone() } else { "Offline".clone() }, if p.online { c_good() } else { c_faint() }, 9.0)
                             if p.library_count > 0u64 { icon_pill(mut v, "lib", "folder", "${p.library_count} remote items", c_accent2(), 9.0) }
                         }
-                        let sync_lbl = if p.online {
-                            if p.last_sync == 0u64 { "Syncing...".clone() } else { "Synced ${peer_sync_ago(p.last_sync, s.now_secs)}".clone() }
+                        let sync_lbl = if (s.peer_sync_pending || s.peer_sync_status.running) && p.online {
+                            "Syncing...".clone()
+                        } else if p.online {
+                            if p.last_sync == 0u64 { "Synced just now".clone() } else { "Synced ${peer_sync_ago(p.last_sync, s.now_secs)}".clone() }
                         } else if p.last_seen > 0u64 {
                             "Offline - last seen ${peer_sync_ago(p.last_seen, s.now_secs)}".clone()
                         } else { "Offline".clone() }

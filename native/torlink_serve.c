@@ -625,6 +625,21 @@ static void ensure_dir_for_data(void) {
     }
 }
 
+/* Touch the event wake marker consumed by the Blood peer daemon loop so
+ * Streamyfin/Jellyfin playback and watchlist changes sync near-realtime. */
+static void peer_wake_event(void) {
+    if (!g_data_dir[0]) init_paths();
+    char peers_path[1300];
+    snprintf(peers_path, sizeof(peers_path), "%s\\peers.tsv", g_data_dir);
+    if (GetFileAttributesA(peers_path) == INVALID_FILE_ATTRIBUTES) return;
+    char wake_path[1300];
+    snprintf(wake_path, sizeof(wake_path), "%s\\peer-sync-wake-event.txt", g_data_dir);
+    HANDLE h = CreateFileA(wake_path, GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+
 static int load_cfg_file(ServeCfg *out) {
     memset(out, 0, sizeof(*out));
     out->enabled = 0;
@@ -699,6 +714,7 @@ static void save_states_locked(void) {
     }
     write_file_atomic_utf8(g_state_path, b.p ? b.p : "", b.n);
     sb_free(&b);
+    peer_wake_event();
 }
 
 static void load_states_locked(void) {
@@ -783,6 +799,7 @@ static void save_display_prefs_locked(void) {
     }
     write_file_atomic_utf8(g_display_prefs_path, b.p ? b.p : "", b.n);
     sb_free(&b);
+    peer_wake_event();
 }
 
 /* ---------------- sessions ---------------- */
@@ -1721,6 +1738,7 @@ static void save_watchlists_locked(void) {
     write_file_atomic_utf8(g_watchlist_items_path, items.p ? items.p : "", items.n);
     sb_free(&b);
     sb_free(&items);
+    peer_wake_event();
 }
 
 static int collection_numeric_id(const char *hex32) {
@@ -4560,7 +4578,11 @@ __declspec(dllexport) int32_t torlink_watch_history_append(const uint8_t *data, 
     DWORD wr = 0;
     BOOL ok = WriteFile(h, data, (DWORD)len, &wr, NULL);
     CloseHandle(h);
-    return (ok && wr == (DWORD)len) ? 1 : 0;
+    if (ok && wr == (DWORD)len) {
+        peer_wake_event();
+        return 1;
+    }
+    return 0;
 }
 
 __declspec(dllexport) int32_t torlink_search_history_append(const uint8_t *data, size_t len) {
@@ -4577,7 +4599,11 @@ __declspec(dllexport) int32_t torlink_search_history_append(const uint8_t *data,
     DWORD wr = 0;
     BOOL ok = WriteFile(h, data, (DWORD)len, &wr, NULL);
     CloseHandle(h);
-    return (ok && wr == (DWORD)len) ? 1 : 0;
+    if (ok && wr == (DWORD)len) {
+        peer_wake_event();
+        return 1;
+    }
+    return 0;
 }
 
 __declspec(dllexport) int32_t torlink_launch_serve(void) {

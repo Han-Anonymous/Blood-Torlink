@@ -586,3 +586,15 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] Interop test now writes >15 KB disjoint watch histories on A and B and asserts full convergence plus a >16 KB encoded sync record.
 - Verification baseline: `blood check`, `blood test` (54/54), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
 - Release version: **0.12.33**.
+
+---
+
+# v0.12.34 - Realtime event-driven sync, pull-first merge, manual sync + status UI
+
+- [x] **GitHub-style two-phase sync:** each cycle snapshots local changes, pulls from **all** paired machines first, merges + persists the union, applies to local files once, then pushes merged records (including changes relayed from other peers) to every reachable machine. Star/mesh peers forward merged changes instead of only sending their own origin records.
+- [x] **Near-realtime wakeups:** the peer daemon polls a wake marker every 150 ms (periodic heartbeat remains 2 s). User-data/settings/search/state/transfer/download save paths and native Streamyfin/Jellyfin state, watch-history, watchlists, display prefs and search-history writes touch the event wake marker; incoming peer sync POSTs and pairing also wake the receiver so both ends converge immediately.
+- [x] **Manual sync buttons:** Settings > Machines has `Sync now` (immediate pull-all + push-merged) and `Full resync` (resets peer cursors/push cursors and re-reads/pushes every record, including encrypted secrets). Buttons show in-progress state and a completion summary with pulled/pushed counts and duration.
+- [x] **Sync status:** persisted `peer-sync-status.tsv` tracks running, tick id, last attempt/success, trigger (`auto`/`event`/`manual`/`full`), pulled/pushed counts, online/total peers, duration and message. Settings > Machines shows a status bar with detail/hint, per-peer `Syncing...`/`Synced` labels, and the sidebar shows a compact `Sync: ...` indicator when paired that opens Settings > Machines.
+- [x] Interop adds sync-status field assertions, an event-wake propagation test across three profiles, and a full-resync test that re-pushes merged records.
+- Verification baseline: `blood check`, `blood test` (55/55), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
+- Release version: **0.12.34**.

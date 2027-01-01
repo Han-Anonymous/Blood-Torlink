@@ -1,7 +1,7 @@
 /// Update checking and unattended self-updates via public GitHub Releases for Torlink Desktop.
 namespace torlink
 
-pub const APP_VERSION: str = "0.12.33"
+pub const APP_VERSION: str = "0.12.34"
 pub const UPDATE_REPO: str = "Han-Anonymous/Blood-Torlink"
 pub const RELEASES_PAGE_URL: str = "https://github.com/Han-Anonymous/Blood-Torlink/releases"
 pub const LATEST_RELEASE_API: str = "https://api.github.com/repos/Han-Anonymous/Blood-Torlink/releases/latest"

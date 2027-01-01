@@ -501,6 +501,7 @@ static void peer_handle_pair(Req *r, const char *sub, int init_step) {
     write_file_atomic_utf8(g_peer_peers_path, out.p ? out.p : "", out.n);
     sb_free(&out);
     DeleteFileA(g_peer_code_path);
+    peer_wake_event();
     SB b;
     sb_init(&b);
     sb_ch(&b, '{');
@@ -867,7 +868,10 @@ static void peer_handle_sync(Req *r, const PeerRec *who) {
                 free(value);
             }
         }
-        if (changed) peer_sync_save(recs, n);
+        if (changed) {
+            peer_sync_save(recs, n);
+            peer_wake_event();
+        }
         SB b;
         sb_init(&b);
         sb_ch(&b, '{');

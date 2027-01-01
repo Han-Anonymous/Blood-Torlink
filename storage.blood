@@ -242,7 +242,10 @@ pub fn save_config(cfg: Config) -> bool needs { std.sys.Env, std.sys.Fs } {
         .Err(_) => return false,
     }
     match (try std.sys.write_text(config_path(), config_to_json(cfg))) {
-        .Ok(_) => true,
+        .Ok(_) => {
+            peer_request_sync()
+            true
+        },
         .Err(_) => false,
     }
 }

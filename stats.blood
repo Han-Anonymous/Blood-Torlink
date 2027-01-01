@@ -1880,7 +1880,10 @@ pub fn stats_write_collections(events: Vec<WatchEvent>, items: Vec<LocalItem>, a
         .Err(_) => return (list.len(), false),
     }
     match (try std.sys.write_text(path, text)) {
-        .Ok(_) => (list.len(), true),
+        .Ok(_) => {
+            peer_request_sync()
+            (list.len(), true)
+        },
         .Err(_) => (list.len(), false),
     }
 }

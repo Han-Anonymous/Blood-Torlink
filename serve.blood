@@ -31,7 +31,6 @@ pub struct ServeCfg {
     pub allow_lan: bool = false,
     pub server_id: str = "",
     pub server_name: str = "Torlink Stream",
-    pub media_dir: str = "",
     pub library_dir: str = "",
 }
 
@@ -51,7 +50,7 @@ pub struct ServeClientInfo {
     pub paused: bool = false,
 }
 
-pub const SERVE_API_VERSION: u64 = 8u64
+pub const SERVE_API_VERSION: u64 = 9u64
 
 @derive(std.Json, Eq, Show)
 pub struct ServeStatus {
@@ -152,7 +151,7 @@ fn serve_ensure_password(mut cfg: ServeCfg) needs { SecretSys } {
     }
 }
 
-fn serve_cfg_to_json(cfg: ServeCfg) -> str {
+fn serve_cfg_to_json(cfg: ServeCfg) -> str needs { std.sys.Env } {
     let out = "{\"enabled\":${if cfg.enabled { "true" } else { "false" }},\"port\":${cfg.port}"
     out.push(",\"username\":${jstr(cfg.username)}")
     out.push(",\"password_hash\":${jstr(cfg.password_hash)}")
@@ -161,8 +160,7 @@ fn serve_cfg_to_json(cfg: ServeCfg) -> str {
     out.push(",\"allow_lan\":${if cfg.allow_lan { "true" } else { "false" }}")
     out.push(",\"server_id\":${jstr(cfg.server_id)}")
     out.push(",\"server_name\":${jstr(cfg.server_name)}")
-    out.push(",\"media_dir\":${jstr(cfg.media_dir)}")
-    out.push(",\"library_dir\":${jstr(cfg.library_dir)}}")
+    out.push(",\"library_dir\":${jstr(serve_library_dir())}}")
     out
 }
 
@@ -173,6 +171,7 @@ pub fn save_serve_cfg(cfg: ServeCfg) -> bool needs { std.sys.Env, std.sys.Fs, Se
     }
     let c = cfg.clone()
     serve_ensure_password(mut c)
+    c.library_dir = serve_library_dir()
     let text = serve_cfg_to_json(c)
     match (try std.sys.write_text(serve_cfg_path(), text)) {
         .Ok(_) => true,
@@ -219,8 +218,11 @@ pub fn load_serve_cfg() -> ServeCfg needs { std.sys.Env, std.sys.Fs, SecretSys }
                 cfg.allow_lan = serve_cfg_bool(root, "allow_lan", false)
                 cfg.server_id = ts_str(root, "server_id")
                 cfg.server_name = ts_str(root, "server_name")
-                cfg.media_dir = ts_str(root, "media_dir")
-                cfg.library_dir = ts_str(root, "library_dir")
+                let old_lib = ts_str(root, "library_dir")
+                cfg.library_dir = serve_library_dir()
+                if old_lib != cfg.library_dir || text.contains("\"media_dir\"") {
+                    dirty = true
+                }
                 if cfg.password_hash.is_empty() && cfg.password_salt.is_empty() && !old_plain.is_empty() {
                     cfg.password = old_plain.clone()
                     dirty = true
@@ -234,12 +236,11 @@ pub fn load_serve_cfg() -> ServeCfg needs { std.sys.Env, std.sys.Fs, SecretSys }
         }
         .None => (),
     }
-    let dl = load_config().download_dir.clone()
     if cfg.port < 1024u64 || cfg.port > 65535u64 { cfg.port = 8096u64 }
     if cfg.username.trim().is_empty() { cfg.username = "torlink".clone() }
     if cfg.server_name.trim().is_empty() { cfg.server_name = "Torlink Stream".clone() }
-    if cfg.media_dir.trim().is_empty() { cfg.media_dir = dl }
-    if cfg.library_dir.trim().is_empty() { cfg.library_dir = serve_library_dir(); dirty = true }
+    // Privacy: the exposed library is always Torlink's app-owned library folder.
+    cfg.library_dir = serve_library_dir()
     if cfg.password_hash.is_empty() || cfg.password_salt.is_empty() || cfg.password_protected.is_empty() {
         if cfg.password.is_empty() && cfg.password_protected.is_empty() && cfg.password_hash.is_empty() {
             cfg.password = secret_random_hex(12u64)
@@ -544,6 +545,80 @@ pub fn serve_qr_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\serve-qr.png".clone()
 }
 
+/// Manifest of absolute file paths actually downloaded by Torlink (captured from aria2).
+/// Only files listed here are ever organized into the app library.
+pub fn serve_managed_media_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\managed-media.txt".clone()
+}
+
+fn serve_managed_clean_path(raw: str) -> str {
+    let t = raw.clone().replace("\t", " ").replace("\r", " ").replace("\n", " ").replace("/", "\\").trim().clone()
+    if t.len() < 4u64 { return "".clone() }
+    let drive_abs = t.len() >= 3u64 && t.byte(1u64) == ':' && (t.byte(2u64) == '\\' || t.byte(2u64) == '/')
+    if !drive_abs && !t.starts_with("\\\\") { return "".clone() }
+    t
+}
+
+fn serve_managed_has(list: Vec<str>, path: str) -> bool {
+    let low = std.text.ascii_lower_str(path.clone())
+    for e in list {
+        if std.text.ascii_lower_str(e.clone()) == low { return true }
+    }
+    false
+}
+
+pub fn serve_managed_media_merge(existing: Vec<str>, add: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in existing {
+        let c = serve_managed_clean_path(p)
+        if !c.is_empty() && !serve_managed_has(out.clone(), c.clone()) { out.push(c) }
+    }
+    for p in add {
+        let c = serve_managed_clean_path(p)
+        if !c.is_empty() && !serve_managed_has(out.clone(), c.clone()) { out.push(c) }
+    }
+    out
+}
+
+pub fn serve_managed_media_list() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let text = match serve_read_text(serve_managed_media_path()) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let c = serve_managed_clean_path(line.clone())
+        if !c.is_empty() && !serve_managed_has(out.clone(), c.clone()) { out.push(c) }
+    }
+    out
+}
+
+/// Appends newly downloaded paths; returns true only when new paths were added.
+pub fn serve_managed_media_add(paths: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let clean: Vec<str> = []
+    for p in paths {
+        let c = serve_managed_clean_path(p)
+        if !c.is_empty() { clean.push(c) }
+    }
+    if clean.is_empty() { return false }
+    let existing = serve_managed_media_list()
+    let merged = serve_managed_media_merge(existing.clone(), clean)
+    if merged.len() <= existing.len() { return false }
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let out = "".clone()
+    for p in merged {
+        out.push(p)
+        out.push("\n")
+    }
+    match (try std.sys.write_text(serve_managed_media_path(), out)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
 pub fn stream_qr_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\stream-qr.png".clone()
 }
@@ -579,6 +654,15 @@ test "Streamyfin URL falls back to localhost without Tailscale" {
     assert serve_public_url(ts.clone(), 8096u64) == "http://127.0.0.1:8096"
     let missing = TailscaleInfo {}
     assert !tailscale_connected(missing.clone())
+}
+
+test "managed media manifest cleans and dedupes paths" {
+    let existing: Vec<str> = ["C:\\Torlink\\a.mp4".clone()].to_vec()
+    let add: Vec<str> = ["c:\\torlink\\A.MP4".clone(), "relative\\b.mp4".clone(), "C:\\Torlink\\c.srt".clone(), "C:\\Torlink\\c.srt".clone()].to_vec()
+    let merged = serve_managed_media_merge(existing, add)
+    assert merged.len() == 2u64
+    assert merged[0u64] == "C:\\Torlink\\a.mp4"
+    assert merged[1u64] == "C:\\Torlink\\c.srt"
 }
 
 test "Android TV clients are recognized in server status" {

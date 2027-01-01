@@ -72,6 +72,9 @@ pub struct TransferUpdate {
     pub peers: u64,
     pub eta: u64,
     pub error: str,
+    /// Absolute paths reported by aria2 for completed torrent files; used only
+    /// to organize files Torlink itself downloaded.
+    pub files: Vec<str> = [],
 }
 
 pub enum EngineReq {
@@ -210,7 +213,7 @@ pub fn rpc_simple(method: str, params_json: str) -> Result<str, str> needs { htt
     }
 }
 
-const STATUS_KEYS: str = "[\"gid\",\"status\",\"totalLength\",\"completedLength\",\"downloadSpeed\",\"uploadSpeed\",\"uploaded\",\"connections\",\"numSeeders\",\"seeder\",\"errorMessage\",\"followedBy\",\"infoHash\",\"dir\"]"
+const STATUS_KEYS: str = "[\"gid\",\"status\",\"totalLength\",\"completedLength\",\"downloadSpeed\",\"uploadSpeed\",\"uploaded\",\"connections\",\"numSeeders\",\"seeder\",\"errorMessage\",\"followedBy\",\"infoHash\",\"dir\",\"files\"]"
 
 struct AriaStatus {
     gid: str = "",
@@ -224,6 +227,7 @@ struct AriaStatus {
     seeder: bool = false,
     error: str = "",
     followed_by: str = "",
+    files: Vec<str> = [],
 }
 
 fn aria_num(c: std.json.Cursor, key: str) -> u64 {
@@ -250,6 +254,28 @@ fn parse_aria_status(res: std.json.Cursor) -> AriaStatus {
             }
         }
     }
+    let files: Vec<str> = []
+    let files_opt = match (try res.get_field("files")) {
+        .Ok(v) => v,
+        .Err(_) => Option<std.json.Cursor>.None,
+    }
+    if files_opt is .Some(arr) {
+        let cur = arr
+        loop {
+            let el_opt = match (try cur.next_elem()) {
+                .Ok(v) => v,
+                .Err(_) => Option<std.json.Cursor>.None,
+            }
+            if el_opt is .None { break }
+            match el_opt {
+                .Some(el) => {
+                    let p = aria_str(el, "path")
+                    if !p.is_empty() { files.push(p) }
+                },
+                .None => break,
+            }
+        }
+    }
     AriaStatus {
         gid: aria_str(res, "gid"),
         status: aria_str(res, "status"),
@@ -262,6 +288,7 @@ fn parse_aria_status(res: std.json.Cursor) -> AriaStatus {
         seeder: aria_str(res, "seeder") == "true",
         error: aria_str(res, "errorMessage"),
         followed_by: followed,
+        files,
     }
 }
 
@@ -311,6 +338,7 @@ fn poll_tracked(id: str, gid: str, kind: u64) -> Option<TransferUpdate> needs { 
     let eta = if total > done && st.speed > 0u64 {
         (total - done) / st.speed
     } else { 0u64 }
+    let done_files: Vec<str> = if phase == 3u64 || phase == 6u64 { st.files.clone() } else { [] }
     .Some(TransferUpdate {
         id: id.clone(),
         gid: out_gid,
@@ -324,6 +352,7 @@ fn poll_tracked(id: str, gid: str, kind: u64) -> Option<TransferUpdate> needs { 
         peers: st.connections,
         eta,
         error: st.error,
+        files: done_files,
     })
 }
 
@@ -594,7 +623,7 @@ test "aria phase keeps followed metadata downloads in the download list" {
 }
 
 test "aria status parses followedBy and string numbers" {
-    let json = "{\"gid\":\"aaa\",\"status\":\"complete\",\"totalLength\":\"20857\",\"completedLength\":\"20857\",\"downloadSpeed\":\"0\",\"uploadSpeed\":\"0\",\"uploaded\":\"0\",\"connections\":\"7\",\"seeder\":\"false\",\"errorMessage\":\"\",\"followedBy\":[\"bbb\"],\"infoHash\":\"abc\",\"dir\":\"C:\\\\tmp\"}"
+    let json = "{\"gid\":\"aaa\",\"status\":\"complete\",\"totalLength\":\"20857\",\"completedLength\":\"20857\",\"downloadSpeed\":\"0\",\"uploadSpeed\":\"0\",\"uploaded\":\"0\",\"connections\":\"7\",\"seeder\":\"false\",\"errorMessage\":\"\",\"followedBy\":[\"bbb\"],\"infoHash\":\"abc\",\"dir\":\"C:\\\\tmp\",\"files\":[{\"index\":\"1\",\"path\":\"C:\\\\tmp\\\\Movie.mp4\",\"length\":\"123\"},{\"index\":\"2\",\"path\":\"C:\\\\tmp\\\\Movie.en.srt\",\"length\":\"4\"}]}"
     let raw: Vec<u8> = std.bytes.of_str(json)
     let direct = std.json.Cursor.new(raw)
     let st = parse_aria_status(direct)
@@ -603,4 +632,7 @@ test "aria status parses followedBy and string numbers" {
     assert st.connections == 7u64
     assert st.followed_by == "bbb"
     assert !st.seeder
+    assert st.files.len() == 2u64
+    assert st.files[0u64] == "C:\\tmp\\Movie.mp4"
+    assert st.files[1u64] == "C:\\tmp\\Movie.en.srt"
 }

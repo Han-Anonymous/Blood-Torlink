@@ -191,7 +191,12 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                             .None => (),
                         }
                     }
+                    let done_files = u.files.clone()
+                    let had_files = done_files.len() > 0u64
                     apply_update(mut s, u)
+                    if had_files && serve_managed_media_add(done_files) {
+                        s.local_organize_pending = true
+                    }
                     if was_done && !done_name.is_empty() {
                         let _ = notify_user("Download complete", truncate(clean_text(done_name.clone()), 90u64))
                         s.local_organize_pending = true
@@ -1649,7 +1654,6 @@ fn serve_save_inputs(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys,
         s.serve_cfg.password = p.clone()
     }
     s.serve_cfg.port = port
-    s.serve_cfg.media_dir = s.config.download_dir.clone()
     let _ = save_serve_cfg(s.serve_cfg.clone())
     if s.serve_cfg.enabled {
         if port != old_port && s.serve_status.running {
@@ -2255,10 +2259,6 @@ fn handle_msg(
                         s.config.download_dir = dir.clone()
                         s.settings_dir = dir.clone()
                         let saved = save_config(s.config.clone())
-                        if s.serve_cfg.media_dir != dir {
-                            s.serve_cfg.media_dir = dir.clone()
-                            let _ = save_serve_cfg(s.serve_cfg.clone())
-                        }
                         if saved { set_notice(mut s, "Download folder saved: ${truncate(dir, 56u64)}", 1u64) }
                         else { set_notice(mut s, "Could not write config.json.", 3u64) }
                     }
@@ -2987,7 +2987,6 @@ fn handle_msg(
             } else {
                 s.serve_cfg.enabled = true
                 s.serve_meta_tick = 0u64
-                s.serve_cfg.media_dir = s.config.download_dir.clone()
                 let _ = save_serve_cfg(s.serve_cfg.clone())
                 let _ = serve_set_autostart(true)
                 s.serve_autostart = true
@@ -4145,10 +4144,6 @@ pub fn main() -> u8 {
         state.cache_images = cache_image_count()
         state.cache_meta = cache_meta_count()
         state.serve_cfg = load_serve_cfg()
-        if state.serve_cfg.media_dir != state.config.download_dir {
-            state.serve_cfg.media_dir = state.config.download_dir.clone()
-            let _ = save_serve_cfg(state.serve_cfg.clone())
-        }
         state.os_key_input = state.stream_data.os_api_key.clone()
         state.ai_model_input = state.config.ai_model.clone()
         state.ai_hermes_input = state.config.ai_hermes_provider.clone()

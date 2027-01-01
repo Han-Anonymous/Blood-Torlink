@@ -475,3 +475,16 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Generalized shared server status/notices from Streamyfin-only wording to Jellyfin-server wording where Android TV also uses them; added unit test for Android TV client detection/count/active counts.
 - Verification baseline: `blood check`, `blood test` (42/42), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.24**.
+
+---
+
+# v0.12.25 - Private app-library-only server exposure
+
+- [x] **Privacy sandbox for remote exposure:** Jellyfin/Streamyfin/Android TV server now scans only Torlink's app-owned organized library `%LOCALAPPDATA%\torlink\library`. The download folder (`downloadDir`), custom `media_dir`/`library_dir` overrides in `serve.json`, Windows media folders and all other PC paths are ignored and never walked; symlinks/reparse points are skipped; stream and subtitle reads are re-verified to resolve inside the app library.
+- [x] **No auto-discovery of PC media:** organizer no longer recursively scans the download folder. aria2 `tellStatus` now reports the exact completed file list (`files`), which is persisted in `%LOCALAPPDATA%\torlink\data\managed-media.txt`; `torlink_organize_library` only hardlinks those manifest-listed video paths (under the configured Torlink download dir) plus their sidecars. Unrelated videos in the download folder or elsewhere on the PC are never organized, indexed, shown in Local Library or served.
+- [x] **Local Library & metadata alignment:** native scan export (`torlink_local_library_scan`) and server scan only walk the app library; Local Library UI, metadata enrichment, Streamyfin, Jellyfin Android TV and Marlin index only Torlink-organized downloads. Existing organized library files remain available; new downloads organize automatically after the aria2 completion file list is recorded.
+- [x] **Path privacy:** removed filesystem `Path` fields from item DTOs and `MediaSourceInfo`, cleared `System/Info` local path fields (`DataPath`, `LogPath`, `ConfigurationPath`, `ItemsByNamePath`, `CachePath`, `MetadataPath`), removed `mediaDir` from CLI/status output, and forced `serve.json` to drop legacy `media_dir`/custom `library_dir` values on load. Server API version bumped to 9 (`TSERVER_API_VERSION` / `SERVE_API_VERSION`) so pre-update background servers restart into the privacy sandbox automatically.
+- [x] Updated Settings cards (Streamyfin server, Jellyfin Android TV, Local Library), README, `docs/AI.md` and MCP tool description with clear privacy messaging: app library only, Torlink-downloaded files only, no PC media scanning.
+- [x] Added unit tests for managed-media manifest cleaning/dedupe and aria2 `files` path parsing; verified on an isolated profile with a manifest-listed managed movie plus unrelated videos in the download folder and a separate personal folder: organizer linked only the managed movie; server (with malicious `media_dir`/`library_dir` in `serve.json`) exposed only the managed movie, ignored personal/outside videos in search/latest/items, returned no `Path` or system paths in any response, and streamed only the managed file. Privacy test profile cleaned up.
+- Verification baseline: `blood check`, `blood test` (43/43), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.25**.

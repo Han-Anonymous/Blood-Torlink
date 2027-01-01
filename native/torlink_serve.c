@@ -47,7 +47,7 @@
 #define LIB_COLLECTIONS_ID "10000000000000000000000000000003"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
-#define TSERVER_API_VERSION 8
+#define TSERVER_API_VERSION 9
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -228,6 +228,7 @@ static char g_collections_path[1200] = "";
 static char g_watchlists_path[1200] = "";
 static char g_watchlist_items_path[1200] = "";
 static char g_display_prefs_path[1200] = "";
+static char g_managed_media_path[1200] = "";
 static char g_control_path[1200] = "";
 static char g_status_error[256] = "";
 static SOCKET g_listen_sock = INVALID_SOCKET;
@@ -575,6 +576,12 @@ static void get_local_app_data(char *out, size_t cap) {
     else copy_str(out, cap, ".");
 }
 
+static void app_library_dir(char *out, size_t cap) {
+    char local[1024];
+    get_local_app_data(local, sizeof(local));
+    snprintf(out, cap, "%s\\torlink\\library", local);
+}
+
 static void init_paths(void) {
     char local[1024];
     get_local_app_data(local, sizeof(local));
@@ -589,6 +596,7 @@ static void init_paths(void) {
     snprintf(g_watchlists_path, sizeof(g_watchlists_path), "%s\\serve-watchlists.tsv", g_data_dir);
     snprintf(g_watchlist_items_path, sizeof(g_watchlist_items_path), "%s\\serve-watchlist-items.tsv", g_data_dir);
     snprintf(g_display_prefs_path, sizeof(g_display_prefs_path), "%s\\serve-display-prefs.tsv", g_data_dir);
+    snprintf(g_managed_media_path, sizeof(g_managed_media_path), "%s\\managed-media.txt", g_data_dir);
     snprintf(g_control_path, sizeof(g_control_path), "%s\\serve-control.txt", g_data_dir);
     snprintf(g_catalog_path, sizeof(g_catalog_path), "%s\\serve-catalog.tsv", g_data_dir);
     snprintf(g_library_tsv_path, sizeof(g_library_tsv_path), "%s\\serve-library.tsv", g_data_dir);
@@ -636,21 +644,13 @@ static int load_cfg_file(ServeCfg *out) {
     json_bool_value(txt, "allow_lan", &out->allow_lan);
     json_str_value(txt, "server_id", out->server_id, sizeof(out->server_id));
     json_str_value(txt, "server_name", out->server_name, sizeof(out->server_name));
-    json_str_value(txt, "media_dir", out->media_dir, sizeof(out->media_dir));
-    json_str_value(txt, "library_dir", out->library_dir, sizeof(out->library_dir));
     free(txt);
     if (out->username[0] == 0) copy_str(out->username, sizeof(out->username), "torlink");
     if (out->server_name[0] == 0) copy_str(out->server_name, sizeof(out->server_name), "Torlink Stream");
     if (strlen(out->server_id) != 32) hash32("torlink-streamyfin-server", out->server_id);
-    if (out->media_dir[0] == 0) {
-        wchar_t w[1024];
-        DWORD n = GetEnvironmentVariableW(L"USERPROFILE", w, 1024);
-        if (n > 0 && n < 1024) {
-            char home[1024];
-            wide_to_utf8(w, home, sizeof(home));
-            snprintf(out->media_dir, sizeof(out->media_dir), "%s\\Downloads\\torlink", home);
-        } else copy_str(out->media_dir, sizeof(out->media_dir), "Downloads\\torlink");
-    }
+    /* Privacy: remote clients only ever see Torlink's own app library, never media folders. */
+    out->media_dir[0] = 0;
+    app_library_dir(out->library_dir, sizeof(out->library_dir));
     return 1;
 }
 
@@ -976,8 +976,8 @@ static void scan_dir_w(const wchar_t *dir, int depth, PathList *pl, int prio) {
             wcscmp(fd.cFileName, L"$RECYCLE.BIN") == 0) continue;
         wchar_t child[2048];
         if (swprintf(child, 2048, L"%ls\\%ls", dir, fd.cFileName) <= 0) continue;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
             if (wide_is_junk_media(fd.cFileName)) continue;
             scan_dir_w(child, depth + 1, pl, prio);
         } else {
@@ -1173,20 +1173,18 @@ static void write_library_files_locked(void);
 static void collect_all_sidecars_locked(void);
 
 static int scan_library_locked(const char *media_dir) {
+    (void)media_dir;
     PathList *pl = (PathList *)calloc(1, sizeof(PathList));
     if (!pl) return 0;
-    const char *lib_dir = g_cfg.library_dir[0] ? g_cfg.library_dir : "";
-    if (lib_dir[0] && _stricmp(lib_dir, media_dir) != 0) {
-        wchar_t *wlib = NULL;
-        if (utf8_to_wide_alloc(lib_dir, &wlib)) {
-            scan_dir_w(wlib, 0, pl, 0);
-            free(wlib);
-        }
-    }
-    wchar_t *wdir = NULL;
-    if (utf8_to_wide_alloc(media_dir, &wdir)) {
-        scan_dir_w(wdir, 0, pl, 1);
-        free(wdir);
+    /* Privacy: only scan Torlink's app-owned organized library directory.
+       Never walk the download folder, user media folders or any other PC path. */
+    char lib_dir[1024];
+    app_library_dir(lib_dir, sizeof(lib_dir));
+    copy_str(g_cfg.library_dir, sizeof(g_cfg.library_dir), lib_dir);
+    wchar_t *wlib = NULL;
+    if (utf8_to_wide_alloc(lib_dir, &wlib)) {
+        scan_dir_w(wlib, 0, pl, 0);
+        free(wlib);
     }
     /* De-duplicate hardlinked copies: the organized library copy (prio 0) wins. */
     if (pl->count > 1) {
@@ -2248,7 +2246,18 @@ static int name_has_token(const char *s, const char *tok) {
 static int path_is_under(const char *path, const char *dir) {
     size_t n = strlen(dir);
     if (n == 0) return 0;
-    if (_strnicmp(path, dir, n) != 0) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char a = (unsigned char)path[i];
+        unsigned char b = (unsigned char)dir[i];
+        if (a == 0) return 0;
+        int sa = a == '\\' || a == '/';
+        int sb = b == '\\' || b == '/';
+        if (sa || sb) {
+            if (!(sa && sb)) return 0;
+            continue;
+        }
+        if (tolower(a) != tolower(b)) return 0;
+    }
     return path[n] == 0 || path[n] == '\\' || path[n] == '/';
 }
 
@@ -2282,18 +2291,53 @@ __declspec(dllexport) int32_t torlink_local_library_scan(const uint8_t *media, s
 
 __declspec(dllexport) int32_t torlink_organize_library(const uint8_t *media, size_t media_len,
                                                         const uint8_t *lib, size_t lib_len) {
-    if (!media || media_len == 0 || !lib || lib_len == 0) return 0;
+    if (!media || media_len == 0) return 0;
+    (void)lib; (void)lib_len;
+    init_paths();
+    ensure_dir_for_data();
     char media_dir[1024] = "", lib_dir[1024] = "";
     size_t mn = media_len < sizeof(media_dir) - 1 ? media_len : sizeof(media_dir) - 1;
-    size_t ln = lib_len < sizeof(lib_dir) - 1 ? lib_len : sizeof(lib_dir) - 1;
     memcpy(media_dir, media, mn); media_dir[mn] = 0;
-    memcpy(lib_dir, lib, ln); lib_dir[ln] = 0;
+    size_t ml = strlen(media_dir);
+    while (ml > 0 && (media_dir[ml - 1] == '\\' || media_dir[ml - 1] == '/')) media_dir[--ml] = 0;
+    if (media_dir[0] == 0) return 0;
+    app_library_dir(lib_dir, sizeof(lib_dir));
     PathList *pl = (PathList *)calloc(1, sizeof(PathList));
     if (!pl) return 0;
-    wchar_t *wmedia = NULL;
-    if (utf8_to_wide_alloc(media_dir, &wmedia)) {
-        scan_dir_w(wmedia, 0, pl, 1);
-        free(wmedia);
+    /* Privacy: only organize files actually downloaded by Torlink (recorded from aria2's
+       completed file list). Never auto-discover other media in the download folder or PC. */
+    char *txt = NULL;
+    if (read_file_utf8(g_managed_media_path, &txt, NULL) && txt) {
+        char *save = NULL;
+        for (char *line = strtok_s(txt, "\r\n", &save); line; line = strtok_s(NULL, "\r\n", &save)) {
+            while (*line == ' ' || *line == '\t') line++;
+            size_t ll = strlen(line);
+            while (ll > 0 && (line[ll - 1] == ' ' || line[ll - 1] == '\t')) line[--ll] = 0;
+            if (ll == 0 || pl->count >= TSERVER_MAX_FILES) continue;
+            if (!path_is_under(line, media_dir)) continue;
+            if (path_is_under(line, lib_dir)) continue;
+            const char *dot = strrchr(line, '.');
+            if (!dot || !is_video_ext(dot + 1)) continue;
+            int dup = 0;
+            for (int j = 0; j < pl->count; j++) {
+                if (_stricmp(pl->items[j].path, line) == 0) { dup = 1; break; }
+            }
+            if (dup) continue;
+            wchar_t *ws = NULL;
+            if (!utf8_to_wide_alloc(line, &ws)) continue;
+            DWORD attrs = GetFileAttributesW(ws);
+            free(ws);
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+                (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            char *u = (char *)malloc(ll + 1);
+            if (!u) continue;
+            memcpy(u, line, ll + 1);
+            PathItem *pi = &pl->items[pl->count++];
+            memset(pi, 0, sizeof(*pi));
+            pi->path = u;
+            pi->prio = 1;
+        }
+        free(txt);
     }
     int linked = 0;
     for (int i = 0; i < pl->count; i++) {
@@ -3329,7 +3373,6 @@ static void append_media_source_info(SB *b, const Item *it, const char *disp_nam
     sb_ch(b, '{');
     sb_kv_str(b, "Id", it->id, 0);
     sb_kv_str(b, "Name", disp_name, 1);
-    sb_kv_str(b, "Path", it->path_utf8, 1);
     sb_kv_str(b, "Protocol", "File", 1);
     sb_kv_str(b, "Container", it->container, 1);
     sb_kv_str(b, "Type", "Default", 1);
@@ -3417,7 +3460,6 @@ static void item_dto_json(SB *b, const Item *it, int include_media) {
         sb_kv_str(b, "MediaType", "Video", 1);
         sb_kv_str(b, "LocationType", "FileSystem", 1);
         sb_kv_str(b, "Container", it->container, 1);
-        sb_kv_str(b, "Path", it->path_utf8, 1);
         sb_kv_ll(b, "Size", (long long)it->file_size, 1);
     } else {
         sb_kv_str(b, "LocationType", "Virtual", 1);
@@ -4866,6 +4908,12 @@ static const char *content_type_for_container(const char *ext) {
 static void serve_file_response(Req *r, const Item *it) {
     if (!item_is_playable(it) || !it->path_utf8[0]) {
         respond_json_err(r->sock, 404, "No media file for this item");
+        return;
+    }
+    char app_lib[1024];
+    app_library_dir(app_lib, sizeof(app_lib));
+    if (!path_is_under(it->path_utf8, app_lib)) {
+        respond_json_err(r->sock, 403, "Media is outside the Torlink library");
         return;
     }
     wchar_t *wpath = NULL;
@@ -6797,12 +6845,13 @@ static void respond_system_info_public(Req *r, int full) {
     sb_kv_str(&b, "LocalAddress", local, 1);
     sb_kv_str(&b, "ServerVersion", "10.11.11", 1);
     if (full) {
-        sb_kv_str(&b, "DataPath", g_data_dir, 1);
-        sb_kv_str(&b, "LogPath", g_data_dir, 1);
-        sb_kv_str(&b, "ConfigurationPath", g_data_dir, 1);
-        sb_kv_str(&b, "ItemsByNamePath", cfg.media_dir, 1);
-        sb_kv_str(&b, "CachePath", g_data_dir, 1);
-        sb_kv_str(&b, "MetadataPath", g_data_dir, 1);
+        /* Privacy: never disclose local filesystem paths to remote clients. */
+        sb_kv_str(&b, "DataPath", "", 1);
+        sb_kv_str(&b, "LogPath", "", 1);
+        sb_kv_str(&b, "ConfigurationPath", "", 1);
+        sb_kv_str(&b, "ItemsByNamePath", "", 1);
+        sb_kv_str(&b, "CachePath", "", 1);
+        sb_kv_str(&b, "MetadataPath", "", 1);
         sb_kv_ll(&b, "LibraryMonitorDelay", 60, 1);
         sb_kv_ll(&b, "LibraryUpdateDuration", 30, 1);
         sb_add(&b, ",\"CompletedInstallations\":[]");
@@ -7365,6 +7414,12 @@ static void serve_subtitle_response(Req *r, const char *item_id, int index) {
     }
     LeaveCriticalSection(&g_lock);
     if (!has) { respond_json_err(r->sock, 404, "Subtitle not found"); return; }
+    char app_lib[1024];
+    app_library_dir(app_lib, sizeof(app_lib));
+    if (!path_is_under(sub.path, app_lib)) {
+        respond_json_err(r->sock, 403, "Subtitle is outside the Torlink library");
+        return;
+    }
     char *bytes = NULL;
     size_t blen = 0;
     if (!read_file_utf8(sub.path, &bytes, &blen) || !bytes) {

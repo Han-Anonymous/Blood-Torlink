@@ -1514,7 +1514,7 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
     let url = serve_display_url(s)
     let magic = serve_magic_url(s.tailscale.clone(), s.serve_cfg.port)
     v.col("card_streamyfin", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
-        card_header(mut v, "sy_head", "play.circle", "Streamyfin server (Jellyfin + Streamystats-compatible)", "Serve your Torlink downloads to the Streamyfin mobile app over Tailscale. The background service runs torlink.exe --serve and stays reachable while Torlink is closed. Streamyfin's Streamystats integration can point at the same URL for recommendations, search and watchlists.")
+        card_header(mut v, "sy_head", "play.circle", "Streamyfin server (Jellyfin + Streamystats-compatible)", "Serve only Torlink's own organized app library to Streamyfin over Tailscale. Other folders and media on this PC are never scanned or exposed. The background service runs torlink.exe --serve and stays reachable while Torlink is closed. Streamyfin's Streamystats integration can point at the same URL for recommendations, search and watchlists.")
         v.row("sy_status_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             if enabled && running {
                 icon_pill(mut v, "sy_status_pill", "checkmark.circle.fill", "Server running", c_good(), 10.5)
@@ -1665,7 +1665,7 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
             let lib_c = if s.serve_status.scan_ok { c_cyan() } else { c_warn() }
             let lib_txt = "Library: ${s.serve_status.movies} movies  ·  ${s.serve_status.series} series  ·  ${s.serve_status.episodes} episodes".clone()
             icon_pill(mut v, "sy_lib_pill", "video.fill", lib_txt, lib_c, 10.5)
-            let dir = "Serving video files from ${s.serve_cfg.media_dir} (rescanned automatically)".clone()
+            let dir = "App library only: %LOCALAPPDATA%\\torlink\\library (never scans other PC media)".clone()
             v.text("sy_lib_txt", truncate(dir, 86u64), small_st)
         }
         v.row("sy_clients_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -1738,7 +1738,7 @@ fn draw_android_tv_settings_card(s: AppState, mut v: ui.View<Msg>) {
     let atv_known = serve_android_tv_count(s.serve_status.clone())
     let atv_active = serve_android_tv_active(s.serve_status.clone())
     v.col("card_androidtv", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
-        card_header(mut v, "atv_head", "tv", "Jellyfin Android TV", "Serve your Torlink downloads to Jellyfin for Android TV over Tailscale. Quick Connect is intentionally disabled so the TV app automatically switches to Username/Password login with the credentials below.")
+        card_header(mut v, "atv_head", "tv", "Jellyfin Android TV", "Serve only Torlink's own organized app library to Jellyfin for Android TV over Tailscale; other media on this PC is never scanned or exposed. Quick Connect is intentionally disabled so the TV app automatically switches to Username/Password login with the credentials below.")
         v.row("atv_status_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             if enabled && running {
                 icon_pill(mut v, "atv_status_pill", "checkmark.circle.fill", "Server running", c_good(), 10.5)
@@ -1864,7 +1864,7 @@ fn draw_android_tv_settings_card(s: AppState, mut v: ui.View<Msg>) {
             let lib_c = if s.serve_status.scan_ok { c_cyan() } else { c_warn() }
             let lib_txt = "Library: ${s.serve_status.movies} movies  �  ${s.serve_status.series} series  �  ${s.serve_status.episodes} episodes".clone()
             icon_pill(mut v, "atv_lib_pill", "video.fill", lib_txt, lib_c, 10.5)
-            let dir = "Serving video files from ${s.serve_cfg.media_dir} (rescanned automatically)".clone()
+            let dir = "App library only: %LOCALAPPDATA%\\torlink\\library (never scans other PC media)".clone()
             v.text("atv_lib_txt", truncate(dir, 82u64), small_st)
         }
         v.row("atv_clients_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -1927,7 +1927,7 @@ fn draw_local_settings_card(s: AppState, mut v: ui.View<Msg>) {
     let lbl_st = ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text())
     let card = card_style(mut v)
     v.col("card_local", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
-        card_header(mut v, "cl_head", "folder", "Local Library, organizer & subtitles", "Hardlink downloads into a clean Movies / TV Shows library, play them in the built-in theater, and optionally auto-fetch English subtitles with OpenSubtitles.")
+        card_header(mut v, "cl_head", "folder", "Local Library, organizer & subtitles", "Hardlink only Torlink-downloaded files into the app's Movies / TV Shows library, play them in the built-in theater, and optionally auto-fetch English subtitles with OpenSubtitles. Other media on this PC is never scanned or exposed.")
         v.row("cl_status_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             icon_pill(mut v, "cl_items_pill", "folder", "${s.local_items.len()} local items", c_good(), 10.0)
             if s.local_ffmpeg {
@@ -1942,9 +1942,9 @@ fn draw_local_settings_card(s: AppState, mut v: ui.View<Msg>) {
             action_button(mut v, "cl_open_lib", "play.circle", "Open Local Library", .Hug, 32.0, 1u64, .PickStreamView(STREAM_VIEW_LOCAL))
             action_button(mut v, "cl_rescan", "arrow.clockwise", "Rescan & organize", .Hug, 32.0, 0u64, .LocalRefresh)
         }
-        let lib_info = "Library folder: %LOCALAPPDATA%\\torlink\\library  -  organized with hardlinks so original downloads keep seeding. Scan: ${s.local_last_scan}".clone()
+        let lib_info = "Private app library: %LOCALAPPDATA%\\torlink\\library  -  the only folder served to Streamyfin/Jellyfin. Scan: ${s.local_last_scan}".clone()
         v.text("cl_info", lib_info, small_st)
-        v.text("cl_org_desc", "On download completion, Rescan, or the Organize button, video files and matching sidecars are hardlinked into Movies/Movie (Year)/ and TV Shows/Show (Year)/Season NN/. Samples, trailers and extras are skipped. The Streamyfin server scans the organized library first and de-duplicates hardlinked copies by NTFS file ID.", desc_st)
+        v.text("cl_org_desc", "Privacy-first organizer: only files Torlink itself downloaded (from aria2's completed file list in managed-media.txt) and their matching sidecars are hardlinked into Movies/Movie (Year)/ and TV Shows/Show (Year)/Season NN/. Other videos in the download folder or anywhere else on the PC are never auto-discovered, organized or served. Samples, trailers and extras are skipped. Hardlinks keep original downloads seeding; the desktop Local Library and remote Streamyfin/Jellyfin apps scan only this app-owned library folder.", desc_st)
         let ff_txt = if s.local_ffmpeg {
             "FFmpeg detected. MKV, AVI, TS, MOV, WMV and FLV files are remuxed asynchronously to a faststart H.264/AAC MP4 cache (video stream copied, audio AAC 192k), then the theater player starts automatically.".clone()
         } else {

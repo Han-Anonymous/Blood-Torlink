@@ -1015,7 +1015,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
     let filtered = local_apply_chip_with(s.local_items.clone(), s.local_filter.clone(), s.search_aliases.clone(), s.local_chip, s.local_shuffle)
     let sub = if s.local_items.len() == 0u64 {
-        "No local media scanned yet - downloads and organized library files appear here".clone()
+        "No Torlink library items yet - only files downloaded by Torlink and organized into the private app library appear here".clone()
     } else {
         "${filtered.len()} of ${s.local_items.len()} items  -  ${s.local_last_scan}".clone()
     }
@@ -1184,7 +1184,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
                     v.spacer("sp", .Fill, .Fixed { pt: 8.0 })
                     icon_tile(mut v, "ll_empty_ic", "folder", c_good().scale_alpha(0.13), c_good(), 48.0, 13.0)
                     v.text("ll_empty_t", "Your local library is empty", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
-                    let msg = "Download a movie or show, then press Rescan. Torlink hardlinks organized files into the library folder (keeping your downloads seeding) and reads metadata, artwork, sidecar subtitles and shared Streamyfin progress.".clone()
+                    let msg = "Download a movie or show through Torlink and it is hardlinked into the private app library automatically (keeping your download seeding). Only Torlink-downloaded files are ever organized or served to Streamyfin/Jellyfin - other media on your PC is never scanned.".clone()
                     v.text("ll_empty_m", msg, ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
                     v.row("ll_empty_actions", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                         action_button(mut v, "ll_empty_rescan", "arrow.clockwise", "Rescan library", .Hug, 36.0, 0u64, .LocalRefresh)

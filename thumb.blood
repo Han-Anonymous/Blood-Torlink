@@ -44,20 +44,37 @@ fn thumb_is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= '
 fn thumb_is_alnum(b: u8) -> bool { thumb_is_digit(b) || thumb_is_alpha(b) }
 fn thumb_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
 
+/// Byte width of the UTF-8 scalar at a character boundary. Release names from
+/// indexers can contain emoji and non-Latin titles, so slicing must always copy
+/// whole scalars instead of single bytes.
+fn thumb_char_width(s: str, at: u64) -> u64 {
+    let w = std.text.decode_char(s, at).len
+    if w == 0u64 { 1u64 } else { w }
+}
+
 /// Removes bracketed release tags (`[1080p]`, `{YIFY}`) while preserving everything else.
 fn thumb_strip_brackets(raw: str) -> str {
     let out = ""
     let depth: u64 = 0u64
-    for i in 0..raw.len() {
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
         let b = raw.byte(i)
         if b == '[' || b == '{' {
             depth += 1u64
             out.push(" ")
+            i += 1u64
         } else if b == ']' || b == '}' {
             if depth > 0u64 { depth -= 1u64 }
             out.push(" ")
+            i += 1u64
         } else if depth == 0u64 {
-            out.push(raw[i..i + 1u64].clone())
+            let w = thumb_char_width(raw, i)
+            let end = if i + w <= n { i + w } else { n }
+            out.push(raw[i..end].clone())
+            i = end
+        } else {
+            i += 1u64
         }
     }
     out
@@ -196,33 +213,46 @@ fn thumb_normalize_title(raw: str) -> str {
     let spaced = raw.replace("_", " ").clone()
     let n = spaced.len()
     let dotless = ""
-    for i in 0..n {
+    let i: u64 = 0u64
+    while i < n {
         let b = spaced.byte(i)
         if b == '.' {
             let prev = i > 0u64 && !thumb_is_space(spaced.byte(i - 1u64))
             let next = i + 1u64 < n && !thumb_is_space(spaced.byte(i + 1u64)) && spaced.byte(i + 1u64) != '.'
             if prev && next { dotless.push(" ") } else { dotless.push(".") }
+            i += 1u64
         } else if b == '\t' || b == '\n' || b == '\r' {
             dotless.push(" ")
+            i += 1u64
         } else {
-            dotless.push(spaced[i..i + 1u64].clone())
+            let w = thumb_char_width(spaced, i)
+            let end = if i + w <= n { i + w } else { n }
+            dotless.push(spaced[i..end].clone())
+            i = end
         }
     }
     let out = ""
     let parens: u64 = 0u64
-    let i: u64 = 0u64
-    while i < dotless.len() {
-        let b = dotless.byte(i)
+    let j: u64 = 0u64
+    let dn = dotless.len()
+    while j < dn {
+        let b = dotless.byte(j)
         if b == '(' {
             parens += 1u64
             out.push(" ")
+            j += 1u64
         } else if b == ')' {
             if parens > 0u64 { parens -= 1u64 }
             out.push(" ")
+            j += 1u64
         } else if parens == 0u64 {
-            out.push(dotless[i..i + 1u64].clone())
+            let w = thumb_char_width(dotless, j)
+            let end = if j + w <= dn { j + w } else { dn }
+            out.push(dotless[j..end].clone())
+            j = end
+        } else {
+            j += 1u64
         }
-        i += 1u64
     }
     let clean = ""
     for part in out.split_whitespace() {
@@ -714,4 +744,16 @@ test "thumbnail plans choose direct art or metadata lookup" {
     assert p2.kind == 2u64 && p2.title == "Severance"
     let p3 = thumb_plan("Some Game FitGirl Repack", GROUP_GAMES, "")
     assert p3.kind == 4u64
+}
+
+test "unicode release names are safe" {
+    let t = extract_tv_title("The.Witcher.2019.s04.1080p.WEB-DL.H.264.Dual.YG⭐")
+    assert t == "The Witcher"
+    let m = extract_movie_title("Pokémon Detective Pikachu 2019 1080p")
+    assert m.title == "Pokémon Detective Pikachu" && m.year == 2019u64
+    let e = extract_movie_title("Amélie (2001) 1080p")
+    assert e.title == "Amélie" && e.year == 2001u64
+    assert extract_tv_title("Élite S04E01 1080p") == "Élite"
+    assert thumb_normalize_title("Dune ⭐ Part Two") == "Dune ⭐ Part Two"
+    assert thumb_normalize_title("Star ⭐ (2020)") == "Star ⭐"
 }

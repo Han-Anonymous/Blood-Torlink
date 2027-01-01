@@ -552,3 +552,14 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] Added a **Copy code** button next to the active pairing code in **Settings > Machines**; copies only the one-time code to the clipboard, shows a confirmation notice, and handles missing-code/clipboard failures.
 - Verification: `blood check`, `blood test` (48/48), `blood lint` (0 findings), `scripts/build.ps1`; confirmed built `torlink.exe` contains the Copy code string/PeerCopyCode handler.
 - Release version: **0.12.30**.
+
+---
+
+# v0.12.31 - Fix crash opening Find torrents for The Witcher (UTF-8 release names)
+
+- [x] Root cause: the TPB result `The.Witcher.2019.s04.1080p.WEB-DL.H.264.Dual.YG⭐` contains U+2B50 (3 UTF-8 bytes). Thumbnail title parsing (`thumb_strip_brackets`, `thumb_normalize_title` in `thumb.blood`) built strings by slicing one byte at a time (`raw[i..i + 1u64]`), trapping with `utf8_boundary` in the thumbnail worker ~2 seconds after **Find torrents** returned results and scheduled thumbnails, taking down the app.
+- [x] Fixed thumbnail title/bracket normalization to copy whole UTF-8 scalar values (`std.text.decode_char`) instead of single bytes, preserving emoji and non-Latin titles; added regression tests for The Witcher's star-marked release name plus accented movie/TV titles (`thumb.blood`).
+- [x] Hardened `peer_sanitize_filename` in `peer.blood` with the same scalar-aware copy so remote download paths with non-ASCII titles no longer hit the same UTF-8 boundary trap; added a unicode filename test.
+- [x] Verified on isolated profile: v0.12.30 binary crashed 2s after clicking **Find torrents** on The Witcher details page; fixed build stayed alive past 15s with all 16 results, posters/thumbnails and source chips rendered (including the ⭐ release row).
+- Verification baseline: `blood check`, `blood test` (50/50), `blood lint` (0 findings), `scripts/build.ps1` PASS.
+- Release version: **0.12.31**.

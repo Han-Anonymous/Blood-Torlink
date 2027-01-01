@@ -2301,11 +2301,19 @@ pub fn peer_enqueue_transfer(peer: PeerInfo, item: LocalItem) -> bool needs { st
 
 fn peer_sanitize_filename(s: str) -> str {
     let out = ""
-    for i in 0..s.len() {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
         let b = s.byte(i)
         if b < 32u8 || b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8 || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 || b == 42u8 {
             out.push(" ")
-        } else { out.push(s[i..i + 1u64].clone()) }
+            i += 1u64
+        } else {
+            let w = std.text.decode_char(s, i).len
+            let end = if w == 0u64 || i + w > n { i + 1u64 } else { i + w }
+            out.push(s[i..end].clone())
+            i = end
+        }
     }
     let t = out.trim().clone()
     if t.is_empty() { "Untitled".clone() } else { t }
@@ -2572,4 +2580,9 @@ test "peer saved searches and search history additive merge tracks tombstones" {
     assert !peer_tomb_dead(r4.clone(), "search:saved".clone(), "alpha".clone())
     let merged3 = peer_str_union([], ["alpha".clone(), "beta".clone(), "gamma".clone()], r4, "search:saved".clone())
     assert merged3.len() == 3u64
+}
+
+test "peer filename sanitizing preserves unicode scalars" {
+    assert peer_sanitize_filename("Amélie: Le fabuleux destin ⭐".clone()) == "Amélie  Le fabuleux destin ⭐"
+    assert peer_sanitize_filename("  ".clone()) == "Untitled"
 }

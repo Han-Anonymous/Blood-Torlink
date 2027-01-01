@@ -403,3 +403,14 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Updated README and source map; version bumped to 0.12.18 (server API remains 7).
 - Verification baseline: `blood check`, `blood test` (39/39), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.18**.
+
+---
+
+# v0.12.19 - Fix scrollbar flicker while hovering
+
+- [x] Fixed the scrollbar disappearing/flickering for a frame or two when the cursor hovered over it on pages that rebuild on hover (for example Stream Discover cards using `View.hover_within`).
+- [x] Root cause: pointer-hover input probes leave a partial scratch draft in `scene.draft`; a following hover-triggered full rebuild swaps that partial draft into `scene.slab.v` during Draw, so `Scene.rect_of` (which resolves ids through `slab.v.decl`) returned `.None` for scroll containers and `scroll_collect_bars` dropped every bar for that frame.
+- [x] Fix: scrollbar geometry now reads the presented rectangle directly from the last committed `ui.engine.Shown` pose (`scroll_shown_rect`, scanning `shown.id`/`presented`) instead of `Scene.rect_of`, and app-side scroll mutations/bar collection are skipped during scratch input-probe draws (`draft.is_probe`).
+- [x] Verified with synthetic pointer hover events on an isolated Settings profile with forced hover-dependent rebuilds: previously reproduced repeated 0-bar frames, after fix bars stayed present and hover highlight worked; wheel scrolling, drag/click thumb scrubbing, and overlay occlusion retested.
+- Verification baseline: `blood check`, `blood test` (39/39), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.19**.

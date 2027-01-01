@@ -196,6 +196,24 @@ pub fn scroll_apply_sets(mut state: AppState, mut scene: ui.Scene<Msg>) {
     }
 }
 
+/// Presented rectangle of a live node from the last committed `Shown` pose.
+/// Unlike `Scene.rect_of`, this does not depend on `slab.v.decl`, which can be
+/// a partial probe draw draft during an event-triggered rebuild.
+fn scroll_shown_rect(scene: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
+    if id.is_none() { return Option<ui.Rect>.None }
+    let n = scene.slab.shown.id.len()
+    if n == 0u64 || n != scene.slab.shown.presented.len() { return Option<ui.Rect>.None }
+    for i in 0..n {
+        if scene.slab.shown.id[i] == id {
+            let r = scene.slab.shown.presented[i]
+            if std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h) {
+                return Option<ui.Rect>.Some(r)
+            }
+        }
+    }
+    Option<ui.Rect>.None
+}
+
 /// Collect visible, overflowing vertical scroll containers from the committed
 /// scene as scrollbar overlay descriptors.
 pub fn scroll_collect_bars(scene: ui.Scene<Msg>) -> Vec<AppScrollBar> {
@@ -208,7 +226,7 @@ pub fn scroll_collect_bars(scene: ui.Scene<Msg>) -> Vec<AppScrollBar> {
         if scene.routing.displayed.is_occluded(id) { continue }
         let live = ui.Scene.scroll_range_of(scene, id) is .Some(_)
         if !live { continue }
-        let rect = match ui.Scene.rect_of(scene, id) {
+        let rect = match scroll_shown_rect(scene, id) {
             .Some(r) => r,
             .None => continue,
         }

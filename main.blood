@@ -3856,18 +3856,22 @@ fn run_ui_turn(
                 let leased = r.take_slot(slot)
                 if move leased is .Some(lw) {
                     defer r.restore_slot(slot, move lw)
-                    scroll_apply_wheels(mut state, mut lw.session.scene)
-                    scroll_apply_sets(mut state, mut lw.session.scene)
-                    let busy = ui.engine.Ephemera.scroll_busy(lw.session.scene.eph, lw.session.scene.now_ns)
-                    state.scroll_bars = scroll_collect_bars(lw.session.scene)
-                    let any_active = false
-                    for i in 0..state.scroll_bars.len() {
-                        if state.scroll_bars[i].active {
-                            any_active = true
-                            break
+                    // Scratch input-probe draws reuse the draft buffer and must
+                    // not apply scroll mutations or replace the committed bar set.
+                    if !lw.session.scene.draft.is_probe {
+                        scroll_apply_wheels(mut state, mut lw.session.scene)
+                        scroll_apply_sets(mut state, mut lw.session.scene)
+                        let busy = ui.engine.Ephemera.scroll_busy(lw.session.scene.eph, lw.session.scene.now_ns)
+                        state.scroll_bars = scroll_collect_bars(lw.session.scene)
+                        let any_active = false
+                        for i in 0..state.scroll_bars.len() {
+                            if state.scroll_bars[i].active {
+                                any_active = true
+                                break
+                            }
                         }
+                        state.scroll_animating = busy || any_active
                     }
-                    state.scroll_animating = busy || any_active
                     draw_app(state, mut lw.session.scene.draft)
                 }
                 pump = r.after_draw()

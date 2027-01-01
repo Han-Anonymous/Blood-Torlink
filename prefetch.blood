@@ -34,6 +34,10 @@ pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sy
     if data.api_key.is_empty() { return 0u8 }
     let key = data.api_key.clone()
     let lang = data.lang.clone()
+    let acfg = load_config()
+    if !acfg.ai_provider.trim().is_empty() && acfg.ai_daily_suggestions && ai_daily_due() {
+        let _ = ai_task_daily()
+    }
     let recent: Vec<StreamHistory> = []
     for i in 0..data.history.len() {
         if recent.len() >= 3u64 { break }
@@ -63,6 +67,15 @@ pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sy
         .Ok(list) => prefetch_collect_posters(mut posters, list, 40u64),
         .Err(_) => (),
     }
+    let ai_sugs = ai_all_suggestions_from(ai_load_suggestions(), ai_load_collections())
+    if !ai_sugs.is_empty() {
+        let ai_items = resolve_ai_media(key.clone(), lang.clone(), ai_sugs, meta_dir.clone())
+        for r in ai_items {
+            if r.found && !r.media.poster_path.is_empty() {
+                prefetch_add_unique(mut posters, r.media.poster_path.clone())
+            }
+        }
+    }
     for p in posters {
         let url = "${TMDB_IMG_BASE}/w342${p}".clone()
         let _ = thumb_prefetch_url(image_dir.clone(), url, 168u32, 252u32)
@@ -73,10 +86,6 @@ pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sy
     }
     let _ = serve_enrich_metadata(key.clone(), lang.clone(), meta_dir.clone(), data_dir())
     let _ = stats_refresh_collections(ai_now_secs())
-    let acfg = load_config()
-    if !acfg.ai_provider.trim().is_empty() && acfg.ai_daily_suggestions && ai_daily_due() {
-        let _ = ai_task_daily()
-    }
     let _ = prefetch_update_stage()
     0u8
 }

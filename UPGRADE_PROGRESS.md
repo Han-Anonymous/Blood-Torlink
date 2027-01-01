@@ -424,3 +424,15 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Visual check on an isolated Settings profile: rail row highlight and status badges now stop before the scrollbar gutter, and palette rows end before the scrollbar; the track/thumb remains draggable/hoverable in the empty gutter.
 - Verification baseline: `blood check`, `blood test` (39/39), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.20**.
+
+---
+
+# v0.12.21 - AI pick cards load from persistent caches
+
+- [x] Added a persistent resolved-match cache for AI pick / mood-collection cards (`cache/meta` family `ai-media`, keyed by language + suggestion key, 12 h TTL). `AiResolved` is JSON-serializable and stores found flag + full `StreamMedia` (TMDB id, title, poster path, rating, genres, overview, dates).
+- [x] `resolve_ai_media` is now cache-first: fresh cached matches skip TMDB search entirely; stale cached matches are kept as offline fallback when refresh fails or finds no match; successful resolutions hydrate the cache. The stream worker `ResolveAi` and `--prefetch` share this function.
+- [x] Runtime startup hydrates `ai_media` from the cache right after loading `ai-suggestions.tsv` / `ai-collections.tsv`; when all current suggestions have fresh cached matches the resolution signature is set so no TMDB requests run. Cache hydration also runs after daily AI picks generation, TMDB key save, metadata language changes and Stream Refresh (which clears it for a fresh resolve).
+- [x] Background `--prefetch` now runs due daily AI pick generation before warming other caches, resolves AI suggestions into the metadata cache, adds their poster paths to the prefetch set, and pre-decodes AI pick posters into `cache/images` alongside Discover/Library art.
+- [x] Added test for `AiResolved` JSON roundtrip and AI suggestion dedupe. Verified on an isolated profile with dummy TMDB key + handcrafted cached match and cached poster image: Local Library displayed the Fight Club AI pick card with cached poster art, rating 8.4, year 1999 and Drama/Thriller genres even while TMDB rejected the key.
+- Verification baseline: `blood check`, `blood test` (40/40), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.21**.

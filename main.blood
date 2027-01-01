@@ -458,6 +458,7 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 if ok {
                     s.ai_suggestions = ai_load_suggestions()
                     s.ai_collections = ai_load_collections()
+                    reload_ai_media_from_cache(mut s)
                     let _ = stats_refresh_collections(s.now_secs)
                     s.ai_status = "Daily AI picks updated: ${s.ai_suggestions.len()} suggestions, ${s.ai_collections.len()} mood collections.".clone()
                     set_notice(mut s, "AI daily picks updated (${s.ai_suggestions.len()} suggestions).", 1u64)
@@ -545,6 +546,7 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                     s.stream_home_loaded = false
                     s.stream_home_pending = true
                     s.stream_error = "".clone()
+                    reload_ai_media_from_cache(mut s)
                     set_notice(mut s, "TMDB connected - loading trending titles...", 1u64)
                 } else {
                     s.stream_setup_error = if error.is_empty() { "Invalid TMDB key".clone() } else { error.clone() }
@@ -559,6 +561,7 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                     let _ = save_stream_data(s.stream_data.clone())
                     s.stream_home_loaded = false
                     s.stream_home_pending = true
+                    reload_ai_media_from_cache(mut s)
                     set_notice(mut s, "TMDB API key saved.", 1u64)
                 } else {
                     s.stream_settings_msg = if error.is_empty() { "Invalid TMDB key".clone() } else { error.clone() }
@@ -804,25 +807,39 @@ fn need_local_list_posters(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>,
 }
 
 fn ai_all_suggestions(s: AppState) -> Vec<AiSuggestion> {
-    let out: Vec<AiSuggestion> = []
-    let seen: Vec<str> = []
-    for sug in s.ai_suggestions {
-        let k = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
-        if !seen.contains(k.clone()) {
-            seen.push(k)
-            out.push(sug.clone())
-        }
+    ai_all_suggestions_from(s.ai_suggestions.clone(), s.ai_collections.clone())
+}
+
+fn ai_media_sig_for(lang: str, list: Vec<AiSuggestion>) -> str {
+    let sig = "${lang}|".clone()
+    for sug in list {
+        sig.push(ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone()))
+        sig.push("|")
     }
-    for col in s.ai_collections {
-        for sug in col.items {
-            let k = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
-            if !seen.contains(k.clone()) {
-                seen.push(k)
-                out.push(sug.clone())
-            }
-        }
+    sig
+}
+
+/// Seeds AI pick media from the persistent metadata cache so rich cards appear
+/// immediately (and offline) on launch and after pick/language changes.
+fn seed_ai_media_from_cache(mut s: AppState) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if s.stream_data.api_key.is_empty() { return }
+    let list = ai_all_suggestions(s.clone())
+    if list.is_empty() { return }
+    let (items, all_fresh) = ai_media_cache_load(s.stream_data.lang.clone(), list.clone(), meta_cache_dir())
+    if items.is_empty() { return }
+    s.ai_media = items
+    if all_fresh {
+        s.ai_media_sig = ai_media_sig_for(s.stream_data.lang.clone(), list)
+    } else {
+        s.ai_media_sig = "".clone()
     }
-    out
+}
+
+fn reload_ai_media_from_cache(mut s: AppState) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    s.ai_media = []
+    s.ai_media_sig = "".clone()
+    s.ai_media_busy = false
+    seed_ai_media_from_cache(mut s)
 }
 
 fn maybe_request_ai_media(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
@@ -834,17 +851,13 @@ fn maybe_request_ai_media(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>
     }
     let list = ai_all_suggestions(s)
     if list.is_empty() { return }
-    let sig = "${s.stream_data.lang}|".clone()
-    for sug in list {
-        sig.push(ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone()))
-        sig.push("|")
-    }
+    let sig = ai_media_sig_for(s.stream_data.lang.clone(), list.clone())
     if s.ai_media_busy { return }
     if sig == s.ai_media_sig && !s.ai_media.is_empty() { return }
     if stream_sink.try_send(StreamReq.ResolveAi {
         key: s.stream_data.api_key.clone(),
         lang: s.stream_data.lang.clone(),
-        suggestions: ai_all_suggestions(s),
+        suggestions: list,
     }) is .Ok(_) {
         s.ai_media_sig = sig
         s.ai_media_busy = true
@@ -2356,6 +2369,9 @@ fn handle_msg(
                 s.stream_loading = false
                 s.stream_hero_idx = 0u64
                 s.stream_hero_next_tick = s.ticks + 60u64
+                s.ai_media = []
+                s.ai_media_sig = "".clone()
+                s.ai_media_busy = false
                 reset_stream_images(mut s)
                 begin_stream_home(mut s, stream_sink)
                 set_notice(mut s, "Refreshing TMDB discover feed...", 2u64)
@@ -2597,6 +2613,9 @@ fn handle_msg(
             s.stream_settings_ok = true
             s.stream_home_loaded = false
             s.stream_home_pending = false
+            s.ai_media = []
+            s.ai_media_sig = "".clone()
+            s.ai_media_busy = false
             let _ = save_stream_data(s.stream_data.clone())
             if s.workspace == 1u64 && s.screen == CAT_STREAM {
                 s.stream_view = STREAM_VIEW_HOME
@@ -2609,6 +2628,7 @@ fn handle_msg(
             let _ = save_stream_data(s.stream_data.clone())
             s.stream_home_loaded = false
             s.stream_home_pending = true
+            reload_ai_media_from_cache(mut s)
             set_notice(mut s, "TMDB metadata language: ${s.stream_data.lang}", 0u64)
         }
         Msg.CycleStreamSource => {
@@ -3978,6 +3998,7 @@ pub fn main() -> u8 {
         state.ai_hermes_input = state.config.ai_hermes_provider.clone()
         state.ai_suggestions = ai_load_suggestions()
         state.ai_collections = ai_load_collections()
+        seed_ai_media_from_cache(mut state)
         state.ai_triage_count = ai_load_triage().len()
         state.ai_models_for = state.config.ai_provider.clone()
         state.serve_user_input = state.serve_cfg.username.clone()

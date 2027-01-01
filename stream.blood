@@ -1238,6 +1238,7 @@ fn fetch_open_subtitle(api_key: str, query: str, year: str, season: u64, episode
     }
 }
 
+@derive(std.Json)
 pub struct AiResolved {
     pub key: str = "",
     pub found: bool = false,
@@ -1246,6 +1247,140 @@ pub struct AiResolved {
 
 pub fn ai_media_key(title: str, year: u64, media_type: str) -> str {
     "${std.text.ascii_lower_str(title.trim().clone())}|${year}|${media_type}".clone()
+}
+
+/// Deduplicated AI suggestions from daily picks followed by mood collections.
+pub fn ai_all_suggestions_from(suggestions: Vec<AiSuggestion>, collections: Vec<AiCollection>) -> Vec<AiSuggestion> {
+    let out: Vec<AiSuggestion> = []
+    let seen: Vec<str> = []
+    for sug in suggestions {
+        let k = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
+        if !seen.contains(k.clone()) {
+            seen.push(k)
+            out.push(sug.clone())
+        }
+    }
+    for col in collections {
+        for sug in col.items {
+            let k = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
+            if !seen.contains(k.clone()) {
+                seen.push(k)
+                out.push(sug.clone())
+            }
+        }
+    }
+    out
+}
+
+const AI_MEDIA_CACHE_TTL: u64 = 43200u64;
+
+fn ai_media_cache_key(lang: str, rkey: str) -> str {
+    "${lang}|${rkey}".clone()
+}
+
+/// Reads a cached TMDB match for one AI suggestion. Returns the entry (including
+/// stale entries for offline fallback) and whether it is still within TTL.
+pub fn ai_media_cache_get(lang: str, sug: AiSuggestion, meta_dir: str) -> (Option<AiResolved>, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let rkey = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
+    let (body, expiry) = meta_cache_read(meta_dir, "ai-media", ai_media_cache_key(lang, rkey.clone()))
+    if body.is_empty() { return (Option<AiResolved>.None, false) }
+    let item: AiResolved = match (try std.json.decode<AiResolved>(body)) {
+        .Ok(v) => v,
+        .Err(_) => return (Option<AiResolved>.None, false),
+    }
+    if item.key != rkey || !item.found || item.media.id == 0u64 {
+        return (Option<AiResolved>.None, false)
+    }
+    let fresh = expiry > cache_clock_now()
+    (Option<AiResolved>.Some(item), fresh)
+}
+
+pub fn ai_media_cache_put(lang: str, item: AiResolved, meta_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    if item.key.is_empty() || !item.found || item.media.id == 0u64 { return }
+    let body = std.json.encode<AiResolved>(item.clone())
+    meta_cache_write(meta_dir, "ai-media", ai_media_cache_key(lang, item.key.clone()), body, cache_clock_now() + AI_MEDIA_CACHE_TTL)
+}
+
+/// Loads cached AI matches for the current suggestion list. `all_fresh` is true
+/// only when every suggestion has a fresh found match, letting startup skip
+/// TMDB resolution entirely until the cache expires or picks change.
+pub fn ai_media_cache_load(lang: str, suggestions: Vec<AiSuggestion>, meta_dir: str) -> (Vec<AiResolved>, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<AiResolved> = []
+    let all_fresh = suggestions.len() > 0u64
+    for sug in suggestions {
+        let (cached, fresh) = ai_media_cache_get(lang.clone(), sug, meta_dir.clone())
+        match cached {
+            .Some(item) => {
+                out.push(item)
+                if !fresh { all_fresh = false }
+            }
+            .None => { all_fresh = false },
+        }
+    }
+    (out, all_fresh)
+}
+
+fn resolve_ai_suggestion(sug: AiSuggestion, key: str, lang: str, meta_dir: str) -> (StreamMedia, bool, bool) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let best = -1i64
+    let chosen = StreamMedia {}
+    let found = false
+    let ok_any = false
+    let q1 = if sug.year > 0u64 { "${sug.title} ${sug.year}".clone() } else { sug.title.clone() }
+    match fetch_ai_search(key.clone(), lang.clone(), q1.clone(), meta_dir.clone()) {
+        .Ok(list) => {
+            ok_any = true
+            let res = ai_pick_best(sug.clone(), list, best, chosen, found)
+            best = res.0
+            chosen = res.1
+            found = res.2
+        }
+        .Err(_) => (),
+    }
+    if sug.year > 0u64 && best < 12i64 {
+        match fetch_ai_search(key.clone(), lang.clone(), sug.title.clone(), meta_dir.clone()) {
+            .Ok(list) => {
+                ok_any = true
+                let res = ai_pick_best(sug.clone(), list, best, chosen, found)
+                best = res.0
+                chosen = res.1
+                found = res.2
+            }
+            .Err(_) => (),
+        }
+    }
+    if found && best < 3i64 {
+        found = false
+        chosen = StreamMedia {}
+    }
+    (chosen, found, ok_any)
+}
+
+/// Resolves AI suggestions to TMDB media using/hydrating the persistent
+/// metadata cache. Fresh cached matches skip TMDB search; stale cached matches
+/// are kept as offline fallback when a refresh fails or finds no match.
+pub fn resolve_ai_media(key: str, lang: str, suggestions: Vec<AiSuggestion>, meta_dir: str) -> Vec<AiResolved> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let items: Vec<AiResolved> = []
+    for sug in suggestions {
+        let rkey = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
+        let (cached, fresh) = ai_media_cache_get(lang.clone(), sug.clone(), meta_dir.clone())
+        if fresh && cached is .Some(ci) {
+            items.push(ci.clone())
+            continue
+        }
+        let res = resolve_ai_suggestion(sug, key.clone(), lang.clone(), meta_dir.clone())
+        let chosen = res.0
+        let found = res.1
+        if found {
+            let resolved = AiResolved { key: rkey, found: true, media: chosen }
+            ai_media_cache_put(lang.clone(), resolved.clone(), meta_dir.clone())
+            items.push(resolved)
+        } else if cached is .Some(ci) {
+            items.push(ci.clone())
+        } else {
+            items.push(AiResolved { key: rkey, found: false, media: StreamMedia {} })
+        }
+    }
+    items
 }
 
 pub enum StreamReq {
@@ -1333,39 +1468,7 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
                 let _ = evts.send(AppEvent.ServeMetaDone { ok: true, count })
             }
             StreamReq.ResolveAi { key, lang, suggestions } => {
-                let items: Vec<AiResolved> = []
-                for sug in suggestions {
-                    let rkey = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
-                    let best = -1i64
-                    let chosen = StreamMedia {}
-                    let found = false
-                    let q1 = if sug.year > 0u64 { "${sug.title} ${sug.year}".clone() } else { sug.title.clone() }
-                    match fetch_ai_search(key.clone(), lang.clone(), q1.clone(), meta_dir.clone()) {
-                        .Ok(list) => {
-                            let res = ai_pick_best(sug.clone(), list, best, chosen, found)
-                            best = res.0
-                            chosen = res.1
-                            found = res.2
-                        }
-                        .Err(_) => (),
-                    }
-                    if sug.year > 0u64 && best < 12i64 {
-                        match fetch_ai_search(key.clone(), lang.clone(), sug.title.clone(), meta_dir.clone()) {
-                            .Ok(list) => {
-                                let res = ai_pick_best(sug.clone(), list, best, chosen, found)
-                                best = res.0
-                                chosen = res.1
-                                found = res.2
-                            }
-                            .Err(_) => (),
-                        }
-                    }
-                    if found && best < 3i64 {
-                        found = false
-                        chosen = StreamMedia {}
-                    }
-                    items.push(AiResolved { key: rkey, found, media: chosen })
-                }
+                let items = resolve_ai_media(key, lang, suggestions, meta_dir.clone())
                 let _ = evts.send(AppEvent.StreamAiResolved { ok: true, items, error: "".clone() })
             }
             StreamReq.FetchSubtitle { key, query, year, season, episode, out_path, item_id } => {
@@ -1406,6 +1509,29 @@ test "stream library helpers toggle watchlist and history" {
     assert stream_is_watched(data.clone(), key.clone())
     assert !stream_toggle_watched(mut data, key.clone())
     assert !stream_is_watched(data.clone(), key)
+}
+
+test "ai resolved json roundtrip and suggestion dedupe" {
+    let movie = StreamMedia {
+        id: 550u64,
+        media_type: "movie".clone(),
+        title: "Fight Club".clone(),
+        poster_path: "/p.jpg".clone(),
+        vote_average: 8.4,
+        release_date: "1999-10-15".clone(),
+    }
+    let item = AiResolved { key: ai_media_key("Fight Club".clone(), 1999u64, "movie".clone()), found: true, media: movie.clone() }
+    let enc = std.json.encode<AiResolved>(item.clone())
+    let dec: AiResolved = std.json.decode<AiResolved>(enc) ?? AiResolved {}
+    assert dec.found && dec.media.id == 550u64 && dec.media.poster_path == "/p.jpg" && dec.key == item.key
+    let sug = AiSuggestion { title: "Fight Club".clone(), year: 1999u64, media_type: "movie".clone(), reason: "test".clone() }
+    let other = AiSuggestion { title: "The Northman".clone(), year: 2022u64, media_type: "movie".clone(), reason: "test".clone() }
+    let sugs: Vec<AiSuggestion> = [sug.clone(), sug.clone()]
+    let cols: Vec<AiCollection> = [AiCollection { name: "Mood".clone(), items: [sug.clone(), other.clone()] }]
+    let all = ai_all_suggestions_from(sugs, cols)
+    assert all.len() == 2u64
+    assert all[0u64].title == "Fight Club"
+    assert all[1u64].title == "The Northman"
 }
 
 test "stream media metadata parsing" {

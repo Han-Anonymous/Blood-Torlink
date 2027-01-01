@@ -41,9 +41,10 @@
 
 #define LIB_MOVIES_ID "10000000000000000000000000000001"
 #define LIB_TV_ID     "10000000000000000000000000000002"
+#define LIB_COLLECTIONS_ID "10000000000000000000000000000003"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
-#define TSERVER_API_VERSION 2
+#define TSERVER_API_VERSION 3
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -141,7 +142,19 @@ typedef struct {
     int64_t position_ticks;
     int paused;
     int64_t playback_start;
+    int64_t hist_last_pos;
+    int64_t hist_last_ts;
+    SOCKET ws_sock;
+    int ws_has_sock;
 } Session;
+
+typedef struct {
+    char id[33];
+    char name[256];
+    char overview[512];
+    char items[4096];
+    int item_count;
+} Collection;
 
 typedef struct {
     char method[12];
@@ -180,6 +193,8 @@ static char g_started_iso[40] = "";
 static time_t g_started_at = 0;
 static MetaEntry *g_meta = NULL;
 static int g_meta_count = 0;
+static Collection *g_collections = NULL;
+static int g_collection_count = 0;
 static SubEntry *g_subs = NULL;
 static int g_sub_count = 0;
 static int g_sub_cap = 0;
@@ -193,6 +208,8 @@ static char g_art_dir[1200] = "";
 static char g_status_path[1200] = "";
 static char g_tokens_path[1200] = "";
 static char g_state_path[1200] = "";
+static char g_history_path[1200] = "";
+static char g_collections_path[1200] = "";
 static char g_control_path[1200] = "";
 static char g_status_error[256] = "";
 static SOCKET g_listen_sock = INVALID_SOCKET;
@@ -548,6 +565,8 @@ static void init_paths(void) {
     snprintf(g_status_path, sizeof(g_status_path), "%s\\serve-status.json", g_data_dir);
     snprintf(g_tokens_path, sizeof(g_tokens_path), "%s\\serve-tokens.tsv", g_data_dir);
     snprintf(g_state_path, sizeof(g_state_path), "%s\\serve-state.tsv", g_data_dir);
+    snprintf(g_history_path, sizeof(g_history_path), "%s\\watch-history.tsv", g_data_dir);
+    snprintf(g_collections_path, sizeof(g_collections_path), "%s\\serve-collections.tsv", g_data_dir);
     snprintf(g_control_path, sizeof(g_control_path), "%s\\serve-control.txt", g_data_dir);
     snprintf(g_catalog_path, sizeof(g_catalog_path), "%s\\serve-catalog.tsv", g_data_dir);
     snprintf(g_library_tsv_path, sizeof(g_library_tsv_path), "%s\\serve-library.tsv", g_data_dir);
@@ -1068,6 +1087,11 @@ static void items_push(Item **arr, int *n, int *cap, const Item *it) {
 
 static void load_metadata_locked(void);
 static void apply_metadata_locked(void);
+static void load_collections_locked(void);
+static void history_append_item(const Item *it, const char *event, const Session *sess,
+                               int64_t watched_secs, int64_t pos_ticks, int completion);
+static void send_session_command(const char *key, const char *cmd, long long seek_ticks);
+static Collection *collection_find_locked(const char *id);
 static void write_catalog_locked(void);
 static void write_library_files_locked(void);
 static void collect_all_sidecars_locked(void);
@@ -1289,6 +1313,7 @@ static int scan_library_locked(const char *media_dir) {
     if (old) free(old);
     load_metadata_locked();
     apply_metadata_locked();
+    load_collections_locked();
     collect_all_sidecars_locked();
     write_catalog_locked();
     write_library_files_locked();
@@ -1371,6 +1396,120 @@ static void load_metadata_locked(void) {
     }
     free(txt);
     (void)len;
+}
+
+static void history_clean_copy(char *dst, size_t cap, const char *src) {
+    if (!cap) return;
+    size_t o = 0;
+    if (src) {
+        for (const char *p = src; *p && o + 1 < cap; p++) {
+            char c = *p;
+            if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+            dst[o++] = c;
+        }
+    }
+    dst[o] = 0;
+}
+
+static void history_append_raw(const char *line) {
+    if (!g_history_path[0]) return;
+    HANDLE h = CreateFileA(g_history_path, FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    SetFilePointer(h, 0, NULL, FILE_END);
+    DWORD wr = 0;
+    WriteFile(h, line, (DWORD)strlen(line), &wr, NULL);
+    CloseHandle(h);
+}
+
+static void history_append_item(const Item *it, const char *event, const Session *sess,
+                                int64_t watched_secs, int64_t pos_ticks, int completion) {
+    if (!it) return;
+    const char *user = (sess && sess->username[0]) ? sess->username : g_cfg.username;
+    const char *client = sess ? sess->client : "Torlink";
+    const char *device = (sess && sess->device_name[0]) ? sess->device_name : ((sess && sess->device_id[0]) ? sess->device_id : "API");
+    char title[300], series[300], genres[300], u[80], cl[80], dev[160];
+    const char *raw_title = it->meta_title[0] ? it->meta_title : it->name;
+    history_clean_copy(title, sizeof(title), raw_title);
+    history_clean_copy(series, sizeof(series), it->series_name);
+    history_clean_copy(genres, sizeof(genres), it->meta_genres);
+    history_clean_copy(u, sizeof(u), user);
+    history_clean_copy(cl, sizeof(cl), client);
+    history_clean_copy(dev, sizeof(dev), device);
+    const char *mt = it->type == 0 ? "movie" : (it->type == 3 ? "episode" : (it->type == 1 ? "series" : "season"));
+    int64_t dur_secs = it->meta_runtime_ticks > 0 ? it->meta_runtime_ticks / 10000000LL : 0;
+    char line[2200];
+    int n = snprintf(line, sizeof(line), "%lld\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%lld\t%lld\t%d\t%lld\t%s\n",
+                     (long long)time(NULL), event ? event : "event", it->id, it->meta_tmdb_id, mt,
+                     title, series, it->type == 3 ? it->season_num : 0, it->type == 3 ? it->ep_num : 0,
+                     u, cl, dev, (long long)watched_secs, (long long)dur_secs, completion,
+                     (long long)pos_ticks, genres);
+    if (n > 0) history_append_raw(line);
+}
+
+static void load_collections_locked(void) {
+    if (g_collections) { free(g_collections); g_collections = NULL; }
+    g_collection_count = 0;
+    char *txt = NULL;
+    if (!read_file_utf8(g_collections_path, &txt, NULL)) return;
+    int cap = 0;
+    char *save = NULL;
+    char *line = strtok_s(txt, "\r\n", &save);
+    while (line) {
+        if (line[0]) {
+            char *f[4] = {0};
+            int nf = split_tabs(line, f, 4);
+            if (nf >= 4 && strlen(f[0]) == 32 && f[1][0]) {
+                if (g_collection_count >= cap) {
+                    int nc = cap ? cap * 2 : 16;
+                    Collection *ncol = (Collection *)realloc(g_collections, (size_t)nc * sizeof(Collection));
+                    if (!ncol) break;
+                    g_collections = ncol;
+                    cap = nc;
+                }
+                Collection *c = &g_collections[g_collection_count++];
+                memset(c, 0, sizeof(*c));
+                copy_str(c->id, sizeof(c->id), f[0]);
+                copy_str(c->name, sizeof(c->name), f[1]);
+                copy_str(c->overview, sizeof(c->overview), f[2]);
+                copy_str(c->items, sizeof(c->items), f[3]);
+                int cnt = 0;
+                const char *q = c->items;
+                while (q && *q) {
+                    const char *bar = strchr(q, '|');
+                    size_t ln = bar ? (size_t)(bar - q) : strlen(q);
+                    if (ln == 32) cnt++;
+                    if (!bar) break;
+                    q = bar + 1;
+                }
+                c->item_count = cnt;
+            }
+        }
+        line = strtok_s(NULL, "\r\n", &save);
+    }
+    free(txt);
+}
+
+static Collection *collection_find_locked(const char *id) {
+    if (!id || !id[0]) return NULL;
+    for (int i = 0; i < g_collection_count; i++) {
+        if (streqi(g_collections[i].id, id)) return &g_collections[i];
+    }
+    return NULL;
+}
+
+static int collection_list_has_locked(const Collection *c, const char *id) {
+    if (!c || !id || !id[0]) return 0;
+    const char *q = c->items;
+    while (q && *q) {
+        const char *bar = strchr(q, '|');
+        size_t ln = bar ? (size_t)(bar - q) : strlen(q);
+        if (ln == strlen(id) && _strnicmp(q, id, ln) == 0) return 1;
+        if (!bar) break;
+        q = bar + 1;
+    }
+    return 0;
 }
 
 static MetaEntry *meta_find_locked(const char *id) {
@@ -2461,11 +2600,11 @@ static void session_dto_json(SB *b, const Session *s, int include_token) {
     sb_kv_str(b, "LastActivityDate", lastiso, 1);
     if (s->playing) sb_kv_str(b, "LastPlaybackCheckIn", playiso, 1);
     sb_kv_ll(b, "IsActive", active, 1);
-    sb_kv_ll(b, "SupportsRemoteControl", 0, 1);
-    sb_kv_ll(b, "SupportsMediaControl", 0, 1);
+    sb_kv_ll(b, "SupportsRemoteControl", 1, 1);
+    sb_kv_ll(b, "SupportsMediaControl", 1, 1);
     sb_kv_str(b, "RemoteEndPoint", s->ip, 1);
     sb_kv_str(b, "Protocol", "Http", 1);
-    sb_add(b, ",\"PlayableMediaTypes\":[\"Video\"],\"SupportedCommands\":[\"VolumeUp\",\"VolumeDown\",\"Mute\",\"Unmute\",\"SetVolume\"]");
+    sb_add(b, ",\"PlayableMediaTypes\":[\"Video\"],\"SupportedCommands\":[\"Play\",\"Pause\",\"Unpause\",\"Stop\",\"Seek\",\"VolumeUp\",\"VolumeDown\",\"Mute\",\"Unmute\",\"SetVolume\"]");
     if (s->playing && s->item_id[0]) {
         Item it;
         int has = 0;
@@ -2797,6 +2936,24 @@ static void item_dto_json(SB *b, const Item *it, int include_media) {
     sb_ch(b, '}');
 }
 
+static void collection_dto_json(SB *b, const Collection *c) {
+    sb_ch(b, '{');
+    sb_kv_str(b, "Name", c->name, 0);
+    sb_kv_str(b, "Id", c->id, 1);
+    sb_kv_str(b, "Type", "BoxSet", 1);
+    sb_kv_str(b, "CollectionType", "boxsets", 1);
+    sb_kv_ll(b, "IsFolder", 1, 1);
+    sb_kv_str(b, "LocationType", "Virtual", 1);
+    if (c->overview[0]) sb_kv_str(b, "Overview", c->overview, 1);
+    sb_kv_ll(b, "ChildCount", c->item_count, 1);
+    sb_kv_ll(b, "RecursiveItemCount", c->item_count, 1);
+    sb_add(b, ",\"ImageTags\":{\"Primary\":\"tl1\"},\"PrimaryImageTag\":\"tl1\",\"BackdropImageTags\":[]");
+    sb_add(b, ",\"UserData\":{\"PlaybackPositionTicks\":0,\"PlayCount\":0,\"IsPlayed\":false,\"Played\":false,\"IsFavorite\":false,\"Key\":");
+    json_escape(b, c->id);
+    sb_add(b, "}");
+    sb_ch(b, '}');
+}
+
 static void library_dto_json(SB *b, const char *id, const char *name, const char *ctype, int child_count) {
     sb_ch(b, '{');
     sb_kv_str(b, "Name", name, 0);
@@ -2931,6 +3088,133 @@ static int item_matches_parent(const Item *it, const ItemQuery *q) {
     return 0;
 }
 
+static int item_query_has_type(const ItemQuery *q, const char *type_name) {
+    if (!q->include_types[0]) return 0;
+    char copy[256];
+    copy_str(copy, sizeof(copy), q->include_types);
+    char *save = NULL;
+    for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+        while (*tok == ' ') tok++;
+        if (streqi(tok, type_name)) return 1;
+    }
+    return 0;
+}
+
+static int item_query_excludes_type(const ItemQuery *q, const char *type_name) {
+    if (!q->exclude_types[0]) return 0;
+    char copy[256];
+    copy_str(copy, sizeof(copy), q->exclude_types);
+    char *save = NULL;
+    for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+        while (*tok == ' ') tok++;
+        if (streqi(tok, type_name)) return 1;
+    }
+    return 0;
+}
+
+static void respond_collections_query(Req *r, const ItemQuery *q) {
+    SB b;
+    sb_init(&b);
+    if (item_query_excludes_type(q, "BoxSet")) {
+        sb_add(&b, "{\"Items\":[],\"TotalRecordCount\":0,\"StartIndex\":0}");
+        respond_json(r->sock, 200, &b);
+        sb_free(&b);
+        return;
+    }
+    int start = q->start > 0 ? q->start : 0;
+    int lim = q->has_limit && q->limit > 0 ? q->limit : 0;
+    int matched[256];
+    int mcount = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_collection_count && mcount < 256; i++) {
+        Collection *c = &g_collections[i];
+        if (q->ids[0]) {
+            int idok = 0;
+            char copy[2048];
+            copy_str(copy, sizeof(copy), q->ids);
+            char *save = NULL;
+            for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+                if (streqi(tok, c->id)) { idok = 1; break; }
+            }
+            if (!idok) continue;
+        }
+        if (q->has_search && q->search[0]) {
+            if (!contains_i(c->name, q->search) && !contains_i(c->overview, q->search)) continue;
+        }
+        matched[mcount++] = i;
+    }
+    int total = mcount;
+    if (start > mcount) start = mcount;
+    int take = mcount - start;
+    if (lim > 0 && take > lim) take = lim;
+    sb_add(&b, "{\"Items\":[");
+    for (int k = 0; k < take; k++) {
+        if (k) sb_ch(&b, ',');
+        collection_dto_json(&b, &g_collections[matched[start + k]]);
+    }
+    sb_add(&b, "],");
+    sb_kv_ll(&b, "TotalRecordCount", total, 0);
+    sb_ch(&b, ',');
+    sb_kv_ll(&b, "StartIndex", start, 0);
+    sb_ch(&b, '}');
+    LeaveCriticalSection(&g_lock);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void respond_collection_children(Req *r, const ItemQuery *q, const char *coll_id) {
+    int start = q->start > 0 ? q->start : 0;
+    int lim = q->has_limit && q->limit > 0 ? q->limit : 0;
+    SB b;
+    sb_init(&b);
+    EnterCriticalSection(&g_lock);
+    Collection *c = collection_find_locked(coll_id);
+    if (!c) {
+        LeaveCriticalSection(&g_lock);
+        sb_free(&b);
+        respond_json_err(r->sock, 404, "Collection not found");
+        return;
+    }
+    const Item **list = (const Item **)malloc(sizeof(Item *) * (size_t)(g_item_count + 16));
+    int n = 0;
+    if (list) {
+        char copy[4096];
+        copy_str(copy, sizeof(copy), c->items);
+        char *save = NULL;
+        for (char *tok = strtok_s(copy, "|", &save); tok; tok = strtok_s(NULL, "|", &save)) {
+            if (strlen(tok) != 32) continue;
+            for (int i = 0; i < g_item_count; i++) {
+                if (streqi(g_items[i].id, tok)) {
+                    int dup = 0;
+                    for (int k = 0; k < n; k++) if (list[k] == &g_items[i]) { dup = 1; break; }
+                    if (!dup) list[n++] = &g_items[i];
+                    break;
+                }
+            }
+        }
+    }
+    int total = n;
+    if (start > n) start = n;
+    int take = n - start;
+    if (lim > 0 && take > lim) take = lim;
+    sb_add(&b, "{\"Items\":[");
+    if (list) {
+        for (int i = 0; i < take; i++) {
+            if (i) sb_ch(&b, ',');
+            item_dto_json(&b, list[start + i], 0);
+        }
+    }
+    sb_add(&b, "],");
+    sb_kv_ll(&b, "TotalRecordCount", total, 0);
+    sb_ch(&b, ',');
+    sb_kv_ll(&b, "StartIndex", start, 0);
+    sb_ch(&b, '}');
+    if (list) free(list);
+    LeaveCriticalSection(&g_lock);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
 static int collect_items_locked(const ItemQuery *q, const Item **sorted, int *count_out) {
     const Item **list = (const Item **)malloc(sizeof(Item *) * (size_t)(g_item_count + 1));
     if (!list) { *count_out = 0; return 0; }
@@ -3003,6 +3287,20 @@ static int collect_items_locked(const ItemQuery *q, const Item **sorted, int *co
 }
 
 static void respond_items_query(Req *r, const ItemQuery *q, int latest_mode, int resume_mode) {
+    if (item_query_has_type(q, "BoxSet") || (q->has_parent && streqi(q->parent, LIB_COLLECTIONS_ID))) {
+        respond_collections_query(r, q);
+        return;
+    }
+    if (q->has_parent && q->parent[0] && !streqi(q->parent, LIB_MOVIES_ID) && !streqi(q->parent, LIB_TV_ID)) {
+        int is_coll = 0;
+        EnterCriticalSection(&g_lock);
+        is_coll = collection_find_locked(q->parent) != NULL;
+        LeaveCriticalSection(&g_lock);
+        if (is_coll) {
+            respond_collection_children(r, q, q->parent);
+            return;
+        }
+    }
     /* gather under lock into a response buffer */
     SB b;
     sb_init(&b);
@@ -3261,6 +3559,23 @@ __declspec(dllexport) int32_t torlink_serve_stop_pid(uint64_t pid) {
     if (ok) WaitForSingleObject(h, 2000);
     CloseHandle(h);
     return ok ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t torlink_watch_history_append(const uint8_t *data, size_t len) {
+    if (!data || len == 0) return 1;
+    if (!g_history_path[0]) {
+        init_paths();
+        ensure_dir_for_data();
+    }
+    HANDLE h = CreateFileA(g_history_path, FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    SetFilePointer(h, 0, NULL, FILE_END);
+    DWORD wr = 0;
+    BOOL ok = WriteFile(h, data, (DWORD)len, &wr, NULL);
+    CloseHandle(h);
+    return (ok && wr == (DWORD)len) ? 1 : 0;
 }
 
 __declspec(dllexport) int32_t torlink_launch_serve(void) {
@@ -3560,10 +3875,33 @@ static void respond_item_image(Req *r, const char *item_id, const char *image_ty
     Item it;
     int has;
     int want_backdrop = image_type && starts_withi(image_type, "Backdrop");
+    int is_collection = 0;
+    char coll_name[256] = "";
     EnterCriticalSection(&g_lock);
     has = copy_item_locked(item_id, &it);
     int is_person = 0;
-    if (!has) is_person = meta_person_find_locked(item_id, pname, sizeof(pname), prole, sizeof(prole), ptype, sizeof(ptype), pimg, sizeof(pimg));
+    if (!has) {
+        Collection *cc = collection_find_locked(item_id);
+        if (cc) {
+            copy_str(coll_name, sizeof(coll_name), cc->name);
+            is_collection = 1;
+            char ccopy[4096];
+            copy_str(ccopy, sizeof(ccopy), cc->items);
+            char *csave = NULL;
+            for (char *tok = strtok_s(ccopy, "|", &csave); tok; tok = strtok_s(NULL, "|", &csave)) {
+                if (strlen(tok) != 32) continue;
+                for (int gi = 0; gi < g_item_count; gi++) {
+                    if (streqi(g_items[gi].id, tok) && (g_items[gi].meta_poster[0] || g_items[gi].meta_backdrop[0])) {
+                        it = g_items[gi];
+                        has = 1;
+                        break;
+                    }
+                }
+                if (has) break;
+            }
+        }
+    }
+    if (!has && !is_collection) is_person = meta_person_find_locked(item_id, pname, sizeof(pname), prole, sizeof(prole), ptype, sizeof(ptype), pimg, sizeof(pimg));
     LeaveCriticalSection(&g_lock);
     if (!has && is_person) {
         if (streqi(pimg, "1")) {
@@ -3643,6 +3981,14 @@ static void respond_item_image(Req *r, const char *item_id, const char *image_ty
         copy_str(title, sizeof(title), "TV Shows");
         copy_str(subtitle, sizeof(subtitle), "Torlink library");
         copy_str(tag, sizeof(tag), "library");
+    } else if (streqi(item_id, LIB_COLLECTIONS_ID)) {
+        copy_str(title, sizeof(title), "Collections");
+        copy_str(subtitle, sizeof(subtitle), "Curated by Torlink");
+        copy_str(tag, sizeof(tag), "library");
+    } else if (is_collection) {
+        copy_str(title, sizeof(title), coll_name[0] ? coll_name : "Collection");
+        copy_str(subtitle, sizeof(subtitle), "Collection");
+        copy_str(tag, sizeof(tag), "collection");
     } else {
         send_response_raw(r->sock, 404, "image/jpeg", NULL, "", 0, 0, 0);
         return;
@@ -3824,6 +4170,19 @@ static void respond_item_detail(Req *r, const char *id) {
         is_person = meta_person_find_locked(id, pname, sizeof(pname), prole, sizeof(prole), ptype, sizeof(ptype), pimg, sizeof(pimg));
         LeaveCriticalSection(&g_lock);
         if (!is_person) {
+            int is_coll = 0;
+            SB cb;
+            sb_init(&cb);
+            EnterCriticalSection(&g_lock);
+            Collection *c = collection_find_locked(id);
+            if (c) { collection_dto_json(&cb, c); is_coll = 1; }
+            LeaveCriticalSection(&g_lock);
+            if (is_coll) {
+                respond_json(r->sock, 200, &cb);
+                sb_free(&cb);
+                return;
+            }
+            sb_free(&cb);
             respond_json_err(r->sock, 404, "Item not found");
             return;
         }
@@ -3909,12 +4268,13 @@ static void respond_playback_info(Req *r, const char *id) {
 }
 
 static void respond_views(Req *r) {
-    int movies = 0, series = 0;
+    int movies = 0, series = 0, collections = 0;
     EnterCriticalSection(&g_lock);
     for (int i = 0; i < g_item_count; i++) {
         if (g_items[i].type == 0) movies++;
         else if (g_items[i].type == 1) series++;
     }
+    collections = g_collection_count;
     LeaveCriticalSection(&g_lock);
     SB b;
     sb_init(&b);
@@ -3922,8 +4282,12 @@ static void respond_views(Req *r) {
     library_dto_json(&b, LIB_MOVIES_ID, "Movies", "movies", movies);
     sb_ch(&b, ',');
     library_dto_json(&b, LIB_TV_ID, "TV Shows", "tvshows", series);
+    if (collections > 0) {
+        sb_ch(&b, ',');
+        library_dto_json(&b, LIB_COLLECTIONS_ID, "Collections", "boxsets", collections);
+    }
     sb_add(&b, "],");
-    sb_kv_ll(&b, "TotalRecordCount", 2, 0);
+    sb_kv_ll(&b, "TotalRecordCount", collections > 0 ? 3 : 2, 0);
     sb_add(&b, ",\"StartIndex\":0}");
     respond_json(r->sock, 200, &b);
     sb_free(&b);
@@ -3965,6 +4329,31 @@ static int genre_overlap_count(const char *a, const char *b) {
     return count;
 }
 
+static int people_overlap_count(const char *a, const char *b) {
+    if (!a || !a[0] || !b || !b[0]) return 0;
+    int count = 0;
+    const char *pa = a;
+    while (pa && *pa) {
+        const char *ea = strchr(pa, '^');
+        size_t la = ea ? (size_t)(ea - pa) : strlen(pa);
+        const char *bara = memchr(pa, '|', la);
+        size_t ida_len = bara ? (size_t)(bara - pa) : la;
+        if (ida_len == 32) {
+            const char *pb = b;
+            while (pb && *pb) {
+                const char *eb = strchr(pb, '^');
+                size_t lb = eb ? (size_t)(eb - pb) : strlen(pb);
+                if (lb >= 32 && _strnicmp(pa, pb, 32) == 0) { count++; break; }
+                if (!eb) break;
+                pb = eb + 1;
+            }
+        }
+        if (!ea) break;
+        pa = ea + 1;
+    }
+    return count;
+}
+
 static void respond_similar(Req *r, const char *id) {
     Item base;
     int has;
@@ -3979,34 +4368,277 @@ static void respond_similar(Req *r, const char *id) {
         int v = atoi(buf);
         if (v > 0) limit = v;
     }
-    SB b;
-    sb_init(&b);
-    sb_add(&b, "{\"Items\":[");
-    int count = 0, total = 0;
+    typedef struct { const Item *it; int score; } SimCand;
+    SimCand *cands = (SimCand *)malloc(sizeof(SimCand) * (size_t)(g_item_count + 1));
+    int n = 0;
     EnterCriticalSection(&g_lock);
-    for (int i = 0; i < g_item_count; i++) {
-        const Item *it = &g_items[i];
-        if (it->type != want_type) continue;
-        if (strcmp(it->id, id) == 0) continue;
-        total++;
-    }
-    for (int pass = 0; pass < 2; pass++) {
-        for (int i = 0; i < g_item_count && count < limit; i++) {
+    if (cands) {
+        for (int i = 0; i < g_item_count; i++) {
             const Item *it = &g_items[i];
             if (it->type != want_type) continue;
             if (strcmp(it->id, id) == 0) continue;
-            int ov = genre_overlap_count(base.meta_genres, it->meta_genres);
-            if (pass == 0 && ov <= 0) continue;
-            if (pass == 1 && ov > 0) continue;
-            if (count) sb_ch(&b, ',');
-            item_dto_json(&b, it, 0);
-            count++;
+            int score = genre_overlap_count(base.meta_genres, it->meta_genres) * 12 +
+                        people_overlap_count(base.meta_people, it->meta_people) * 20;
+            cands[n].it = it;
+            cands[n].score = score;
+            n++;
+        }
+        for (int a = 1; a < n; a++) {
+            SimCand key = cands[a];
+            int b = a - 1;
+            while (b >= 0 && (cands[b].score < key.score ||
+                   (cands[b].score == key.score && _stricmp(cands[b].it->name, key.it->name) > 0))) {
+                cands[b + 1] = cands[b];
+                b--;
+            }
+            cands[b + 1] = key;
         }
     }
-    LeaveCriticalSection(&g_lock);
+    int total = n;
+    int take = n < limit ? n : limit;
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"Items\":[");
+    for (int i = 0; i < take; i++) {
+        if (i) sb_ch(&b, ',');
+        item_dto_json(&b, cands[i].it, 0);
+    }
     sb_add(&b, "],");
     sb_kv_ll(&b, "TotalRecordCount", total, 0);
     sb_add(&b, ",\"StartIndex\":0}");
+    LeaveCriticalSection(&g_lock);
+    if (cands) free(cands);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+typedef struct {
+    char name[80];
+    uint64_t weight;
+} SuggestWeight;
+
+static void suggest_add_weight(SuggestWeight *list, int *count, const char *name, uint64_t weight) {
+    if (!name || !name[0]) return;
+    for (int i = 0; i < *count; i++) {
+        if (streqi(list[i].name, name)) {
+            list[i].weight += weight;
+            return;
+        }
+    }
+    if (*count >= 127) return;
+    int i = (*count)++;
+    copy_str(list[i].name, sizeof(list[i].name), name);
+    list[i].weight = weight;
+}
+
+static uint64_t suggest_weight_of(const SuggestWeight *list, int count, const char *name) {
+    if (!name || !name[0]) return 0;
+    for (int i = 0; i < count; i++) {
+        if (streqi(list[i].name, name)) return list[i].weight;
+    }
+    return 0;
+}
+
+static void suggest_add_genres(SuggestWeight *genres, int *gn, const char *gstr, uint64_t weight) {
+    if (!gstr || !gstr[0]) return;
+    char copy[256];
+    copy_str(copy, sizeof(copy), gstr);
+    char *save = NULL;
+    for (char *tok = strtok_s(copy, "|", &save); tok; tok = strtok_s(NULL, "|", &save)) {
+        while (*tok == ' ') tok++;
+        if (*tok) suggest_add_weight(genres, gn, tok, weight);
+    }
+}
+
+static void suggest_add_people(SuggestWeight *people, int *pn, const char *plist, uint64_t weight) {
+    if (!plist || !plist[0]) return;
+    const char *p = plist;
+    while (p && *p) {
+        const char *end = strchr(p, '^');
+        size_t elen = end ? (size_t)(end - p) : strlen(p);
+        if (elen >= 32) {
+            char pid[40];
+            size_t take = 32;
+            memcpy(pid, p, take);
+            pid[take] = 0;
+            suggest_add_weight(people, pn, pid, weight);
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+}
+
+static void respond_suggestions(Req *r) {
+    ItemQuery q;
+    parse_item_query(r, &q);
+    int start = q.start > 0 ? q.start : 0;
+    int lim = q.has_limit && q.limit > 0 ? q.limit : 20;
+    int want_movies = 1, want_series = 1;
+    if (q.include_types[0]) {
+        want_movies = item_query_has_type(&q, "Movie");
+        want_series = item_query_has_type(&q, "Series");
+        if (!want_movies && !want_series) { want_movies = 1; want_series = 1; }
+    }
+    SuggestWeight *genres = (SuggestWeight *)calloc(128, sizeof(SuggestWeight));
+    SuggestWeight *people = (SuggestWeight *)calloc(128, sizeof(SuggestWeight));
+    char (*watched)[40] = (char (*)[40])calloc(1024, 40);
+    int gn = 0, pn = 0, wn = 0;
+    int state_played[4096];
+    int64_t state_pos[4096];
+    char *txt = NULL;
+    if (!genres || !people || !watched) {
+        free(genres); free(people); free(watched);
+        respond_json_err(r->sock, 500, "out of memory");
+        return;
+    }
+    read_file_utf8(g_history_path, &txt, NULL);
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_item_count && i < 4096; i++) { state_played[i] = 0; state_pos[i] = 0; }
+    for (int k = 0; k < g_state_count; k++) {
+        for (int i = 0; i < g_item_count && i < 4096; i++) {
+            if (streqi(g_items[i].id, g_states[k].item_id)) {
+                state_played[i] = g_states[k].played;
+                state_pos[i] = g_states[k].position_ticks;
+                break;
+            }
+        }
+    }
+    if (txt) {
+        char *save = NULL;
+        char *line = strtok_s(txt, "\r\n", &save);
+        while (line) {
+            char *f[17] = {0};
+            int nf = split_tabs(line, f, 17);
+            if (nf >= 13) {
+                const char *item_id = f[2];
+                const char *tmdb = f[3];
+                const char *event = f[1];
+                uint64_t watched_secs = (uint64_t)strtoull(f[12], NULL, 10);
+                Item *match = NULL;
+                for (int i = 0; i < g_item_count; i++) {
+                    if (streqi(g_items[i].id, item_id) ||
+                        (tmdb[0] && g_items[i].meta_tmdb_id[0] && streqi(g_items[i].meta_tmdb_id, tmdb))) {
+                        match = &g_items[i];
+                        break;
+                    }
+                }
+                if (match) {
+                    int already = 0;
+                    for (int w = 0; w < wn; w++) if (streqi(watched[w], match->id)) { already = 1; break; }
+                    if (!already && wn < 1024) copy_str(watched[wn++], 40, match->id);
+                }
+                uint64_t wgt = 0;
+                if (!streqi(event, "start")) wgt = watched_secs > 0 ? watched_secs : 60;
+                if (wgt > 7200) wgt = 7200;
+                if (wgt > 0) {
+                    const char *gstr = (match && match->meta_genres[0]) ? match->meta_genres : (nf > 16 ? f[16] : "");
+                    suggest_add_genres(genres, &gn, gstr, wgt);
+                    if (match && match->meta_people[0]) suggest_add_people(people, &pn, match->meta_people, wgt * 2);
+                }
+            }
+            line = strtok_s(NULL, "\r\n", &save);
+        }
+        free(txt);
+    }
+    for (int i = 0; i < g_item_count && i < 4096; i++) {
+        if (state_played[i] || state_pos[i] > 0) {
+            int already = 0;
+            for (int w = 0; w < wn; w++) if (streqi(watched[w], g_items[i].id)) { already = 1; break; }
+            if (!already && wn < 1024) copy_str(watched[wn++], 40, g_items[i].id);
+            suggest_add_genres(genres, &gn, g_items[i].meta_genres, 30);
+            suggest_add_people(people, &pn, g_items[i].meta_people, 60);
+        }
+    }
+    typedef struct { const Item *it; uint64_t score; } SuggestCand;
+    SuggestCand *cands = (SuggestCand *)malloc(sizeof(SuggestCand) * (size_t)(g_item_count + 1));
+    int n = 0;
+    if (cands) {
+        for (int i = 0; i < g_item_count; i++) {
+            const Item *it = &g_items[i];
+            if (it->type == 0 && !want_movies) continue;
+            if (it->type == 1 && !want_series) continue;
+            if (it->type != 0 && it->type != 1) continue;
+            int is_watched = 0;
+            for (int w = 0; w < wn; w++) if (streqi(watched[w], it->id)) { is_watched = 1; break; }
+            if (is_watched) continue;
+            if (it->type == 0 && state_played[i]) continue;
+            if (it->type == 0 && state_pos[i] > 0) continue;
+            if (it->type == 1) {
+                if (state_played[i] || state_pos[i] > 0) continue;
+                int any_watched_ep = 0;
+                for (int j = 0; j < g_item_count; j++) {
+                    if (g_items[j].type == 3 && streqi(g_items[j].series_id, it->id) &&
+                        (state_played[j] || state_pos[j] > 0)) { any_watched_ep = 1; break; }
+                }
+                if (any_watched_ep) continue;
+            }
+            uint64_t score = (uint64_t)(it->meta_rating * 10.0);
+            if (it->meta_year > 0) score += (uint64_t)(it->meta_year / 100);
+            char gcopy[256];
+            copy_str(gcopy, sizeof(gcopy), it->meta_genres);
+            char *gsave = NULL;
+            for (char *tok = strtok_s(gcopy, "|", &gsave); tok; tok = strtok_s(NULL, "|", &gsave)) {
+                while (*tok == ' ') tok++;
+                uint64_t w = suggest_weight_of(genres, gn, tok);
+                if (w > 0) {
+                    if (w > 7200) w = 7200;
+                    score += 25 + w / 60;
+                }
+            }
+            const char *pp = it->meta_people;
+            while (pp && *pp) {
+                const char *end = strchr(pp, '^');
+                size_t elen = end ? (size_t)(end - pp) : strlen(pp);
+                if (elen >= 32) {
+                    char pid[40];
+                    memcpy(pid, pp, 32);
+                    pid[32] = 0;
+                    uint64_t w = suggest_weight_of(people, pn, pid);
+                    if (w > 0) {
+                        if (w > 14400) w = 14400;
+                        score += 40 + w / 40;
+                    }
+                }
+                if (!end) break;
+                pp = end + 1;
+            }
+            score += fnv1a(it->id, 0x9e3779b97f4a7c15ULL) % 17;
+            cands[n].it = it;
+            cands[n].score = score;
+            n++;
+        }
+        for (int a = 1; a < n; a++) {
+            SuggestCand key = cands[a];
+            int b = a - 1;
+            while (b >= 0 && (cands[b].score < key.score ||
+                   (cands[b].score == key.score && _stricmp(cands[b].it->name, key.it->name) > 0))) {
+                cands[b + 1] = cands[b];
+                b--;
+            }
+            cands[b + 1] = key;
+        }
+    }
+    int total = n;
+    if (start > n) start = n;
+    int take = n - start;
+    if (take > lim) take = lim;
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"Items\":[");
+    for (int i = 0; i < take; i++) {
+        if (i) sb_ch(&b, ',');
+        item_dto_json(&b, cands[start + i].it, 0);
+    }
+    sb_add(&b, "],");
+    sb_kv_ll(&b, "TotalRecordCount", total, 0);
+    sb_ch(&b, ',');
+    sb_kv_ll(&b, "StartIndex", start, 0);
+    sb_ch(&b, '}');
+    if (cands) free(cands);
+    LeaveCriticalSection(&g_lock);
+    free(genres);
+    free(people);
+    free(watched);
     respond_json(r->sock, 200, &b);
     sb_free(&b);
 }
@@ -4314,6 +4946,7 @@ static void handle_played_favorite(Req *r, const char *item_id, int favorite_op,
                 st->played = delete_op ? 0 : 1;
                 if (!delete_op) st->position_ticks = 0;
                 st->last_played = (int64_t)time(NULL);
+                if (!delete_op) history_append_item(&it, "played", NULL, 0, 0, 1);
             }
             save_states_locked();
         }
@@ -4369,29 +5002,62 @@ static void update_session_playback(Req *r, Session *sess, int kind) {
     int sidx = session_find_token_locked(sess->token);
     if (sidx >= 0) {
         Session *s = &g_sessions[sidx];
+        int64_t now_ts = (int64_t)time(NULL);
         if (kind == 0) {
             copy_str(s->item_id, sizeof(s->item_id), item_id);
             copy_str(s->item_name, sizeof(s->item_name), item_name);
             s->playing = 1;
             s->paused = paused;
-            s->playback_start = (int64_t)time(NULL);
+            s->playback_start = now_ts;
             s->position_ticks = pos;
+            s->hist_last_pos = pos;
+            s->hist_last_ts = now_ts;
+            if (has) history_append_item(&it, "start", s, 0, pos, 0);
         } else if (kind == 1) {
-            if (!s->item_id[0] || strcmp(s->item_id, item_id) != 0) {
+            int changed_item = (!s->item_id[0] || strcmp(s->item_id, item_id) != 0);
+            if (changed_item) {
                 copy_str(s->item_id, sizeof(s->item_id), item_id);
                 copy_str(s->item_name, sizeof(s->item_name), item_name);
+                s->hist_last_pos = pos;
+                s->hist_last_ts = now_ts;
             }
             s->playing = 1;
             s->paused = paused;
+            int64_t watched = 0;
+            if (!changed_item && s->hist_last_ts > 0 && pos > s->hist_last_pos) {
+                int64_t delta = pos - s->hist_last_pos;
+                if (delta > 6000LL * 10000000LL) delta = 6000LL * 10000000LL;
+                watched = delta / 10000000LL;
+            }
+            if (changed_item || pos > s->hist_last_pos) s->hist_last_pos = pos;
+            s->hist_last_ts = now_ts;
             s->position_ticks = pos;
+            if (has && watched > 0) {
+                int comp = 0;
+                if (it.meta_runtime_ticks > 0 && pos > 0 && pos * 10 >= it.meta_runtime_ticks * 9) comp = 1;
+                history_append_item(&it, "progress", s, watched, pos, comp);
+            }
         } else {
+            int64_t watched = 0;
+            if (s->hist_last_ts > 0 && pos > s->hist_last_pos) {
+                int64_t delta = pos - s->hist_last_pos;
+                if (delta > 6000LL * 10000000LL) delta = 6000LL * 10000000LL;
+                watched = delta / 10000000LL;
+            }
             s->playing = 0;
             s->paused = 0;
             s->position_ticks = pos;
+            if (has) {
+                int comp = 0;
+                if (it.meta_runtime_ticks > 0 && pos > 0 && pos * 10 >= it.meta_runtime_ticks * 9) comp = 1;
+                history_append_item(&it, "stop", s, watched, pos, comp);
+            }
             s->item_id[0] = 0;
             s->item_name[0] = 0;
+            s->hist_last_pos = 0;
+            s->hist_last_ts = 0;
         }
-        s->last_seen = (int64_t)time(NULL);
+        s->last_seen = now_ts;
     }
     if (has) {
         int is_new = 0;
@@ -4450,7 +5116,12 @@ static void handle_websocket(Req *r, Session *sess) {
     if (!send_all(r->sock, head, (size_t)n)) return;
     EnterCriticalSection(&g_lock);
     int idx = session_find_token_locked(sess->token);
-    if (idx >= 0) { g_sessions[idx].ws_active = 1; g_sessions[idx].last_seen = (int64_t)time(NULL); }
+    if (idx >= 0) {
+        g_sessions[idx].ws_active = 1;
+        g_sessions[idx].last_seen = (int64_t)time(NULL);
+        g_sessions[idx].ws_sock = r->sock;
+        g_sessions[idx].ws_has_sock = 1;
+    }
     LeaveCriticalSection(&g_lock);
     DWORD timeout = 1000;
     setsockopt(r->sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
@@ -4510,8 +5181,84 @@ static void handle_websocket(Req *r, Session *sess) {
     }
     EnterCriticalSection(&g_lock);
     int idx3 = session_find_token_locked(sess->token);
-    if (idx3 >= 0) { g_sessions[idx3].ws_active = 0; g_sessions[idx3].last_seen = (int64_t)time(NULL); }
+    if (idx3 >= 0) {
+        g_sessions[idx3].ws_active = 0;
+        g_sessions[idx3].last_seen = (int64_t)time(NULL);
+        if (g_sessions[idx3].ws_sock == r->sock) { g_sessions[idx3].ws_has_sock = 0; g_sessions[idx3].ws_sock = 0; }
+    }
     LeaveCriticalSection(&g_lock);
+}
+
+static int session_find_key_locked(const char *key) {
+    if (!key || !key[0]) return -1;
+    for (int i = 0; i < TSERVER_MAX_SESSIONS; i++) {
+        if (!g_sessions[i].used) continue;
+        if (strcmp(g_sessions[i].token, key) == 0) return i;
+        if (g_sessions[i].device_id[0] && strcmp(g_sessions[i].device_id, key) == 0) return i;
+    }
+    return -1;
+}
+
+static void ws_send_text(SOCKET sock, const char *text) {
+    if (sock == INVALID_SOCKET || !text) return;
+    size_t len = strlen(text);
+    unsigned char hdr[10];
+    int hn = 0;
+    hdr[0] = 0x81;
+    if (len < 126) { hdr[1] = (unsigned char)len; hn = 2; }
+    else if (len < 65536) {
+        hdr[1] = 126;
+        hdr[2] = (unsigned char)((len >> 8) & 0xff);
+        hdr[3] = (unsigned char)(len & 0xff);
+        hn = 4;
+    } else {
+        hdr[1] = 127;
+        for (int i = 0; i < 8; i++) hdr[2 + i] = (unsigned char)((len >> (56 - i * 8)) & 0xff);
+        hn = 10;
+    }
+    if (!send_all(sock, (char *)hdr, (size_t)hn)) return;
+    send_all(sock, text, len);
+}
+
+static void send_session_command(const char *key, const char *cmd, long long seek_ticks) {
+    if (!key || !key[0] || !cmd || !cmd[0]) return;
+    if (seek_ticks < 0) seek_ticks = 0;
+    SOCKET sock = INVALID_SOCKET;
+    char json[512] = "";
+    EnterCriticalSection(&g_lock);
+    int idx = session_find_key_locked(key);
+    if (idx >= 0) {
+        Session *s = &g_sessions[idx];
+        if (streqi(cmd, "Stop")) {
+            s->playing = 0;
+            s->paused = 0;
+            s->item_id[0] = 0;
+            s->item_name[0] = 0;
+            s->position_ticks = 0;
+            s->hist_last_pos = 0;
+            s->hist_last_ts = 0;
+        } else if (streqi(cmd, "Pause")) {
+            s->paused = 1;
+        } else if (streqi(cmd, "Unpause") || streqi(cmd, "Play") || streqi(cmd, "Resume")) {
+            s->paused = 0;
+        } else if (streqi(cmd, "Seek")) {
+            s->position_ticks = (int64_t)seek_ticks;
+            s->hist_last_pos = (int64_t)seek_ticks;
+        }
+        if (s->ws_has_sock && s->ws_sock != INVALID_SOCKET) sock = s->ws_sock;
+        char msgid[33];
+        random_hex(msgid, 32);
+        const char *out_cmd = cmd;
+        if (streqi(cmd, "Play") || streqi(cmd, "Resume")) out_cmd = "Unpause";
+        if (streqi(cmd, "Seek")) {
+            snprintf(json, sizeof(json), "{\"MessageType\":\"Playstate\",\"MessageId\":\"%s\",\"Data\":{\"Command\":\"Seek\",\"SeekPositionTicks\":%lld}}", msgid, seek_ticks);
+        } else {
+            snprintf(json, sizeof(json), "{\"MessageType\":\"Playstate\",\"MessageId\":\"%s\",\"Data\":{\"Command\":\"%s\"}}", msgid, out_cmd);
+        }
+        s->last_seen = (int64_t)time(NULL);
+    }
+    LeaveCriticalSection(&g_lock);
+    if (sock != INVALID_SOCKET && json[0]) ws_send_text(sock, json);
 }
 
 static void handle_item_subroute(Req *r, const char *item_id,
@@ -4536,6 +5283,10 @@ static void handle_item_subroute(Req *r, const char *item_id,
         serve_file_response(r, &it);
     } else if (streqi(sub, "Similar")) {
         respond_similar(r, item_id);
+    } else if (streqi(sub, "Children")) {
+        ItemQuery q;
+        parse_item_query(r, &q);
+        respond_collection_children(r, &q, item_id);
     } else if (streqi(sub, "Collections")) {
         respond_empty_query(r);
     } else if (streqi(sub, "SpecialFeatures")) {
@@ -4755,11 +5506,7 @@ static void route_request(Req *r) {
                 return;
             }
             if (nseg == 4 && streqi(segs[3], "Suggestions")) {
-                ItemQuery q;
-                parse_item_query(r, &q);
-                copy_str(q.include_types, sizeof(q.include_types), "Movie");
-                copy_str(q.sort_by, sizeof(q.sort_by), "Random");
-                respond_items_query(r, &q, 0, 0);
+                respond_suggestions(r);
                 return;
             }
             handle_item_subroute(r, segs[3], segs, nseg, 4, &sess);
@@ -4834,11 +5581,7 @@ static void route_request(Req *r) {
         if (nseg == 2 && streqi(segs[1], "Suggestions")) {
             Session sess;
             if (!auth_session(r, &sess)) return;
-            ItemQuery q;
-            parse_item_query(r, &q);
-            copy_str(q.include_types, sizeof(q.include_types), "Movie");
-            copy_str(q.sort_by, sizeof(q.sort_by), "Random");
-            respond_items_query(r, &q, 0, 0);
+            respond_suggestions(r);
             return;
         }
         if (nseg == 2 && (streqi(segs[1], "Filters") || streqi(segs[1], "Filters2"))) {
@@ -4935,6 +5678,17 @@ static void route_request(Req *r) {
             else respond_empty(r->sock, 204);
             return;
         }
+        if (nseg == 4 && streqi(segs[2], "Playing") && streqi(r->method, "POST")) {
+            const char *cmd = segs[3];
+            long long seek = 0;
+            if (streqi(cmd, "Seek") && r->body) {
+                int64_t v = 0;
+                if (json_i64_value(r->body, "PositionTicks", &v)) seek = v;
+            }
+            send_session_command(segs[1], cmd, seek);
+            respond_empty(r->sock, 204);
+            return;
+        }
         if (nseg == 3 && streqi(segs[1], "Playing")) {
             if (streqi(segs[2], "Progress")) update_session_playback(r, &sess, 1);
             else if (streqi(segs[2], "Stopped")) update_session_playback(r, &sess, 2);
@@ -4991,6 +5745,17 @@ static void process_control_file(void) {
             clear_sessions_locked();
             LeaveCriticalSection(&g_lock);
             changed = 1;
+        } else if (strncmp(line, "session_", 8) == 0 && line[8]) {
+            char *sf[3] = {0};
+            int snf = split_tabs(line, sf, 3);
+            if (snf >= 2) {
+                const char *op = sf[0] + 8;
+                long long seek = snf > 2 ? strtoll(sf[2], NULL, 10) : 0;
+                if (strcmp(op, "stop") == 0) send_session_command(sf[1], "Stop", 0);
+                else if (strcmp(op, "pause") == 0) send_session_command(sf[1], "Pause", 0);
+                else if (strcmp(op, "resume") == 0) send_session_command(sf[1], "Unpause", 0);
+                else if (strcmp(op, "seek") == 0) send_session_command(sf[1], "Seek", seek);
+            }
         } else if (strncmp(line, "state", 5) == 0 && line[5] == '\t') {
             char *sf[6] = {0};
             int snf = split_tabs(line, sf, 6);
@@ -5277,6 +6042,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
             EnterCriticalSection(&g_lock);
             load_metadata_locked();
             apply_metadata_locked();
+            load_collections_locked();
             LeaveCriticalSection(&g_lock);
         }
         if (now_tick - last_status >= 800) {

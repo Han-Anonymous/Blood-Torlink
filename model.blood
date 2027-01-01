@@ -10,6 +10,7 @@ pub const CAT_DOWNLOADS: u64 = 5u64
 pub const CAT_SEEDING: u64 = 6u64
 pub const CAT_SETTINGS: u64 = 7u64
 pub const CAT_STREAM: u64 = 8u64
+pub const CAT_STATS: u64 = 9u64
 
 pub const GROUP_GAMES: u64 = 1u64
 pub const GROUP_MOVIES: u64 = 2u64
@@ -70,6 +71,7 @@ pub fn category_label(cat: u64) -> str {
         CAT_DOWNLOADS => "Downloads",
         CAT_SEEDING => "Seeding",
         CAT_SETTINGS => "Settings",
+        CAT_STATS => "Stats",
         _ => "All",
     }
 }

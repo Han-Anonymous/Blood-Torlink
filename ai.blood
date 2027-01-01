@@ -517,6 +517,138 @@ pub fn ai_core_movie_qr(media_type: str, tmdb_id: u64, title: str, source: str, 
     .Ok(out)
 }
 
+fn ai_bucket_list_json(list: Vec<StatsBucket>, max: u64) -> str {
+    let out = "["
+    for i in 0..list.len() {
+        if i >= max { break }
+        if i > 0u64 { out.push(",") }
+        let b = list[i].clone()
+        out.push("{\"name\":${jstr(b.name.clone())},\"seconds\":${b.secs},\"count\":${b.count}}")
+    }
+    out.push("]")
+    out
+}
+
+fn ai_event_json(ev: WatchEvent) -> str {
+    "{\"ts\":${ev.ts},\"event\":${jstr(ev.event.clone())},\"itemId\":${jstr(ev.item_id.clone())},\"tmdbId\":${jstr(ev.tmdb_id.clone())},\"mediaType\":${jstr(ev.media_type.clone())},\"title\":${jstr(ev.title.clone())},\"seriesName\":${jstr(ev.series_name.clone())},\"season\":${ev.season},\"episode\":${ev.episode},\"user\":${jstr(ev.user.clone())},\"client\":${jstr(ev.client.clone())},\"device\":${jstr(ev.device.clone())},\"watchedSeconds\":${ev.watched_secs},\"durationSeconds\":${ev.duration_secs},\"completion\":${ev.completion},\"positionTicks\":${ev.position_ticks},\"genres\":${jstr(ev.genres.clone())}}".clone()
+}
+
+fn ai_recommend_json(r: RecommendItem) -> str {
+    let it = r.item.clone()
+    let mins = it.runtime_ticks / 600_000_000u64
+    "{\"id\":${jstr(it.id.clone())},\"title\":${jstr(if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() })},\"seriesName\":${jstr(it.series_name.clone())},\"kind\":${jstr(it.kind.clone())},\"year\":${it.year},\"genres\":${jstr(it.genres.clone())},\"runtimeMinutes\":${mins},\"rating\":${jstr(it.rating_text.clone())},\"reason\":${jstr(r.reason.clone())},\"score\":${r.score}}".clone()
+}
+
+fn ai_recommend_list_json(list: Vec<RecommendItem>, max: u64) -> str {
+    let out = "["
+    for i in 0..list.len() {
+        if i >= max { break }
+        if i > 0u64 { out.push(",") }
+        out.push(ai_recommend_json(list[i].clone()))
+    }
+    out.push("]")
+    out
+}
+
+pub fn ai_core_watch_stats(range_raw: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ServeSys } {
+    let now = ai_now_secs()
+    let items = load_local_library()
+    let evs = stats_load_events(items.clone(), now)
+    let rlow = ai_lower(range_raw.clone())
+    let range = if rlow == "today" { 4u64 } else if rlow == "week" { 3u64 } else if rlow == "month" { 2u64 } else if rlow == "year" { 1u64 } else { 0u64 }
+    let sum = stats_summarize(evs.clone(), items.clone(), now, range)
+    let label = if range == 4u64 { "today" } else if range == 3u64 { "week" } else if range == 2u64 { "month" } else if range == 1u64 { "year" } else { "all" }
+    let out = "{\"ok\":true,\"range\":${jstr(label.clone())},\"allTimeSeconds\":${sum.total_secs},\"todaySeconds\":${sum.today_secs},\"weekSeconds\":${sum.week_secs},\"monthSeconds\":${sum.month_secs},\"yearSeconds\":${sum.year_secs},\"movieSeconds\":${sum.movie_secs},\"episodeSeconds\":${sum.episode_secs},\"sessions\":${sum.sessions},\"completed\":${sum.completed},\"started\":${sum.started},\"completionPct\":${sum.completion_pct},\"avgSessionSeconds\":${sum.avg_session_secs},\"streakDays\":${sum.streak_days},\"longestStreak\":${sum.longest_streak},\"uniqueTitles\":${sum.unique_titles},\"eventCount\":${sum.event_count},\"topGenres\":${ai_bucket_list_json(sum.top_genres.clone(), 10u64)},\"topPeople\":${ai_bucket_list_json(sum.top_people.clone(), 10u64)},\"topTitles\":${ai_bucket_list_json(sum.top_titles.clone(), 10u64)},\"topUsers\":${ai_bucket_list_json(sum.top_users.clone(), 10u64)},\"daily\":${ai_bucket_list_json(sum.daily.clone(), 14u64)},\"yearWrapped\":${jstr(stats_wrapped_line(stats_wrapped(evs.clone(), items.clone(), now, false)))},\"monthWrapped\":${jstr(stats_wrapped_line(stats_wrapped(evs.clone(), items.clone(), now, true)))},\"recent\":[".clone()
+    let rn = if sum.recent.len() < 20u64 { sum.recent.len() } else { 20u64 }
+    for i in 0..rn {
+        if i > 0u64 { out.push(",") }
+        out.push(ai_event_json(sum.recent[i].clone()))
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
+pub fn ai_core_watch_history(limit: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let evs = watch_history_load()
+    let n = evs.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key = evs[i].clone()
+            let j = i
+            while j > 0u64 && evs[j - 1u64].ts < key.ts {
+                evs[j] = evs[j - 1u64].clone()
+                j -= 1u64
+            }
+            evs[j] = key
+            i += 1u64
+        }
+    }
+    let cap = if limit == 0u64 { 50u64 } else { limit }
+    let out = "{\"ok\":true,\"totalEvents\":${n},\"events\":[".clone()
+    let count = if n < cap { n } else { cap }
+    for i in 0..count {
+        if i > 0u64 { out.push(",") }
+        out.push(ai_event_json(evs[i].clone()))
+    }
+    out.push("]}")
+    .Ok(out)
+}
+
+pub fn ai_core_watch_recommend(runtime_max: u64, genre: str, limit: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ServeSys } {
+    let now = ai_now_secs()
+    let items = load_local_library()
+    let evs = stats_load_events(items.clone(), now)
+    let recs = stats_recommendations(evs, items, limit, runtime_max, genre.clone())
+    let out = "{\"ok\":true,\"runtimeMax\":${runtime_max},\"genre\":${jstr(genre.clone())},\"count\":${recs.len()},\"items\":${ai_recommend_list_json(recs.clone(), 50u64)}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_core_stats_tonight(runtime_max: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ServeSys } {
+    let now = ai_now_secs()
+    let items = load_local_library()
+    let evs = stats_load_events(items.clone(), now)
+    match stats_tonight_pick(evs, items, now, runtime_max) {
+        .Some(p) => .Ok("{\"ok\":true,\"pick\":${ai_recommend_json(p)}}".clone()),
+        .None => .Ok("{\"ok\":true,\"pick\":null,\"message\":\"No unwatched pick fits that runtime.\"}".clone()),
+    }
+}
+
+pub fn ai_core_library_search(query: str, limit: u64) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let items = load_local_library()
+    let recs = stats_semantic_search(items, query.clone(), limit)
+    let out = "{\"ok\":true,\"query\":${jstr(query.clone())},\"count\":${recs.len()},\"items\":${ai_recommend_list_json(recs, 50u64)}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_core_watch_import(path: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ServeSys, SecretSys } {
+    let p = path.trim().clone()
+    if p.is_empty() { return .Err("Import file path is required.".clone()) }
+    let text = match ai_read_text(p.clone()) {
+        .Some(t) => t,
+        .None => return .Err("Could not read import file: ${p}".clone()),
+    }
+    let (imported, skipped, err) = watch_history_import_text(text, "".clone())
+    if !err.is_empty() { return .Err(err) }
+    let (cols, _changed) = stats_refresh_collections(ai_now_secs())
+    let out = "{\"ok\":true,\"path\":${jstr(p.clone())},\"imported\":${imported},\"skipped\":${skipped},\"collections\":${cols}}".clone()
+    .Ok(out)
+}
+
+pub fn ai_core_collections_refresh() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, SecretSys } {
+    let (count, changed) = stats_refresh_collections(ai_now_secs())
+    .Ok("{\"ok\":true,\"collections\":${count},\"changed\":${if changed { "true" } else { "false" }}}".clone())
+}
+
+pub fn ai_core_wrapped(month_mode: bool) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let now = ai_now_secs()
+    let items = load_local_library()
+    let evs = watch_history_load()
+    let w = stats_wrapped(evs, items, now, month_mode)
+    let out = "{\"ok\":true,\"period\":${jstr(w.period_label.clone())},\"year\":${w.year},\"month\":${w.month},\"totalSeconds\":${w.total_secs},\"titles\":${w.titles},\"completed\":${w.completed},\"sessions\":${w.sessions},\"longestStreak\":${w.longest_streak},\"topGenre\":${jstr(w.top_genre.clone())},\"topPerson\":${jstr(w.top_person.clone())},\"topTitle\":${jstr(w.top_title.clone())},\"summary\":${jstr(stats_wrapped_line(w))}}".clone()
+    .Ok(out)
+}
+
 pub fn ai_core_settings_get() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, SecretSys } {
     let cfg = load_config()
     let sdata = load_stream_data()
@@ -668,6 +800,14 @@ fn ai_cli_help() -> str {
     h.push("  torlink library scan [--organize]\n")
     h.push("  torlink library play <id>\n")
     h.push("  torlink library duplicates | gaps | probe <file>\n")
+    h.push("  torlink library search <query> [--limit N]\n")
+    h.push("  torlink stats [today|week|month|year|all]\n")
+    h.push("  torlink stats history [--limit N]\n")
+    h.push("  torlink stats recommend [--runtime MIN] [--genre G] [--limit N]\n")
+    h.push("  torlink stats tonight [--runtime MIN]\n")
+    h.push("  torlink stats import <file>\n")
+    h.push("  torlink stats wrapped [--month]\n")
+    h.push("  torlink stats collections-refresh\n")
     h.push("  torlink qr play <movie|tv> <tmdb-id> [--title T] [--source S] [--out PNG]\n")
     h.push("  torlink settings get\n")
     h.push("  torlink settings set <sequentialDownload|stream.source|stream.lang|ai.provider|ai.model|ai.hermesProvider|ai.dailySuggestions> <value>\n")
@@ -750,8 +890,12 @@ pub fn ai_cli_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         } else if sub == "probe" {
             let path = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
             if path.is_empty() { .Err("Usage: torlink library probe <file>".clone()) } else { .Ok(local_media_probe_json(path)) }
+        } else if sub == "search" {
+            let q = ai_join_from(pos.clone(), 2u64)
+            let lim = ai_parse_limit(ai_flag_value(args.clone(), "--limit".clone()), 12u64)
+            ai_core_library_search(q, lim)
         } else {
-            .Err("Unknown library subcommand. Use list, scan, organize, play, duplicates or gaps.".clone())
+            .Err("Unknown library subcommand. Use list, scan, organize, play, duplicates, gaps, probe or search.".clone())
         }
     } else if cmd == "qr" {
         let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "".clone() }
@@ -822,6 +966,31 @@ pub fn ai_cli_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             ai_task_digest()
         } else {
             .Err("Unknown ai subcommand. Use status, test, models, ask, assistant, suggestions, collections, fix-metadata, organize-plan, apply-organize, rollback-organize, translate-subs, search-expand, triage, apply-triage or digest.".clone())
+        }
+    } else if cmd == "stats" {
+        let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "all".clone() }
+        if sub == "all" || sub == "today" || sub == "week" || sub == "month" || sub == "year" || sub == "summary" {
+            ai_core_watch_stats(if sub == "summary" { "all".clone() } else { sub.clone() })
+        } else if sub == "history" {
+            let lim = ai_parse_limit(ai_flag_value(args.clone(), "--limit".clone()), 50u64)
+            ai_core_watch_history(lim)
+        } else if sub == "recommend" {
+            let runtime = ai_parse_limit(ai_flag_value(args.clone(), "--runtime".clone()), 0u64)
+            let genre = match ai_flag_value(args.clone(), "--genre".clone()) { .Some(v) => v, .None => "".clone() }
+            let lim = ai_parse_limit(ai_flag_value(args.clone(), "--limit".clone()), 8u64)
+            ai_core_watch_recommend(runtime, genre, lim)
+        } else if sub == "tonight" {
+            let runtime = ai_parse_limit(ai_flag_value(args.clone(), "--runtime".clone()), 120u64)
+            ai_core_stats_tonight(runtime)
+        } else if sub == "import" {
+            let path = if pos.len() > 2u64 { pos[2u64].clone() } else { "".clone() }
+            ai_core_watch_import(path)
+        } else if sub == "wrapped" {
+            ai_core_wrapped(ai_has_flag(args.clone(), "--month".clone()))
+        } else if sub == "collections-refresh" {
+            ai_core_collections_refresh()
+        } else {
+            .Err("Unknown stats subcommand. Use today, week, month, year, all, history, recommend, tonight, import, wrapped or collections-refresh.".clone())
         }
     } else if cmd == "settings" {
         let sub = if pos.len() > 1u64 { ai_lower(pos[1u64].clone()) } else { "get".clone() }

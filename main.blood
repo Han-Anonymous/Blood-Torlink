@@ -458,6 +458,7 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 if ok {
                     s.ai_suggestions = ai_load_suggestions()
                     s.ai_collections = ai_load_collections()
+                    let _ = stats_refresh_collections(s.now_secs)
                     s.ai_status = "Daily AI picks updated: ${s.ai_suggestions.len()} suggestions, ${s.ai_collections.len()} mood collections.".clone()
                     set_notice(mut s, "AI daily picks updated (${s.ai_suggestions.len()} suggestions).", 1u64)
                 } else {
@@ -474,6 +475,9 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                     set_notice(mut s, "AI subtitle translation failed: ${truncate(error, 70u64)}", 3u64)
                 }
             } else if kind == AI_KIND_ASSISTANT {
+                let reply_text = if ok { text.clone() } else { error.clone() }
+                s.ai_chat.push(AiChatTurn { role: "assistant".clone(), text: reply_text.clone() })
+                let _ = ai_save_chat(s.ai_chat.clone())
                 if ok {
                     s.ai_answer = text.clone()
                     s.ai_answer_ok = true
@@ -955,7 +959,7 @@ fn begin_stream_browse(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, k
     }
 }
 
-fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, SecretSys } {
+fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, SecretSys, ServeSys } {
     stop_stream_player(mut s)
     s.stream_ctx_open = false
     let q = raw.trim().clone()
@@ -1035,7 +1039,7 @@ priv fn local_rescan(mut s: AppState, organize: bool, announce: bool) needs { st
     }
 }
 
-fn local_save_player_progress(mut s: AppState) needs { std.sys.Env, std.sys.Fs } {
+fn local_save_player_progress(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys } {
     if s.player_local_id.is_empty() { return }
     let id = s.player_local_id.clone()
     let pos_ticks = s.player_time_ms * 10000u64
@@ -1060,9 +1064,23 @@ fn local_save_player_progress(mut s: AppState) needs { std.sys.Env, std.sys.Fs }
             break
         }
     }
+    let delta_ms = if s.player_time_ms > s.player_local_logged_ms { s.player_time_ms - s.player_local_logged_ms } else { 0u64 }
+    if s.player_time_ms > s.player_local_logged_ms { s.player_local_logged_ms = s.player_time_ms }
+    if delta_ms > 0u64 {
+        let reached_end2 = s.player_ended || (dur > 0u64 && s.player_time_ms * 10u64 >= dur * 9u64)
+        if delta_ms >= 1000u64 || reached_end2 {
+            match local_item_by_id(s.local_items.clone(), id.clone()) {
+                .Some(item) => {
+                    let user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
+                    let _ = stats_local_play_event(item, if reached_end2 { "stop".clone() } else { "progress".clone() }, delta_ms / 1000u64, pos_ticks, if reached_end2 { 1u64 } else { 0u64 }, user, s.now_secs)
+                }
+                .None => (),
+            }
+        }
+    }
 }
 
-fn local_play_native(mut s: AppState, it: LocalItem) -> bool needs { Mpv, AppSys } {
+fn local_play_native(mut s: AppState, it: LocalItem) -> bool needs { Mpv, AppSys, ServeSys } {
     let start_ms = it.progress_ticks / 10000u64
     let audio_langs = local_probe_audio_langs(it.path.clone())
     let pref_lang = if audio_langs.is_empty() { "".clone() } else { audio_langs.split(",")[0u64].clone() }
@@ -1093,6 +1111,9 @@ fn local_play_native(mut s: AppState, it: LocalItem) -> bool needs { Mpv, AppSys
     s.player_local_id = it.id.clone()
     s.player_local_folder = folder
     s.player_local_file = file
+    s.player_local_logged_ms = 0u64
+    let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
+    let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
     s.workspace = 1u64
     s.screen = CAT_STREAM
     s.stream_view = STREAM_VIEW_PLAYER
@@ -1107,7 +1128,7 @@ fn local_play_native(mut s: AppState, it: LocalItem) -> bool needs { Mpv, AppSys
     true
 }
 
-fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs { std.sys.Fs, WebPlayer, AppSys } {
+fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs { std.sys.Fs, WebPlayer, AppSys, ServeSys } {
     if WebPlayer.available() == 0 {
         set_notice(mut s, "WebView2 Runtime not detected - install WebView2 to use the built-in theater player.", 3u64)
         return
@@ -1142,6 +1163,9 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
         s.player_local_id = it.id.clone()
         s.player_local_folder = folder.clone()
         s.player_local_file = file.clone()
+        s.player_local_logged_ms = 0u64
+        let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
+        let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
         s.workspace = 1u64
         s.screen = CAT_STREAM
         s.stream_view = STREAM_VIEW_PLAYER
@@ -1339,7 +1363,7 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
     }
 }
 
-fn stop_stream_player(mut s: AppState) needs { WebPlayer, Mpv, std.sys.Env, std.sys.Fs } {
+fn stop_stream_player(mut s: AppState) needs { WebPlayer, Mpv, std.sys.Env, std.sys.Fs, ServeSys } {
     if s.player_active && !s.player_local_id.is_empty() {
         local_save_player_progress(mut s)
     }
@@ -1690,20 +1714,39 @@ fn ai_control_poll(mut s: AppState, eng_sink: std.sync.Sink<EngineReq>) needs { 
     }
 }
 
-fn ai_submit_question(mut s: AppState, ai_sink: std.sync.Sink<AiReq>, prompt: str) needs { std.sys.Env, std.sys.Fs } {
+fn ai_submit_question(mut s: AppState, ai_sink: std.sync.Sink<AiReq>, prompt: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let p = prompt.trim().clone()
     if p.is_empty() {
         set_notice(mut s, "Type a question for the AI assistant first.", 0u64)
         return
     }
+    if !s.local_loaded {
+        s.local_items = load_local_library()
+        s.local_loaded = true
+    }
+    let evs = if s.stats_loaded { s.stats_events.clone() } else { watch_history_load() }
+    if stats_answer_question(p.clone(), s.local_items.clone(), evs, s.now_secs) is .Some(answer) {
+        let at = answer.clone()
+        s.ai_chat.push(AiChatTurn { role: "user".clone(), text: p.clone() })
+        s.ai_chat.push(AiChatTurn { role: "assistant".clone(), text: at.clone() })
+        let _ = ai_save_chat(s.ai_chat.clone())
+        s.ai_answer = at.clone()
+        s.ai_answer_prompt = p.clone()
+        s.ai_answer_ok = true
+        s.ai_status = truncate("AI (local tools): ${at.clone()}", 170u64)
+        set_notice(mut s, "AI: ${truncate(at.clone(), 90u64)}", 1u64)
+        return
+    }
     if s.config.ai_provider.trim().is_empty() {
-        set_notice(mut s, "Choose an AI subscription provider in AI settings first.", 3u64)
+        set_notice(mut s, "Choose an AI subscription provider in AI settings first (watch stats and recommendation questions work locally).", 3u64)
         return
     }
     if s.ai_busy {
         set_notice(mut s, "AI is already busy - wait for the current task.", 2u64)
         return
     }
+    s.ai_chat.push(AiChatTurn { role: "user".clone(), text: p.clone() })
+    let _ = ai_save_chat(s.ai_chat.clone())
     if ai_sink.try_send(ai_make_assistant_req(p.clone())) is .Ok(_) {
         s.ai_busy = true
         s.ai_testing = false
@@ -1758,6 +1801,16 @@ fn handle_msg(
             local_tick(mut s, stream_sink)
             schedule_thumbs(mut s, thumb_sink)
             serve_tick(mut s)
+            if s.local_loaded && (s.stats_coll_tick == 0u64 || s.ticks - s.stats_coll_tick >= 300u64) {
+                s.stats_coll_tick = s.ticks
+                let _ = stats_refresh_collections(s.now_secs)
+            }
+            let on_stats_or_local = s.screen == CAT_STATS || (s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_LOCAL)
+            if on_stats_or_local && (s.stats_last_tick == 0u64 || s.ticks - s.stats_last_tick >= 50u64) {
+                s.stats_last_tick = s.ticks
+                s.stats_events = stats_load_events(s.local_items.clone(), s.now_secs)
+                s.stats_loaded = true
+            }
             if !s.stream_data.api_key.is_empty() && !s.serve_meta_busy
                 && (s.serve_meta_tick == 0u64 || s.ticks - s.serve_meta_tick >= 150u64) {
                 let sent_meta = stream_sink.try_send(StreamReq.EnrichServe {
@@ -1927,6 +1980,7 @@ fn handle_msg(
                 rebuild_visible(mut s)
             } else {
                 s.screen = nav
+                if nav == CAT_STATS { s.stats_last_tick = 0u64 }
             }
         }
         Msg.SelectResult(i) => {
@@ -3349,6 +3403,38 @@ fn handle_msg(
                 set_notice(mut s, "Could not write to the clipboard.", 3u64)
             }
         }
+        Msg.LocalTogglePlayed(it) => {
+            s.local_ctx_open = false
+            let new_played = !it.played
+            let pos_ticks = if new_played { 0u64 } else { it.progress_ticks }
+            let _ = local_state_apply(it.id.clone(), pos_ticks, new_played, it.favorite, s.now_secs, s.serve_status.running)
+            for i in 0..s.local_items.len() {
+                if s.local_items[i].id == it.id {
+                    s.local_items[i].played = new_played
+                    s.local_items[i].progress_ticks = pos_ticks
+                    if new_played { s.local_items[i].last_played = s.now_secs }
+                    break
+                }
+            }
+            if new_played {
+                let user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
+                let _ = stats_local_play_event(it.clone(), "played".clone(), 0u64, 0u64, 1u64, user, s.now_secs)
+            }
+            let _ = stats_refresh_collections(s.now_secs)
+            if new_played { set_notice(mut s, "Marked as watched (shared with Streamyfin).", 1u64) }
+            else { set_notice(mut s, "Marked as unwatched (shared with Streamyfin).", 0u64) }
+        }
+        Msg.LocalToggleFavorite(it) => {
+            s.local_ctx_open = false
+            let new_fav = !it.favorite
+            let _ = local_state_apply(it.id.clone(), it.progress_ticks, it.played, new_fav, s.now_secs, s.serve_status.running)
+            for i in 0..s.local_items.len() {
+                if s.local_items[i].id == it.id { s.local_items[i].favorite = new_fav; break }
+            }
+            let _ = stats_refresh_collections(s.now_secs)
+            if new_fav { set_notice(mut s, "Added to favorites (shared with Streamyfin).", 1u64) }
+            else { set_notice(mut s, "Removed from favorites.", 0u64) }
+        }
         Msg.LocalFilterChanged(text) => {
             s.local_filter = text
         }
@@ -3420,6 +3506,127 @@ fn handle_msg(
                 set_notice(mut s, "Could not save close-to-tray setting.", 3u64)
             }
         }
+        Msg.StatsRefresh => {
+            if !s.local_loaded {
+                s.local_items = load_local_library()
+                s.local_loaded = true
+            }
+            s.stats_events = stats_load_events(s.local_items.clone(), s.now_secs)
+            s.stats_loaded = true
+            s.stats_last_tick = s.ticks
+            let (cols, _changed) = stats_refresh_collections(s.now_secs)
+            s.stats_msg = "Watch history refreshed: ${s.stats_events.len()} event(s), ${cols} Streamyfin collection(s).".clone()
+            s.stats_msg_ok = true
+        }
+        Msg.StatsRange(r) => {
+            s.stats_range = r
+        }
+        Msg.StatsImportPathChanged(text) => {
+            s.stats_import_path = text
+        }
+        Msg.StatsImportRun => {
+            let path = s.stats_import_path.trim().clone()
+            if path.is_empty() {
+                s.stats_msg = "Enter the path to a Jellyfin Playback Reporting, Jellystat or Streamystats export.".clone()
+                s.stats_msg_ok = false
+            } else {
+                match ai_read_text(path.clone()) {
+                    .Some(text) => {
+                        let (imported, skipped, err) = watch_history_import_text(text, "".clone())
+                        if err.is_empty() {
+                            s.stats_events = stats_load_events(s.local_items.clone(), s.now_secs)
+                            s.stats_loaded = true
+                            let (cols, _ch) = stats_refresh_collections(s.now_secs)
+                            s.stats_msg = "Imported ${imported} watch event(s), skipped ${skipped} duplicate(s). ${cols} collections updated.".clone()
+                            s.stats_msg_ok = true
+                            set_notice(mut s, "Watch history imported: ${imported} event(s).", 1u64)
+                        } else {
+                            s.stats_msg = err.clone()
+                            s.stats_msg_ok = false
+                            set_notice(mut s, "Watch history import failed: ${truncate(err, 70u64)}", 3u64)
+                        }
+                    }
+                    .None => {
+                        s.stats_msg = "Could not read import file: ${path}".clone()
+                        s.stats_msg_ok = false
+                    }
+                }
+            }
+        }
+        Msg.StatsTonight => {
+            let items = if s.local_loaded { s.local_items.clone() } else { load_local_library() }
+            let evs = if s.stats_loaded { s.stats_events.clone() } else { watch_history_load() }
+            match stats_tonight_pick(evs, items, s.now_secs / 60u64 + s.ticks, 120u64) {
+                .Some(p) => {
+                    s.stats_tonight = p.clone()
+                    let nm = if !p.item.title.is_empty() { p.item.title.clone() } else { p.item.base_name.clone() }
+                    s.stats_msg = "Tonight pick: ${nm} - ${p.reason}".clone()
+                    s.stats_msg_ok = true
+                    set_notice(mut s, "Tonight pick: ${truncate(nm, 50u64)} (${p.reason})", 1u64)
+                }
+                .None => {
+                    s.stats_msg = "No unwatched pick under 120 minutes - try adding movies to your Local Library.".clone()
+                    s.stats_msg_ok = false
+                }
+            }
+        }
+        Msg.StatsPlayTonight => {
+            if !s.stats_tonight.item.id.is_empty() {
+                local_play_item(mut s, s.stats_tonight.item.clone())
+            }
+        }
+        Msg.StatsStopSession(key) => {
+            let _ = serve_stop_session(key.clone())
+            set_notice(mut s, "Sent Stop to Streamyfin session.", 0u64)
+            s.serve_status = load_serve_status()
+        }
+        Msg.StatsPauseSession(key) => {
+            let _ = serve_pause_session(key.clone())
+            set_notice(mut s, "Sent Pause to Streamyfin session.", 0u64)
+            s.serve_status = load_serve_status()
+        }
+        Msg.StatsResumeSession(key) => {
+            let _ = serve_resume_session(key.clone())
+            set_notice(mut s, "Sent Resume to Streamyfin session.", 0u64)
+            s.serve_status = load_serve_status()
+        }
+        Msg.StatsRefreshCollections => {
+            let (cols, changed) = stats_refresh_collections(s.now_secs)
+            s.stats_msg = if changed { "Streamyfin collections refreshed: ${cols} BoxSet collection(s) written.".clone() } else { "Streamyfin collections are up to date (${cols}).".clone() }
+            s.stats_msg_ok = true
+            set_notice(mut s, s.stats_msg.clone(), 1u64)
+        }
+        Msg.LocalChip(chip) => {
+            s.local_chip = chip
+            if chip == 4u64 { s.local_shuffle += 1u64 }
+        }
+        Msg.LocalSurprise => {
+            s.local_shuffle += 1u64
+            s.local_chip = 4u64
+        }
+        Msg.LocalTonight => {
+            let evs = if s.stats_loaded { s.stats_events.clone() } else { watch_history_load() }
+            match stats_tonight_pick(evs, s.local_items.clone(), s.ticks + s.local_shuffle, 120u64) {
+                .Some(p) => {
+                    s.local_tonight = p.clone()
+                    let nm = if !p.item.title.is_empty() { p.item.title.clone() } else { p.item.base_name.clone() }
+                    set_notice(mut s, "Tonight pick (under 120m): ${truncate(nm, 46u64)} - ${p.reason}", 1u64)
+                }
+                .None => set_notice(mut s, "No unwatched pick under 120 minutes in the Local Library.", 0u64),
+            }
+        }
+        Msg.LocalPlayTonight => {
+            if !s.local_tonight.item.id.is_empty() {
+                local_play_item(mut s, s.local_tonight.item.clone())
+            }
+        }
+        Msg.AiChatClear => {
+            s.ai_chat = []
+            let _ = ai_save_chat([])
+            s.ai_answer = "".clone()
+            s.ai_answer_prompt = "".clone()
+            set_notice(mut s, "AI chat cleared.", 0u64)
+        }
     }
 }
 
@@ -3468,7 +3675,7 @@ pub fn main() -> u8 {
         if args.len() >= 1u64 {
             let a0 = args[0u64].clone()
             if a0 == "mcp" || a0 == "--mcp" { return ai_mcp_serve() }
-            if a0 == "help" || a0 == "--help" || a0 == "-h" || a0 == "status" || a0 == "search" || a0 == "downloads" || a0 == "library" || a0 == "qr" || a0 == "settings" || a0 == "ai" {
+            if a0 == "help" || a0 == "--help" || a0 == "-h" || a0 == "status" || a0 == "search" || a0 == "downloads" || a0 == "library" || a0 == "stats" || a0 == "qr" || a0 == "settings" || a0 == "ai" {
                 return ai_cli_run(args)
             }
         }

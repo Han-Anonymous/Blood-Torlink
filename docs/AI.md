@@ -27,6 +27,15 @@ torlink-cli downloads wait <id> --timeout 120   # NDJSON progress lines
 torlink-cli library list --query "breaking" --type episode --limit 20
 torlink-cli library scan --organize
 torlink-cli library play <id>
+torlink-cli library search "northman" --limit 5
+torlink-cli stats all
+torlink-cli stats week
+torlink-cli stats history --limit 20
+torlink-cli stats recommend --runtime 120 --genre Action --limit 5
+torlink-cli stats tonight --runtime 120
+torlink-cli stats import "C:\path\to\jellyfin-export.csv"
+torlink-cli stats wrapped [--month]
+torlink-cli stats collections-refresh
 torlink-cli qr play movie 550 --title "Fight Club"
 torlink-cli qr play tv 1396 --title "Breaking Bad" --source vidsrc
 torlink-cli settings get
@@ -43,7 +52,8 @@ torlink-cli help
 | Status | `status` returns app version, GUI/FFmpeg presence, library counts, download counts, redacted stream/server config and server runtime status. |
 | Torrent search | `search` runs the same multi-source search workers as the GUI and returns compact results with `infoHash`, name, size, seeders/leechers and source, plus per-source status. |
 | Downloads | `downloads list` returns active downloads + completed/seeding history. `add/pause/resume/remove` validate IDs/magnets and queue commands to the desktop app. `wait` polls and emits NDJSON progress/completion lines. |
-| Local Library | `library list` filters the scanned TSV library (TMDB metadata, progress, subtitles, path). `scan [--organize]` runs the native scanner/organizer directly. `play` asks the desktop app to open the embedded theater player. |
+| Local Library | `library list` filters the scanned TSV library (TMDB metadata, progress, subtitles, path). `scan [--organize]` runs the native scanner/organizer directly. `play` asks the desktop app to open the embedded theater player. `search` ranks the Local Library by title, genre, overview and cast/crew. |
+| Watch stats | `stats all|today|week|month|year` returns watch time, sessions, completion, streaks, top genres/people/titles/users and Wrapped. `stats history` lists recent events. `stats recommend`/`tonight` pick unwatched items (optional runtime/genre). `stats import <file>` imports Jellyfin Playback Reporting/Jellystat/Streamystats JSON/CSV/TSV. `stats wrapped [--month]` returns the recap, `collections-refresh` rewrites Streamyfin BoxSet collections. |
 | Mobile QR | `qr play <movie|tv> <tmdb-id>` builds the current stream source embed URL and generates a QR PNG (default `%LOCALAPPDATA%\torlink\data\share-qr\`). |
 | Settings | `settings get` returns redacted config. `settings set` supports `sequentialDownload`, `stream.source` and `stream.lang` only. |
 
@@ -103,12 +113,24 @@ Use command `torlink-cli.exe` with argument `mcp` (stdio transport). The server 
 - `movie_qr` (read-only: returns URL + QR PNG path)
 - `get_settings` (read-only)
 - `set_setting` (write)
+- `watch_stats` (read-only: watch-time analytics, streaks, top genres/people/titles/users and Wrapped)
+- `watch_history` (read-only: recent watch-history events)
+- `watch_recommend` (read-only: unwatched picks with runtime/genre filters)
+- `watch_tonight` (read-only: runtime-aware pick)
+- `library_search` (read-only: ranked Local Library search)
+- `watch_history_import` (write: import Jellyfin/Jellystat/Streamystats export)
+- `stats_wrapped` (read-only: yearly/monthly Wrapped)
+- `serve_collections_refresh` (write: regenerate Streamyfin BoxSet collections)
+- plus the AI tools (`ai_status`, `ai_ask`, `ai_daily_suggestions`, `ai_library_assistant`, `ai_collections`, `ai_daily_digest`, etc.)
 
 **Resources**
 - `torlink://status`
 - `torlink://library`
 - `torlink://downloads`
 - `torlink://settings`
+- `torlink://watch-stats`
+- `torlink://watch-history`
+- `torlink://serve-collections`
 
 The MCP server supports `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`, and `prompts/list`.
 
@@ -117,7 +139,7 @@ The MCP server supports `initialize`, `ping`, `tools/list`, `tools/call`, `resou
 - Click **AI Assistant** in the sidebar or **AI** in the top bar to open the AI Assistant panel.
 - If AI is off, press **Open AI settings** in the panel to jump straight to the AI card in Settings (the settings filter is set to "AI Assistant").
 - Choose OpenCode or Hermes Agent (or a quick preset), click **Sign in...** if needed, pick a model, and press **Test connection**.
-- In the panel you can ask natural-language questions about your library/downloads/gaps/history or run quick tools: Daily picks, Metadata + covers, Organize plan, Translate subtitles, Triage downloads, Pause low-priority, Daily digest, Apply organize plan, Rollback.
+- In the panel you can ask natural-language questions about your library/downloads/gaps/history or run quick tools: Daily picks, Metadata + covers, Organize plan, Translate subtitles, Triage downloads, Pause low-priority, Daily digest, Apply organize plan, Rollback. Conversation history is kept (persisted in `ai-chat.tsv`, cleared with **New chat**). Watch stats, Wrapped and recommendation questions are answered locally from the watch-history log even when no AI subscription is configured; AI-connected questions receive the stats/Wrapped/recommendations/history as context.
 - The Quick palette (`Ctrl+K`) also accepts `ai <question>`, `ask <question>` or `?<question>` and opens the assistant panel with the answer.
 - The Torrents workspace has an **AI expand** button next to the search box; generated daily picks and mood collections appear on Discover and Local Library.
 

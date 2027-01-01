@@ -35,6 +35,9 @@ pub struct LocalItem {
     pub progress_ticks: u64 = 0u64,
     pub played: bool = false,
     pub favorite: bool = false,
+    pub last_played: u64 = 0u64,
+    pub tmdb_id: str = "",
+    pub people: str = "",
     pub subs: Vec<LocalSub> = [],
 }
 
@@ -246,6 +249,8 @@ pub fn load_local_library() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } 
             }
             if !m.poster.is_empty() { it.poster = m.poster.clone() }
             if !m.backdrop.is_empty() { it.backdrop = m.backdrop.clone() }
+            it.tmdb_id = m.tmdb_id.clone()
+            it.people = m.people.clone()
             matched_tmdb = true
             break
         }
@@ -275,6 +280,7 @@ pub fn load_local_library() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } 
                 it.progress_ticks = states[si].pos
                 it.played = states[si].played
                 it.favorite = states[si].fav
+                it.last_played = states[si].last_played
             }
             .None => (),
         }
@@ -509,6 +515,56 @@ pub fn local_filter_items(items: Vec<LocalItem>, q: str) -> Vec<LocalItem> {
         if local_matches(it.clone(), q.clone()) { out.push(it.clone()) }
     }
     out
+}
+
+@overflow(wrap)
+fn local_shuffle_key(seed: u64, id: str) -> u64 {
+    let h = seed ^ 0xcbf29ce484222325u64
+    for i in 0..id.len() {
+        h = (h ^ id.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+fn local_chip_filter(items: Vec<LocalItem>, chip: u64) -> Vec<LocalItem> {
+    if chip == 0u64 { return items.clone() }
+    let out: Vec<LocalItem> = []
+    for it in items {
+        let keep = if chip == 1u64 { !it.played && it.progress_ticks == 0u64 }
+            else if chip == 2u64 { !it.played && it.progress_ticks > 0u64 }
+            else if chip == 3u64 { it.played }
+            else { true }
+        if keep { out.push(it.clone()) }
+    }
+    out
+}
+
+@overflow(wrap)
+fn local_sort_random(items: Vec<LocalItem>, seed: u64) -> Vec<LocalItem> {
+    let out: Vec<LocalItem> = []
+    for it in items { out.push(it.clone()) }
+    let n = out.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key = out[i].clone()
+            let k = local_shuffle_key(seed, key.id.clone())
+            let j = i
+            while j > 0u64 && local_shuffle_key(seed, out[j - 1u64].id.clone()) > k {
+                out[j] = out[j - 1u64].clone()
+                j -= 1u64
+            }
+            out[j] = key
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn local_apply_chip(items: Vec<LocalItem>, q: str, chip: u64, shuffle_seed: u64) -> Vec<LocalItem> {
+    let base_items = local_filter_items(items, q)
+    let filt = local_chip_filter(base_items, chip)
+    if chip == 4u64 { local_sort_random(filt, shuffle_seed) } else { filt }
 }
 
 pub fn local_sidecar_target(it: LocalItem, lang: str) -> str {

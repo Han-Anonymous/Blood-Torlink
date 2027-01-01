@@ -15,6 +15,7 @@ pub extern service ServeSys {
     fn local_library_scan(media: [u8], library: [u8]) -> i32 = "torlink_local_library_scan"
     fn organize_library(media: [u8], library: [u8]) -> i32 = "torlink_organize_library"
     fn link_file(src: [u8], dst: [u8]) -> i32 = "torlink_link_file"
+    fn watch_append(line: [u8]) -> i32 = "torlink_watch_history_append"
 }
 
 @derive(Eq, Show)
@@ -50,7 +51,7 @@ pub struct ServeClientInfo {
     pub paused: bool = false,
 }
 
-pub const SERVE_API_VERSION: u64 = 2u64
+pub const SERVE_API_VERSION: u64 = 3u64
 
 @derive(std.Json, Eq, Show)
 pub struct ServeStatus {
@@ -408,6 +409,38 @@ pub fn serve_revoke_client(key: str) -> bool needs { std.sys.Env, std.sys.Fs } {
         .Ok(_) => true,
         .Err(_) => false,
     }
+}
+
+pub fn serve_session_command(key: str, op: str, seek_ticks: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let clean = key.clone().replace("\t", " ").replace("\n", " ").replace("\r", " ").trim().clone()
+    let opc = op.replace(" ", "").replace("\t", "").replace("\n", "")
+    if clean.is_empty() || opc.is_empty() { return false }
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let path = serve_control_path()
+    let previous = match serve_read_text(path.clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    let line = if opc == "seek" { "session_${opc}\t${clean}\t${seek_ticks}\n".clone() } else { "session_${opc}\t${clean}\n".clone() }
+    match (try std.sys.write_text(path, "${previous}${line}".clone())) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn serve_stop_session(key: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    serve_session_command(key, "stop".clone(), 0u64)
+}
+
+pub fn serve_pause_session(key: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    serve_session_command(key, "pause".clone(), 0u64)
+}
+
+pub fn serve_resume_session(key: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    serve_session_command(key, "resume".clone(), 0u64)
 }
 
 pub fn serve_revoke_all() -> bool needs { std.sys.Env, std.sys.Fs } {

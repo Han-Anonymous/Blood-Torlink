@@ -1,0 +1,1959 @@
+/// Watch history, analytics, recommendations, watch-time import and
+/// Streamyfin/Jellyfin collection generation (Streamystats-inspired).
+namespace torlink
+
+pub struct WatchEvent {
+    pub ts: u64 = 0u64,
+    pub event: str = "stop",
+    pub item_id: str = "",
+    pub tmdb_id: str = "",
+    pub media_type: str = "",
+    pub title: str = "",
+    pub series_name: str = "",
+    pub season: u64 = 0u64,
+    pub episode: u64 = 0u64,
+    pub user: str = "",
+    pub client: str = "",
+    pub device: str = "",
+    pub watched_secs: u64 = 0u64,
+    pub duration_secs: u64 = 0u64,
+    pub completion: u64 = 0u64,
+    pub position_ticks: u64 = 0u64,
+    pub genres: str = "",
+}
+
+pub struct StatsBucket {
+    pub name: str = "",
+    pub secs: u64 = 0u64,
+    pub count: u64 = 0u64,
+    pub extra: str = "",
+}
+
+pub struct StatsSummary {
+    pub total_secs: u64 = 0u64,
+    pub today_secs: u64 = 0u64,
+    pub week_secs: u64 = 0u64,
+    pub month_secs: u64 = 0u64,
+    pub year_secs: u64 = 0u64,
+    pub movie_secs: u64 = 0u64,
+    pub episode_secs: u64 = 0u64,
+    pub movie_plays: u64 = 0u64,
+    pub episode_plays: u64 = 0u64,
+    pub sessions: u64 = 0u64,
+    pub completed: u64 = 0u64,
+    pub started: u64 = 0u64,
+    pub completion_pct: u64 = 0u64,
+    pub avg_session_secs: u64 = 0u64,
+    pub streak_days: u64 = 0u64,
+    pub longest_streak: u64 = 0u64,
+    pub unique_titles: u64 = 0u64,
+    pub event_count: u64 = 0u64,
+    pub last_watched_ts: u64 = 0u64,
+    pub daily: Vec<StatsBucket> = [],
+    pub top_genres: Vec<StatsBucket> = [],
+    pub top_people: Vec<StatsBucket> = [],
+    pub top_titles: Vec<StatsBucket> = [],
+    pub top_users: Vec<StatsBucket> = [],
+    pub recent: Vec<WatchEvent> = [],
+}
+
+pub struct WrappedStats {
+    pub year: u64 = 0u64,
+    pub month: u64 = 0u64,
+    pub period_label: str = "",
+    pub total_secs: u64 = 0u64,
+    pub titles: u64 = 0u64,
+    pub completed: u64 = 0u64,
+    pub sessions: u64 = 0u64,
+    pub longest_streak: u64 = 0u64,
+    pub top_genre: str = "",
+    pub top_person: str = "",
+    pub top_title: str = "",
+}
+
+pub struct RecommendItem {
+    pub item: LocalItem = LocalItem {},
+    pub reason: str = "",
+    pub score: u64 = 0u64,
+}
+
+pub struct RecommendRow {
+    pub title: str = "",
+    pub subtitle: str = "",
+    pub items: Vec<RecommendItem> = [],
+}
+
+pub struct ServeCollection {
+    pub id: str = "",
+    pub name: str = "",
+    pub overview: str = "",
+    pub item_ids: Vec<str> = [],
+}
+
+pub fn watch_history_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\watch-history.tsv".clone()
+}
+
+pub fn stats_collections_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\serve-collections.tsv".clone()
+}
+
+fn stats_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn stats_clean_field(s: str) -> str {
+    s.replace("\t", " ").replace("\r", " ").replace("\n", " ").trim().clone()
+}
+
+fn stats_lower(s: str) -> str {
+    std.text.ascii_lower_str(s.trim().clone())
+}
+
+fn stats_contains_ci(hay: str, needle: str) -> bool {
+    let n = needle.trim().clone()
+    if n.is_empty() { return true }
+    let h = stats_lower(hay.clone())
+    let q = stats_lower(n.clone())
+    h.contains(q)
+}
+
+fn stats_hex_nib(nib: u64) -> str {
+    let hex = "0123456789abcdef"
+    hex[nib..nib + 1u64].clone()
+}
+
+@overflow(wrap)
+fn stats_fnv64(s: str, seed: u64) -> u64 {
+    let h = seed
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+@overflow(wrap)
+fn stats_hex64(v: u64) -> str {
+    let out = ""
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push(stats_hex_nib((v >> shift) & 15u64))
+    }
+    out
+}
+
+pub fn stats_hash32(s: str) -> str {
+    let a = stats_fnv64(s.clone(), 1469598103934665603u64)
+    let b = stats_fnv64(s.clone(), 1099511628211u64 ^ 0x9e3779b97f4a7c15u64)
+    "${stats_hex64(a)}${stats_hex64(b)}".clone()
+}
+
+fn stats_norm_id(raw: str, fallback: str) -> str {
+    let id = raw.trim().clone()
+    if id.len() == 32u64 {
+        let ok = true
+        for i in 0..id.len() {
+            let b = id.byte(i)
+            if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') && !(b >= 'A' && b <= 'F') {
+                ok = false
+                break
+            }
+        }
+        if ok { return stats_lower(id) }
+    }
+    stats_hash32("import:${fallback}".clone())
+}
+
+// ---------------- watch history storage ----------------
+
+fn watch_event_line(ev: WatchEvent) -> str {
+    "${ev.ts}\t${stats_clean_field(ev.event.clone())}\t${stats_clean_field(ev.item_id.clone())}\t${stats_clean_field(ev.tmdb_id.clone())}\t${stats_clean_field(ev.media_type.clone())}\t${stats_clean_field(ev.title.clone())}\t${stats_clean_field(ev.series_name.clone())}\t${ev.season}\t${ev.episode}\t${stats_clean_field(ev.user.clone())}\t${stats_clean_field(ev.client.clone())}\t${stats_clean_field(ev.device.clone())}\t${ev.watched_secs}\t${ev.duration_secs}\t${ev.completion}\t${ev.position_ticks}\t${stats_clean_field(ev.genres.clone())}\n"
+}
+
+pub fn watch_history_append(ev: WatchEvent) -> bool needs { ServeSys } {
+    let line = watch_event_line(ev)
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    ServeSys.watch_append(bytes.view_of()) == 1
+}
+
+pub fn watch_history_append_text(text: str) -> bool needs { ServeSys } {
+    if text.is_empty() { return true }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    ServeSys.watch_append(bytes.view_of()) == 1
+}
+
+pub fn watch_history_parse(text: str) -> Vec<WatchEvent> {
+    let out: Vec<WatchEvent> = []
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 13u64 { continue }
+        if f[0u64] == "ts" { continue }
+        let ev = WatchEvent {}
+        ev.ts = parse_u64_loose(f[0u64].clone())
+        ev.event = f[1u64].trim().clone()
+        ev.item_id = f[2u64].trim().clone()
+        ev.tmdb_id = f[3u64].trim().clone()
+        ev.media_type = stats_lower(f[4u64].clone())
+        ev.title = f[5u64].clone()
+        ev.series_name = f[6u64].clone()
+        ev.season = parse_u64_loose(f[7u64].clone())
+        ev.episode = parse_u64_loose(f[8u64].clone())
+        ev.user = f[9u64].clone()
+        ev.client = f[10u64].clone()
+        ev.device = f[11u64].clone()
+        ev.watched_secs = parse_u64_loose(f[12u64].clone())
+        if f.len() > 13u64 { ev.duration_secs = parse_u64_loose(f[13u64].clone()) }
+        if f.len() > 14u64 { ev.completion = parse_u64_loose(f[14u64].clone()) }
+        if f.len() > 15u64 { ev.position_ticks = parse_u64_loose(f[15u64].clone()) }
+        if f.len() > 16u64 { ev.genres = f[16u64].clone() }
+        if ev.ts == 0u64 && ev.title.is_empty() && ev.item_id.is_empty() { continue }
+        out.push(ev)
+    }
+    out
+}
+
+pub fn watch_history_load() -> Vec<WatchEvent> needs { std.sys.Env, std.sys.Fs } {
+    match stats_read_text(watch_history_path()) {
+        .Some(t) => watch_history_parse(t),
+        .None => [],
+    }
+}
+
+pub fn stats_seed_history_from_state(items: Vec<LocalItem>, now: u64) -> u64 needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    match stats_read_text(watch_history_path()) {
+        .Some(t) => {
+            if !t.trim().is_empty() { return 0u64 }
+        }
+        .None => (),
+    }
+    let out = ""
+    let n = 0u64
+    for it in items {
+        if !it.played && it.progress_ticks == 0u64 { continue }
+        let duration_ticks = it.runtime_ticks
+        let mut_ev = WatchEvent {}
+        mut_ev.ts = if it.last_played > 0u64 { it.last_played } else { now }
+        mut_ev.event = if it.played { "played".clone() } else { "import".clone() }
+        mut_ev.item_id = it.id.clone()
+        mut_ev.tmdb_id = it.tmdb_id.clone()
+        mut_ev.media_type = if it.kind == "episode" { "episode".clone() } else { "movie".clone() }
+        mut_ev.title = if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+        mut_ev.series_name = it.series_name.clone()
+        mut_ev.season = it.season
+        mut_ev.episode = it.episode
+        mut_ev.user = "local".clone()
+        mut_ev.client = "Library".clone()
+        mut_ev.device = "Torlink".clone()
+        let pos_secs = it.progress_ticks / 10_000_000u64
+        let dur_secs = duration_ticks / 10_000_000u64
+        mut_ev.watched_secs = if it.played { if dur_secs > 0u64 { dur_secs } else { pos_secs } } else { pos_secs }
+        mut_ev.duration_secs = dur_secs
+        mut_ev.completion = if it.played { 1u64 } else { 0u64 }
+        mut_ev.position_ticks = it.progress_ticks
+        mut_ev.genres = it.genres.clone()
+        out.push(watch_event_line(mut_ev))
+        n += 1u64
+    }
+    if n > 0u64 { let _ = watch_history_append_text(out) }
+    n
+}
+
+pub fn stats_load_events(items: Vec<LocalItem>, now: u64) -> Vec<WatchEvent> needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    let _ = stats_seed_history_from_state(items, now)
+    watch_history_load()
+}
+
+pub fn stats_local_play_event(it: LocalItem, event: str, watched_secs: u64, position_ticks: u64, completion: u64, user: str, now: u64) -> bool needs { ServeSys } {
+    let ev = WatchEvent {
+        ts: now,
+        event: event.clone(),
+        item_id: it.id.clone(),
+        tmdb_id: it.tmdb_id.clone(),
+        media_type: if it.kind == "episode" { "episode".clone() } else { "movie".clone() },
+        title: if !it.title.is_empty() { it.title.clone() } else if it.kind == "episode" { it.name.clone() } else { it.base_name.clone() },
+        series_name: it.series_name.clone(),
+        season: it.season,
+        episode: it.episode,
+        user: user.clone(),
+        client: "Torlink".clone(),
+        device: "Desktop".clone(),
+        watched_secs,
+        duration_secs: it.runtime_ticks / 10_000_000u64,
+        completion,
+        position_ticks,
+        genres: it.genres.clone(),
+    }
+    watch_history_append(ev)
+}
+
+// ---------------- date / time helpers ----------------
+
+pub fn stats_day_number(ts: u64) -> u64 {
+    ts / 86400u64
+}
+
+fn stats_civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days.to_i64() + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    (year.to_u64(), m.to_u64(), d.to_u64())
+}
+
+fn stats_days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+    let y: i64 = if month <= 2u64 { year.to_i64() - 1i64 } else { year.to_i64() }
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = (month.to_i64() + 9i64) % 12i64
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+    if days <= 0i64 { 0u64 } else { days.to_u64() }
+}
+
+fn stats_two(n: u64) -> str {
+    if n < 10u64 { "0${n}" } else { "${n}" }
+}
+
+pub fn stats_date_short(ts: u64) -> str {
+    if ts == 0u64 { return "".clone() }
+    let (y, m, d) = stats_civil_from_days(stats_day_number(ts))
+    let _ = y
+    "${stats_two(m)}-${stats_two(d)}".clone()
+}
+
+pub fn stats_date_full(ts: u64) -> str {
+    if ts == 0u64 { return "".clone() }
+    let (y, m, d) = stats_civil_from_days(stats_day_number(ts))
+    "${y}-${stats_two(m)}-${stats_two(d)}".clone()
+}
+
+pub fn stats_time_short(ts: u64) -> str {
+    if ts == 0u64 { return "".clone() }
+    let secs = ts % 86400u64
+    "${stats_two(secs / 3600u64)}:${stats_two((secs % 3600u64) / 60u64)}".clone()
+}
+
+pub fn stats_year_of(ts: u64) -> u64 {
+    let (y, _m, _d) = stats_civil_from_days(stats_day_number(ts))
+    y
+}
+
+pub fn stats_month_of(ts: u64) -> u64 {
+    let (_y, m, _d) = stats_civil_from_days(stats_day_number(ts))
+    m
+}
+
+fn stats_year_start_ts(now: u64) -> u64 {
+    let (y, _m, _d) = stats_civil_from_days(stats_day_number(now))
+    stats_days_from_civil(y, 1u64, 1u64) * 86400u64
+}
+
+fn stats_month_start_ts(now: u64) -> u64 {
+    let (y, m, _d) = stats_civil_from_days(stats_day_number(now))
+    stats_days_from_civil(y, m, 1u64) * 86400u64
+}
+
+fn stats_next_month_ts(now: u64) -> u64 {
+    let (y, m, _d) = stats_civil_from_days(stats_day_number(now))
+    let ny = if m == 12u64 { y + 1u64 } else { y }
+    let nm = if m == 12u64 { 1u64 } else { m + 1u64 }
+    stats_days_from_civil(ny, nm, 1u64) * 86400u64
+}
+
+fn stats_parse_iso_ts(raw: str) -> u64 {
+    let s = raw.trim().clone()
+    if s.is_empty() { return 0u64 }
+    let mut_s = s
+    if mut_s.ends_with("Z") { mut_s = mut_s[0u64..mut_s.len() - 1u64].clone() }
+    // trim fractional seconds
+    let main = if mut_s.contains(".") {
+        let parts = mut_s.split(".")
+        parts[0u64].clone()
+    } else { mut_s.clone() }
+    let norm = main.replace("T", " ").replace("-", " ").replace(":", " ").replace("/", " ")
+    let p = norm.split_whitespace()
+    if p.len() < 3u64 { return 0u64 }
+    let year = parse_u64_loose(p[0u64].clone())
+    let month = parse_u64_loose(p[1u64].clone())
+    let day = parse_u64_loose(p[2u64].clone())
+    let hour = if p.len() > 3u64 { parse_u64_loose(p[3u64].clone()) } else { 0u64 }
+    let minute = if p.len() > 4u64 { parse_u64_loose(p[4u64].clone()) } else { 0u64 }
+    let second = if p.len() > 5u64 { parse_u64_loose(p[5u64].clone()) } else { 0u64 }
+    if year < 1970u64 || month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 { return 0u64 }
+    stats_days_from_civil(year, month, day) * 86400u64 + hour * 3600u64 + minute * 60u64 + second
+}
+
+pub fn stats_parse_timestamp(raw: str) -> u64 {
+    let s = raw.trim().clone()
+    if s.is_empty() { return 0u64 }
+    let all_digits = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { all_digits = false; break }
+    }
+    if all_digits {
+        let mut_v = parse_u64_loose(s.clone())
+        if mut_v > 100000000000u64 { mut_v /= 1000u64 }
+        return mut_v
+    }
+    let iso = stats_parse_iso_ts(s.clone())
+    if iso > 0u64 { return iso }
+    parse_unix_seconds(s)
+}
+
+// ---------------- statistics ----------------
+
+fn stats_bucket_add(mut list: Vec<StatsBucket>, name: str, secs: u64) {
+    let nm = stats_clean_field(name.clone())
+    if nm.is_empty() { return }
+    for i in 0..list.len() {
+        if list[i].name == nm {
+            list[i].secs += secs
+            list[i].count += 1u64
+            return
+        }
+    }
+    list.push(StatsBucket { name: nm.clone(), secs, count: 1u64, extra: "".clone() })
+}
+
+fn stats_sort_buckets_desc(mut list: Vec<StatsBucket>) {
+    let n = list.len()
+    if n < 2u64 { return }
+    let i = 1u64
+    while i < n {
+        let key = list[i].clone()
+        let j = i
+        while j > 0u64 && (list[j - 1u64].secs < key.secs || (list[j - 1u64].secs == key.secs && list[j - 1u64].name > key.name)) {
+            list[j] = list[j - 1u64].clone()
+            j -= 1u64
+        }
+        list[j] = key
+        i += 1u64
+    }
+}
+
+fn stats_find_item(items: Vec<LocalItem>, ev: WatchEvent) -> Option<LocalItem> {
+    if !ev.item_id.is_empty() {
+        for it in items.clone() {
+            if it.id == ev.item_id { return .Some(it.clone()) }
+        }
+    }
+    if !ev.tmdb_id.is_empty() {
+        for it in items.clone() {
+            if !it.tmdb_id.is_empty() && it.tmdb_id == ev.tmdb_id { return .Some(it.clone()) }
+        }
+    }
+    if !ev.title.is_empty() {
+        for it in items.clone() {
+            if it.kind == "movie" && (it.title == ev.title || it.base_name == ev.title || (!it.title.is_empty() && it.title == ev.title)) {
+                return .Some(it.clone())
+            }
+        }
+    }
+    if !ev.series_name.is_empty() {
+        for it in items {
+            if it.kind == "episode" && it.series_name == ev.series_name &&
+                (ev.season == 0u64 || it.season == ev.season) &&
+                (ev.episode == 0u64 || it.episode == ev.episode) {
+                return .Some(it.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn stats_item_people_names(people: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if people.is_empty() { return out }
+    for entry in people.split("^") {
+        if entry.trim().is_empty() { continue }
+        let f = entry.split("|")
+        if f.len() < 4u64 { continue }
+        let name = stats_clean_field(f[1u64].clone())
+        let ptype = stats_clean_field(f[3u64].clone())
+        if name.is_empty() { continue }
+        if ptype != "Actor" && ptype != "Director" && ptype != "Writer" { continue }
+        out.push((name, ptype))
+    }
+    out
+}
+
+fn stats_item_people_ids(people: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if people.is_empty() { return out }
+    for entry in people.split("^") {
+        if entry.trim().is_empty() { continue }
+        let f = entry.split("|")
+        if f.len() < 4u64 { continue }
+        out.push(f[0u64].trim().clone())
+    }
+    out
+}
+
+fn stats_genres_of(it: LocalItem, ev: WatchEvent) -> str {
+    if !it.genres.is_empty() { return it.genres.clone() }
+    ev.genres.replace(",", "|")
+}
+
+fn stats_completed_event(ev: WatchEvent) -> bool {
+    if ev.completion != 0u64 || ev.event == "played" { return true }
+    if ev.duration_secs > 0u64 && ev.position_ticks > 0u64 {
+        if ev.position_ticks / 10_000_000u64 * 10u64 >= ev.duration_secs * 9u64 { return true }
+    }
+    false
+}
+
+fn stats_range_start(range: u64, now: u64) -> u64 {
+    match range {
+        1u64 => if now > 365u64 * 86400u64 { now - 365u64 * 86400u64 } else { 0u64 },
+        2u64 => if now > 30u64 * 86400u64 { now - 30u64 * 86400u64 } else { 0u64 },
+        3u64 => if now > 7u64 * 86400u64 { now - 7u64 * 86400u64 } else { 0u64 },
+        4u64 => stats_day_number(now) * 86400u64,
+        _ => 0u64,
+    }
+}
+
+pub fn stats_summarize(events: Vec<WatchEvent>, items: Vec<LocalItem>, now: u64, range: u64) -> StatsSummary {
+    let start = stats_range_start(range, now)
+    stats_summarize_between(events, items, start, now + 1u64, now)
+}
+
+pub fn stats_summarize_between(events: Vec<WatchEvent>, items: Vec<LocalItem>, start_ts: u64, end_ts: u64, now: u64) -> StatsSummary {
+    let s = StatsSummary {}
+    let today_start = stats_day_number(now) * 86400u64
+    let week_start = if now > 7u64 * 86400u64 { now - 7u64 * 86400u64 } else { 0u64 }
+    let month_start = if now > 30u64 * 86400u64 { now - 30u64 * 86400u64 } else { 0u64 }
+    let year_start = if now > 365u64 * 86400u64 { now - 365u64 * 86400u64 } else { 0u64 }
+    let genres: Vec<StatsBucket> = []
+    let people: Vec<StatsBucket> = []
+    let titles: Vec<StatsBucket> = []
+    let users: Vec<StatsBucket> = []
+    let started_keys: Vec<str> = []
+    let completed_keys: Vec<str> = []
+    let day_secs: Vec<StatsBucket> = []
+    let recent: Vec<WatchEvent> = []
+    let recent_all: Vec<WatchEvent> = []
+    let mut_events: Vec<WatchEvent> = []
+    for ev in events.clone() {
+        if ev.ts < start_ts || ev.ts >= end_ts { continue }
+        mut_events.push(ev.clone())
+        recent_all.push(ev.clone())
+    }
+    // sort recent_all desc by ts
+    let rn = recent_all.len()
+    if rn > 1u64 {
+        let i = 1u64
+        while i < rn {
+            let key = recent_all[i].clone()
+            let j = i
+            while j > 0u64 && recent_all[j - 1u64].ts < key.ts {
+                recent_all[j] = recent_all[j - 1u64].clone()
+                j -= 1u64
+            }
+            recent_all[j] = key
+            i += 1u64
+        }
+    }
+    let rlim = if rn < 36u64 { rn } else { 36u64 }
+    for i in 0..rlim { recent.push(recent_all[i].clone()) }
+
+    for ev in mut_events.clone() {
+        if ev.ts == 0u64 { continue }
+        s.event_count += 1u64
+        if ev.ts > s.last_watched_ts { s.last_watched_ts = ev.ts }
+        if ev.ts >= today_start { s.today_secs += ev.watched_secs }
+        if ev.ts >= week_start { s.week_secs += ev.watched_secs }
+        if ev.ts >= month_start { s.month_secs += ev.watched_secs }
+        if ev.ts >= year_start { s.year_secs += ev.watched_secs }
+        if ev.event == "start" || ev.event == "import" || ev.event == "played" { s.sessions += 1u64 }
+        let matched = stats_find_item(items.clone(), ev.clone())
+        let is_ep = ev.media_type == "episode" || (matched is .Some(it) && it.kind == "episode") ||
+            (!ev.series_name.is_empty() && (ev.season > 0u64 || ev.episode > 0u64))
+        if is_ep { s.episode_secs += ev.watched_secs } else { s.movie_secs += ev.watched_secs }
+        if ev.watched_secs > 0u64 {
+            if is_ep { s.episode_plays += 1u64 } else { s.movie_plays += 1u64 }
+        }
+        s.total_secs += ev.watched_secs
+        let key = if !ev.item_id.is_empty() {
+            ev.item_id.clone()
+        } else if !ev.tmdb_id.is_empty() {
+            "tmdb:${ev.tmdb_id}".clone()
+        } else if !ev.series_name.is_empty() {
+            "series:${stats_lower(ev.series_name.clone())}|${ev.season}|${ev.episode}".clone()
+        } else {
+            "title:${stats_lower(ev.title.clone())}".clone()
+        }
+        if ev.event != "start" && !started_keys.contains(key.clone()) { started_keys.push(key.clone()) }
+        if stats_completed_event(ev.clone()) && !completed_keys.contains(key.clone()) { completed_keys.push(key.clone()) }
+        if ev.watched_secs > 0u64 {
+            let day = stats_day_number(ev.ts)
+            let key_day = "${day}"
+            let found = false
+            for i in 0..day_secs.len() {
+                if day_secs[i].name == key_day {
+                    day_secs[i].secs += ev.watched_secs
+                    day_secs[i].count += 1u64
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                day_secs.push(StatsBucket { name: key_day, secs: ev.watched_secs, count: 1u64, extra: "".clone() })
+            }
+        }
+        let gstr = match matched {
+            .Some(it) => stats_genres_of(it.clone(), ev.clone()),
+            .None => ev.genres.replace(",", "|"),
+        }
+        if !gstr.is_empty() {
+            for g in gstr.split("|") {
+                let gn = stats_clean_field(g.clone())
+                if !gn.is_empty() { stats_bucket_add(mut genres, gn, ev.watched_secs) }
+            }
+        }
+        match matched {
+            .Some(it) => {
+                let ppl = stats_item_people_names(it.people.clone())
+                for p in ppl {
+                    let pname = if p.1 == "Actor" { p.0.clone() } else { "${p.0} (${p.1})" }
+                    stats_bucket_add(mut people, pname, ev.watched_secs)
+                }
+            }
+            .None => (),
+        }
+        if !ev.user.is_empty() && ev.watched_secs > 0u64 {
+            stats_bucket_add(mut users, ev.user.clone(), ev.watched_secs)
+        }
+        if ev.watched_secs > 0u64 {
+            let tname = if is_ep && !ev.series_name.is_empty() { ev.series_name.clone() }
+                else if !ev.title.is_empty() { ev.title.clone() }
+                else { match matched { .Some(it) => if it.kind == "episode" { it.series_name.clone() } else { it.title.clone() }, .None => "Unknown".clone() } }
+            stats_bucket_add(mut titles, tname, ev.watched_secs)
+        }
+    }
+    s.started = started_keys.len()
+    s.completed = completed_keys.len()
+    s.unique_titles = titles.len()
+    if s.started > 0u64 { s.completion_pct = (s.completed * 100u64) / s.started }
+    if s.sessions > 0u64 { s.avg_session_secs = s.total_secs / s.sessions }
+
+    // streaks from unique watched days
+    let days: Vec<u64> = []
+    for b in day_secs.clone() {
+        if b.secs > 0u64 { days.push(parse_u64_loose(b.name.clone())) }
+    }
+    if !days.is_empty() {
+        // sort ascending
+        let dn = days.len()
+        let i = 1u64
+        while i < dn {
+            let key = days[i]
+            let j = i
+            while j > 0u64 && days[j - 1u64] > key {
+                days[j] = days[j - 1u64]
+                j -= 1u64
+            }
+            days[j] = key
+            i += 1u64
+        }
+        let longest = 1u64
+        let run = 1u64
+        for i in 1..dn {
+            if days[i] == days[i - 1u64] + 1u64 { run += 1u64 } else { run = 1u64 }
+            if run > longest { longest = run }
+        }
+        s.longest_streak = longest
+        let today = stats_day_number(now)
+        let mut_cur = 0u64
+        let mut_d = today
+        if !days.contains(today) && days.contains(today - 1u64) { mut_d = today - 1u64 }
+        while days.contains(mut_d) {
+            mut_cur += 1u64
+            if mut_d == 0u64 { break }
+            mut_d -= 1u64
+        }
+        s.streak_days = mut_cur
+    }
+
+    // last 14 days chart buckets
+    let today = stats_day_number(now)
+    for back in 0..14u64 {
+        let day = if today + 1u64 > 14u64 && back <= today { today - (13u64 - back) } else { 0u64 }
+        let label = stats_date_short(day * 86400u64)
+        let mut_v = 0u64
+        for b in day_secs.clone() {
+            if parse_u64_loose(b.name.clone()) == day { mut_v = b.secs; break }
+        }
+        s.daily.push(StatsBucket { name: label, secs: mut_v, count: 0u64, extra: "${day}" })
+    }
+
+    stats_sort_buckets_desc(mut genres)
+    stats_sort_buckets_desc(mut people)
+    stats_sort_buckets_desc(mut titles)
+    stats_sort_buckets_desc(mut users)
+    s.top_genres = genres
+    s.top_people = people
+    s.top_titles = titles
+    s.top_users = users
+    s.recent = recent
+    s
+}
+
+pub fn stats_duration_text(secs: u64) -> str {
+    if secs < 60u64 { return "${secs}s" }
+    if secs < 3600u64 { return "${secs / 60u64}m" }
+    let hours = secs / 3600u64
+    let mins = (secs % 3600u64) / 60u64
+    if mins == 0u64 { return "${hours}h" }
+    "${hours}h ${mins}m"
+}
+
+pub fn stats_hours_text(secs: u64) -> str {
+    let tenths = (secs * 10u64 + 1800u64) / 3600u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac} h".clone()
+}
+
+pub fn stats_wrapped(events: Vec<WatchEvent>, items: Vec<LocalItem>, now: u64, month_mode: bool) -> WrappedStats {
+    let w = WrappedStats {}
+    if month_mode {
+        let start = stats_month_start_ts(now)
+        let end = stats_next_month_ts(now)
+        let (y, m, _d) = stats_civil_from_days(stats_day_number(now))
+        w.year = y
+        w.month = m
+        w.period_label = "${y} ${stats_month_name(m)}".clone()
+        let s = stats_summarize_between(events, items, start, end, now)
+        w.total_secs = s.total_secs
+        w.titles = s.unique_titles
+        w.completed = s.completed
+        w.sessions = s.sessions
+        w.longest_streak = s.longest_streak
+        if s.top_genres.len() > 0u64 { w.top_genre = s.top_genres[0u64].name.clone() }
+        if s.top_people.len() > 0u64 { w.top_person = s.top_people[0u64].name.clone() }
+        if s.top_titles.len() > 0u64 { w.top_title = s.top_titles[0u64].name.clone() }
+        return w
+    }
+    let start = stats_year_start_ts(now)
+    let end = stats_days_from_civil(stats_year_of(now) + 1u64, 1u64, 1u64) * 86400u64
+    let (y, _m, _d) = stats_civil_from_days(stats_day_number(now))
+    w.year = y
+    w.month = 0u64
+    w.period_label = "${y} Wrapped".clone()
+    let s = stats_summarize_between(events, items, start, end, now)
+    w.total_secs = s.total_secs
+    w.titles = s.unique_titles
+    w.completed = s.completed
+    w.sessions = s.sessions
+    w.longest_streak = s.longest_streak
+    if s.top_genres.len() > 0u64 { w.top_genre = s.top_genres[0u64].name.clone() }
+    if s.top_people.len() > 0u64 { w.top_person = s.top_people[0u64].name.clone() }
+    if s.top_titles.len() > 0u64 { w.top_title = s.top_titles[0u64].name.clone() }
+    w
+}
+
+fn stats_month_name(m: u64) -> str {
+    match m {
+        1u64 => "January", 2u64 => "February", 3u64 => "March", 4u64 => "April",
+        5u64 => "May", 6u64 => "June", 7u64 => "July", 8u64 => "August",
+        9u64 => "September", 10u64 => "October", 11u64 => "November", 12u64 => "December",
+        _ => "",
+    }
+}
+
+pub fn stats_wrapped_time_text(secs: u64) -> str {
+    if secs >= 3600u64 { stats_hours_text(secs) } else { stats_duration_text(secs) }
+}
+
+pub fn stats_wrapped_line(w: WrappedStats) -> str {
+    if w.sessions == 0u64 && w.total_secs == 0u64 {
+        return "${w.period_label}: no watch history yet.".clone()
+    }
+    let mut_out = "${w.period_label}: ${stats_wrapped_time_text(w.total_secs)} watched across ${w.sessions} session(s), ${w.titles} title(s), ${w.completed} completed.".clone()
+    if !w.top_genre.is_empty() { mut_out.push(" Top genre: ${w.top_genre}.") }
+    if !w.top_person.is_empty() { mut_out.push(" Top person: ${w.top_person}.") }
+    if !w.top_title.is_empty() { mut_out.push(" Most watched: ${w.top_title}.") }
+    if w.longest_streak > 1u64 { mut_out.push(" Longest streak: ${w.longest_streak} days.") }
+    mut_out
+}
+
+// ---------------- watch history import ----------------
+
+fn stats_csv_unquote(s: str) -> str {
+    let t = s.trim().clone()
+    if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        let inner = t[1u64..t.len() - 1u64].clone()
+        let unq = inner.replace("\"\"", "\"")
+        let res = unq.trim().clone()
+        return res
+    }
+    t
+}
+
+fn stats_csv_fields(line: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_q = false
+    let start = 0u64
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '"' {
+            if in_q && i + 1u64 < line.len() && line.byte(i + 1u64) == '"' {
+                i += 2u64
+                continue
+            }
+            in_q = !in_q
+        } else if b == delim && !in_q {
+            out.push(stats_csv_unquote(line[start..i].clone()))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(stats_csv_unquote(line[start..line.len()].clone()))
+    out
+}
+
+fn stats_header_key(s: str) -> str {
+    let out = ""
+    let lo = stats_lower(s.clone())
+    for i in 0..lo.len() {
+        let b = lo.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push(lo[i..i + 1u64].clone())
+        }
+    }
+    out
+}
+
+fn stats_header_index(header: Vec<str>, keys: Vec<str>) -> i64 {
+    for i in 0..header.len() {
+        let hk = stats_header_key(header[i].clone())
+        for k in keys.clone() {
+            if hk == k { return i.to_i64() }
+        }
+    }
+    -1i64
+}
+
+fn stats_field_at(fields: Vec<str>, idx: i64) -> str {
+    if idx < 0i64 { return "".clone() }
+    let u = idx.to_u64()
+    if u >= fields.len() { return "".clone() }
+    fields[u].clone()
+}
+
+fn stats_guess_type(raw: str, season: u64, episode: u64, series: str) -> str {
+    let t = stats_lower(raw.clone())
+    if t == "movie" || t == "film" { return "movie".clone() }
+    if t == "episode" { return "episode".clone() }
+    if t == "series" || t == "show" || t == "tv" || t == "tvshow" { return "series".clone() }
+    if season > 0u64 || episode > 0u64 || !series.is_empty() { return "episode".clone() }
+    "movie".clone()
+}
+
+fn stats_event_from_fields(f: Vec<str>, header: Vec<str>, has_header: bool) -> Option<WatchEvent> {
+    let ev = WatchEvent {}
+    if has_header {
+        let i_date = stats_header_index(header.clone(), ["date", "dateplayed", "timestamp", "ts", "time", "started", "playedat", "lastplayed", "playeddate", "dateplayedutc"])
+        let i_title = stats_header_index(header.clone(), ["itemname", "title", "name", "item", "episodetitle"])
+        let i_type = stats_header_index(header.clone(), ["itemtype", "type", "mediatype"])
+        let i_series = stats_header_index(header.clone(), ["seriesname", "series", "showname", "show"])
+        let i_season = stats_header_index(header.clone(), ["season", "seasonnumber", "seasonnum"])
+        let i_episode = stats_header_index(header.clone(), ["episode", "episodenumber", "episodenum"])
+        let i_user = stats_header_index(header.clone(), ["user", "username", "playbackuser", "playbackuserid"])
+        let i_client = stats_header_index(header.clone(), ["clientname", "client", "app", "playbackmethod"])
+        let i_device = stats_header_index(header.clone(), ["devicename", "device"])
+        let i_watched = stats_header_index(header.clone(), ["playduration", "duration", "watchedseconds", "watchedsecs", "seconds", "playdurationseconds", "playdurationsecs"])
+        let i_dur = stats_header_index(header.clone(), ["durations_sec", "durations", "durationsecs", "runtimeseconds", "runtimesecs", "runtimesec", "totalseconds", "runtimes"])
+        let i_tmdb = stats_header_index(header.clone(), ["tmdbid", "tmdb"])
+        let i_id = stats_header_index(header.clone(), ["itemid", "id", "item"])
+        let i_pos = stats_header_index(header.clone(), ["positionticks", "position"])
+        let i_comp = stats_header_index(header.clone(), ["completed", "completion", "finished", "played"])
+        let i_genres = stats_header_index(header.clone(), ["genres", "genre"])
+        ev.ts = stats_parse_timestamp(stats_field_at(f.clone(), i_date))
+        ev.title = stats_clean_field(stats_field_at(f.clone(), i_title))
+        let run = stats_clean_field(stats_field_at(f.clone(), i_series))
+        ev.series_name = run
+        ev.season = parse_u64_loose(stats_field_at(f.clone(), i_season))
+        ev.episode = parse_u64_loose(stats_field_at(f.clone(), i_episode))
+        ev.media_type = stats_guess_type(stats_field_at(f.clone(), i_type), ev.season, ev.episode, ev.series_name.clone())
+        ev.user = stats_clean_field(stats_field_at(f.clone(), i_user))
+        ev.client = stats_clean_field(stats_field_at(f.clone(), i_client))
+        ev.device = stats_clean_field(stats_field_at(f.clone(), i_device))
+        ev.watched_secs = parse_u64_loose(stats_field_at(f.clone(), i_watched))
+        ev.duration_secs = parse_u64_loose(stats_field_at(f.clone(), i_dur))
+        ev.tmdb_id = stats_field_at(f.clone(), i_tmdb).trim().clone()
+        let raw_id = stats_field_at(f.clone(), i_id).trim().clone()
+        ev.position_ticks = parse_u64_loose(stats_field_at(f.clone(), i_pos))
+        let comp_raw = stats_lower(stats_field_at(f.clone(), i_comp))
+        ev.completion = if comp_raw == "1" || comp_raw == "true" || comp_raw == "yes" || comp_raw == "played" { 1u64 } else { 0u64 }
+        ev.genres = stats_field_at(f.clone(), i_genres).replace(",", "|")
+        if ev.position_ticks > 0u64 && ev.duration_secs == 0u64 && ev.watched_secs > 0u64 {
+            ev.duration_secs = ev.watched_secs
+        }
+        if ev.completion == 0u64 && ev.duration_secs > 0u64 && ev.position_ticks > 0u64 {
+            if ev.position_ticks / 10_000_000u64 * 10u64 >= ev.duration_secs * 9u64 { ev.completion = 1u64 }
+        }
+        if ev.item_id.is_empty() {
+            let id_src = if !raw_id.is_empty() { raw_id.clone() } else { "${ev.title}|${ev.series_name}|${ev.season}|${ev.episode}" }
+            ev.item_id = stats_norm_id(raw_id, id_src)
+        }
+        if ev.event.is_empty() { ev.event = "import".clone() }
+        if ev.ts == 0u64 || (ev.title.is_empty() && ev.series_name.is_empty() && ev.item_id.is_empty()) { return .None }
+        return .Some(ev)
+    }
+    // No header: accept Torlink's own 17-column TSV format.
+    if f.len() < 13u64 { return .None }
+    ev.ts = parse_u64_loose(f[0u64].clone())
+    ev.event = "import".clone()
+    ev.item_id = stats_norm_id(f[2u64].clone(), "${f[5u64]}|${f[6u64]}|${f[7u64]}|${f[8u64]}".clone())
+    ev.tmdb_id = f[3u64].trim().clone()
+    ev.media_type = stats_lower(f[4u64].clone())
+    ev.title = stats_clean_field(f[5u64].clone())
+    ev.series_name = stats_clean_field(f[6u64].clone())
+    ev.season = parse_u64_loose(f[7u64].clone())
+    ev.episode = parse_u64_loose(f[8u64].clone())
+    ev.user = stats_clean_field(f[9u64].clone())
+    ev.client = stats_clean_field(f[10u64].clone())
+    ev.device = stats_clean_field(f[11u64].clone())
+    ev.watched_secs = parse_u64_loose(f[12u64].clone())
+    if f.len() > 13u64 { ev.duration_secs = parse_u64_loose(f[13u64].clone()) }
+    if f.len() > 14u64 { ev.completion = parse_u64_loose(f[14u64].clone()) }
+    if f.len() > 15u64 { ev.position_ticks = parse_u64_loose(f[15u64].clone()) }
+    if f.len() > 16u64 { ev.genres = f[16u64].clone() }
+    if ev.media_type.is_empty() { ev.media_type = "movie".clone() }
+    if ev.ts == 0u64 { return .None }
+    .Some(ev)
+}
+
+fn stats_json_opt_str(c: std.json.Cursor, keys: Vec<str>) -> str {
+    for k in keys.clone() {
+        match (try c.opt_str(k.clone())) {
+            .Ok(.Some(v)) => { if !v.trim().is_empty() { return v } },
+            _ => (),
+        }
+        match (try c.opt_u64(k.clone())) {
+            .Ok(.Some(n)) => { if n > 0u64 { return "${n}" } },
+            _ => (),
+        }
+        match (try c.opt_bool(k.clone())) {
+            .Ok(.Some(b)) => { return if b { "true".clone() } else { "false".clone() } },
+            _ => (),
+        }
+    }
+    "".clone()
+}
+
+fn stats_json_to_event(c: std.json.Cursor) -> Option<WatchEvent> {
+    let ev = WatchEvent {}
+    let ts_raw = stats_json_opt_str(c, ["ts", "timestamp", "date", "datePlayed", "date_played", "playedAt", "played_at", "started", "time", "Date"])
+    ev.ts = stats_parse_timestamp(ts_raw)
+    ev.event = "import".clone()
+    ev.title = stats_clean_field(stats_json_opt_str(c, ["title", "itemName", "item_name", "name", "ItemName", "episodeTitle"]))
+    let mt = stats_json_opt_str(c, ["media_type", "mediaType", "itemType", "item_type", "type", "ItemType"])
+    ev.series_name = stats_clean_field(stats_json_opt_str(c, ["seriesName", "series_name", "series", "showName", "show"]))
+    ev.season = parse_u64_loose(stats_json_opt_str(c, ["season", "seasonNumber", "season_number", "ParentIndexNumber"]))
+    ev.episode = parse_u64_loose(stats_json_opt_str(c, ["episode", "episodeNumber", "episode_number", "IndexNumber"]))
+    ev.media_type = stats_guess_type(mt, ev.season, ev.episode, ev.series_name.clone())
+    ev.user = stats_clean_field(stats_json_opt_str(c, ["user", "userName", "username", "UserName", "user_name", "playbackUser"]))
+    ev.client = stats_clean_field(stats_json_opt_str(c, ["client", "clientName", "ClientName", "app"]))
+    ev.device = stats_clean_field(stats_json_opt_str(c, ["device", "deviceName", "DeviceName"]))
+    ev.watched_secs = parse_u64_loose(stats_json_opt_str(c, ["watched_secs", "watchedSeconds", "playDuration", "PlayDuration", "duration", "seconds", "playbackDuration"]))
+    ev.duration_secs = parse_u64_loose(stats_json_opt_str(c, ["duration_secs", "durationSecs", "runtime", "runtime_secs", "runtimeSeconds"]))
+    ev.tmdb_id = stats_json_opt_str(c, ["tmdb_id", "tmdbId", "tmdb"]).trim().clone()
+    let raw_id = stats_json_opt_str(c, ["item_id", "itemId", "Id", "id"]).trim().clone()
+    ev.position_ticks = parse_u64_loose(stats_json_opt_str(c, ["position_ticks", "positionTicks", "PositionTicks"]))
+    let comp = stats_lower(stats_json_opt_str(c, ["completion", "completed", "finished", "played"]))
+    ev.completion = if comp == "1" || comp == "true" || comp == "yes" { 1u64 } else { 0u64 }
+    ev.genres = stats_json_opt_str(c, ["genres", "genre"]).replace(",", "|")
+    if ev.duration_secs == 0u64 && ev.watched_secs > 0u64 && ev.position_ticks > 0u64 { ev.duration_secs = ev.watched_secs }
+    if ev.item_id.is_empty() {
+        let id_src = if !raw_id.is_empty() { raw_id.clone() } else { "${ev.title}|${ev.series_name}|${ev.season}|${ev.episode}" }
+        ev.item_id = stats_norm_id(raw_id, id_src)
+    }
+    if ev.ts == 0u64 || (ev.title.is_empty() && ev.series_name.is_empty()) { return .None }
+    .Some(ev)
+}
+
+fn stats_dedup_key(ev: WatchEvent) -> str {
+    "${ev.ts}|${stats_lower(ev.title.clone())}|${stats_lower(ev.series_name.clone())}|${ev.season}|${ev.episode}|${ev.watched_secs}|${stats_lower(ev.user.clone())}".clone()
+}
+
+pub fn watch_history_import_parse(text: str, user_override: str) -> Vec<WatchEvent> {
+    let parsed: Vec<WatchEvent> = []
+    if text.trim().is_empty() { return parsed }
+    let trimmed = text.trim()
+    let is_json = trimmed.starts_with("[") || trimmed.starts_with("{")
+    if is_json {
+        let raw: Vec<u8> = std.bytes.of_str(trimmed.clone())
+        let root = std.json.Cursor.new(raw)
+        if trimmed.starts_with("[") {
+            let cur = root
+            loop {
+                let el_opt = match (try cur.next_elem()) {
+                    .Ok(v) => v,
+                    .Err(_) => Option<std.json.Cursor>.None,
+                }
+                if el_opt is .Some(el) {
+                    match stats_json_to_event(el) {
+                        .Some(ev) => parsed.push(ev),
+                        .None => (),
+                    }
+                } else { break }
+                if parsed.len() >= 20000u64 { break }
+            }
+        } else {
+            let arr_opt = match (try root.get_field("items")) {
+                .Ok(.Some(v)) => Option<std.json.Cursor>.Some(v),
+                _ => match (try root.get_field("history")) {
+                    .Ok(.Some(v)) => Option<std.json.Cursor>.Some(v),
+                    _ => match (try root.get_field("data")) {
+                        .Ok(.Some(v)) => Option<std.json.Cursor>.Some(v),
+                        _ => match (try root.get_field("results")) {
+                            .Ok(.Some(v)) => Option<std.json.Cursor>.Some(v),
+                            _ => Option<std.json.Cursor>.None,
+                        },
+                    },
+                },
+            }
+            if arr_opt is .Some(arr) {
+                let cur = arr
+                loop {
+                    let el_opt = match (try cur.next_elem()) {
+                        .Ok(v) => v,
+                        .Err(_) => Option<std.json.Cursor>.None,
+                    }
+                    if el_opt is .Some(el) {
+                        match stats_json_to_event(el) {
+                            .Some(ev) => parsed.push(ev),
+                            .None => (),
+                        }
+                    } else { break }
+                    if parsed.len() >= 20000u64 { break }
+                }
+            } else {
+                match stats_json_to_event(root) {
+                    .Some(ev) => parsed.push(ev),
+                    .None => (),
+                }
+            }
+        }
+    } else {
+        let lines: Vec<str> = []
+        for line in trimmed.lines() {
+            if !line.trim().is_empty() { lines.push(line.clone()) }
+        }
+        if lines.len() < 1u64 { return parsed }
+        let first = lines[0u64].clone()
+        let delim: u8 = if first.contains("\t") { 9u8 } else { 44u8 }
+        let header_fields = stats_csv_fields(first.clone(), delim)
+        let mut_is_header = false
+        for h in header_fields.clone() {
+            let hk = stats_header_key(h)
+            if hk == "date" || hk == "dateplayed" || hk == "itemname" || hk == "title" || hk == "timestamp" || hk == "playduration" || hk == "username" || hk == "user" {
+                mut_is_header = true
+                break
+            }
+        }
+        let header = if mut_is_header { header_fields } else { [] }
+        let start_line: u64 = if mut_is_header { 1u64 } else { 0u64 }
+        for li in start_line..lines.len() {
+            let fields = stats_csv_fields(lines[li].clone(), delim)
+            match stats_event_from_fields(fields, header.clone(), mut_is_header) {
+                .Some(ev) => parsed.push(ev),
+                .None => (),
+            }
+            if parsed.len() >= 20000u64 { break }
+        }
+    }
+    let mut_out: Vec<WatchEvent> = []
+    for i in 0..parsed.len() {
+        let mut_ev = parsed[i].clone()
+        if !user_override.trim().is_empty() { mut_ev.user = stats_clean_field(user_override.clone()) }
+        mut_out.push(mut_ev.clone())
+    }
+    mut_out
+}
+
+pub fn watch_history_import_text(text: str, user_override: str) -> (u64, u64, str) needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    if text.trim().is_empty() { return (0u64, 0u64, "Import file is empty.".clone()) }
+    let parsed = watch_history_import_parse(text.clone(), user_override.clone())
+    if parsed.is_empty() {
+        return (0u64, 0u64, "No recognizable watch-history rows were found. Supported: JSON arrays/objects, CSV/TSV with headers, or Torlink TSV.".clone())
+    }
+    let existing = watch_history_load()
+    let seen: Vec<str> = []
+    for ev in existing { seen.push(stats_dedup_key(ev)) }
+    let out = ""
+    let imported = 0u64
+    let skipped = 0u64
+    for mut_ev in parsed {
+        let key = stats_dedup_key(mut_ev.clone())
+        if seen.contains(key.clone()) {
+            skipped += 1u64
+            continue
+        }
+        seen.push(key)
+        out.push(watch_event_line(mut_ev))
+        imported += 1u64
+    }
+    if imported > 0u64 {
+        let _ = watch_history_append_text(out)
+    }
+    (imported, skipped, "".clone())
+}
+
+// ---------------- recommendations / cleanup / search ----------------
+
+fn stats_preferences(events: Vec<WatchEvent>, items: Vec<LocalItem>) -> (Vec<StatsBucket>, Vec<StatsBucket>) {
+    let genres: Vec<StatsBucket> = []
+    let people: Vec<StatsBucket> = []
+    for ev in events {
+        let it_opt = stats_find_item(items.clone(), ev.clone())
+        let wgt = if ev.watched_secs > 0u64 { ev.watched_secs } else if ev.event == "start" { 0u64 } else { 60u64 }
+        if wgt == 0u64 { continue }
+        let gstr = match it_opt.clone() {
+            .Some(it) => stats_genres_of(it.clone(), ev.clone()),
+            .None => ev.genres.replace(",", "|"),
+        }
+        if !gstr.is_empty() {
+            for g in gstr.split("|") {
+                let gn = stats_clean_field(g.clone())
+                if !gn.is_empty() { stats_bucket_add(mut genres, gn, wgt) }
+            }
+        }
+        match it_opt {
+            .Some(it) => {
+                for p in stats_item_people_names(it.people.clone()) {
+                    stats_bucket_add(mut people, p.0, wgt)
+                }
+            }
+            .None => (),
+        }
+    }
+    stats_sort_buckets_desc(mut genres)
+    stats_sort_buckets_desc(mut people)
+    (genres, people)
+}
+
+fn stats_weight_of(list: Vec<StatsBucket>, name: str) -> u64 {
+    let nm = stats_lower(name.clone())
+    for b in list {
+        if stats_lower(b.name.clone()) == nm { return b.secs }
+    }
+    0u64
+}
+
+fn stats_rated_score(rating_text: str) -> u64 {
+    let n = parse_u64_loose(rating_text.clone())
+    if n == 0u64 { 0u64 } else if n > 10u64 { 10u64 } else { n }
+}
+
+pub fn stats_recommendations(events: Vec<WatchEvent>, items: Vec<LocalItem>, limit: u64, runtime_max_min: u64, genre_filter: str) -> Vec<RecommendItem> {
+    let (pref_g, pref_p) = stats_preferences(events.clone(), items.clone())
+    let out: Vec<RecommendItem> = []
+    for it in items.clone() {
+        if it.played { continue }
+        if it.progress_ticks == 0u64 && stats_is_watched_in_history(events.clone(), it.clone()) { continue }
+        if it.kind == "episode" && it.progress_ticks == 0u64 && false { continue }
+        if !genre_filter.trim().is_empty() && !stats_contains_ci(it.genres.clone(), genre_filter.clone()) { continue }
+        let mins = it.runtime_ticks / 600_000_000u64
+        let use_mins = if mins > 0u64 { mins } else if it.kind == "episode" { 42u64 } else { 0u64 }
+        if runtime_max_min > 0u64 && use_mins > runtime_max_min { continue }
+        let mut_score = stats_rated_score(it.rating_text.clone()) * 2u64
+        let mut_reason = "Unwatched in your library".clone()
+        let mut_best = 0u64
+        let mut_best_name = "".clone()
+        for g in it.genres.split("|") {
+            let w = stats_weight_of(pref_g.clone(), g.clone())
+            if w > 0u64 {
+                let capped = if w > 360000u64 { 360000u64 } else { w }
+                mut_score += 30u64 + capped / 60u64
+                if capped > mut_best {
+                    mut_best = capped
+                    mut_best_name = stats_clean_field(g.clone())
+                }
+            }
+        }
+        if !mut_best_name.is_empty() { mut_reason = "Because you like ${mut_best_name}".clone() }
+        let mut_ppl_best = 0u64
+        let mut_ppl_name = "".clone()
+        for pid in stats_item_people_ids(it.people.clone()) {
+            let w = stats_weight_of(pref_p.clone(), stats_person_name_by_id(it.people.clone(), pid.clone()))
+            if w > 0u64 {
+                let capped = if w > 360000u64 { 360000u64 } else { w }
+                mut_score += 40u64 + capped / 40u64
+                if capped > mut_ppl_best {
+                    mut_ppl_best = capped
+                    mut_ppl_name = stats_person_name_by_id(it.people.clone(), pid)
+                }
+            }
+        }
+        if !mut_ppl_name.is_empty() && mut_ppl_best >= mut_best {
+            mut_reason = "Stars ${mut_ppl_name}".clone()
+        }
+        if it.progress_ticks > 0u64 {
+            mut_score += 120u64
+            mut_reason = "Continue watching".clone()
+        }
+        if mut_reason.starts_with("Unwatched") && it.year >= 2020u64 { mut_score += 5u64 }
+        out.push(RecommendItem { item: it.clone(), reason: mut_reason, score: mut_score })
+    }
+    let n = out.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key = out[i].clone()
+            let j = i
+            while j > 0u64 && (out[j - 1u64].score < key.score || (out[j - 1u64].score == key.score && stats_lower(out[j - 1u64].item.title.clone()) > stats_lower(key.item.title.clone()))) {
+                out[j] = out[j - 1u64].clone()
+                j -= 1u64
+            }
+            out[j] = key
+            i += 1u64
+        }
+    }
+    let mut_out: Vec<RecommendItem> = []
+    let cap = if limit == 0u64 { 12u64 } else { limit }
+    for i in 0..n {
+        if i >= cap { break }
+        mut_out.push(out[i].clone())
+    }
+    mut_out
+}
+
+fn stats_person_name_by_id(people: str, pid: str) -> str {
+    if people.is_empty() || pid.is_empty() { return "".clone() }
+    for entry in people.split("^") {
+        let f = entry.split("|")
+        if f.len() >= 4u64 && f[0u64] == pid { return stats_clean_field(f[1u64].clone()) }
+    }
+    "".clone()
+}
+
+fn stats_is_watched_in_history(events: Vec<WatchEvent>, it: LocalItem) -> bool {
+    for ev in events {
+        if ev.watched_secs == 0u64 && ev.completion == 0u64 && ev.event != "played" { continue }
+        if !ev.item_id.is_empty() && ev.item_id == it.id { return true }
+        if !ev.tmdb_id.is_empty() && !it.tmdb_id.is_empty() && ev.tmdb_id == it.tmdb_id { return true }
+        if !ev.title.is_empty() {
+            let et = stats_lower(ev.title.clone())
+            if it.kind == "movie" {
+                if et == stats_lower(it.title.clone()) || et == stats_lower(it.base_name.clone()) { return true }
+            } else if it.kind == "episode" {
+                if !ev.series_name.is_empty() && stats_lower(ev.series_name.clone()) == stats_lower(it.series_name.clone()) &&
+                    (ev.season == 0u64 || ev.season == it.season) && (ev.episode == 0u64 || ev.episode == it.episode) { return true }
+                if !ev.title.is_empty() && stats_lower(ev.title.clone()) == stats_lower(it.name.clone()) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn stats_recommend_for_seed(seed: LocalItem, items: Vec<LocalItem>, events: Vec<WatchEvent>, limit: u64) -> Vec<RecommendItem> {
+    let out: Vec<RecommendItem> = []
+    for it in items.clone() {
+        if it.played { continue }
+        if it.progress_ticks == 0u64 && stats_is_watched_in_history(events.clone(), it.clone()) { continue }
+        if it.id == seed.id { continue }
+        if seed.kind == "episode" && it.kind == "episode" && it.series_name == seed.series_name && it.season == seed.season && it.episode == seed.episode { continue }
+        let g_ov = local_genre_overlap_count(seed.genres.clone(), it.genres.clone())
+        let p_ov = stats_people_overlap(seed.people.clone(), it.people.clone())
+        if g_ov == 0u64 && p_ov == 0u64 { continue }
+        let mut_score = g_ov * 25u64 + p_ov * 45u64 + stats_rated_score(it.rating_text.clone()) * 2u64
+        if seed.kind == "episode" && it.kind == "episode" && it.series_name == seed.series_name { continue }
+        if it.progress_ticks > 0u64 { mut_score += 30u64 }
+        let mut_reason = if p_ov > 0u64 && p_ov >= g_ov { "Shares cast/crew".clone() } else { "Shares genres".clone() }
+        if stats_contains_ci(it.genres.clone(), seed.genres.clone()) && g_ov > 0u64 {
+            let first = seed.genres.split("|")
+            if first.len() > 0u64 { mut_reason = "Shares ${stats_clean_field(first[0u64].clone())}".clone() }
+        }
+        out.push(RecommendItem { item: it.clone(), reason: mut_reason, score: mut_score })
+    }
+    let n = out.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key = out[i].clone()
+            let j = i
+            while j > 0u64 && (out[j - 1u64].score < key.score || (out[j - 1u64].score == key.score && stats_lower(out[j - 1u64].item.title.clone()) > stats_lower(key.item.title.clone()))) {
+                out[j] = out[j - 1u64].clone()
+                j -= 1u64
+            }
+            out[j] = key
+            i += 1u64
+        }
+    }
+    let mut_res: Vec<RecommendItem> = []
+    let cap = if limit == 0u64 { 8u64 } else { limit }
+    for i in 0..n {
+        if i >= cap { break }
+        mut_res.push(out[i].clone())
+    }
+    mut_res
+}
+
+fn local_genre_overlap_count(a: str, b: str) -> u64 {
+    if a.is_empty() || b.is_empty() { return 0u64 }
+    let count = 0u64
+    for ga in a.split("|") {
+        let g = stats_lower(ga.clone())
+        if g.is_empty() { continue }
+        for gb in b.split("|") {
+            if stats_lower(gb.clone()) == g { count += 1u64; break }
+        }
+    }
+    count
+}
+
+fn stats_people_overlap(a: str, b: str) -> u64 {
+    if a.is_empty() || b.is_empty() { return 0u64 }
+    let count = 0u64
+    for ea in a.split("^") {
+        let fa = ea.split("|")
+        if fa.len() < 4u64 { continue }
+        let ida = fa[0u64].trim().clone()
+        if ida.is_empty() { continue }
+        for eb in b.split("^") {
+            let fb = eb.split("|")
+            if fb.len() >= 4u64 && fb[0u64].trim().clone() == ida { count += 1u64; break }
+        }
+    }
+    count
+}
+
+pub fn stats_because_rows(events: Vec<WatchEvent>, items: Vec<LocalItem>, max_rows: u64, limit: u64) -> Vec<RecommendRow> {
+    let rows: Vec<RecommendRow> = []
+    let mut_events: Vec<WatchEvent> = events.clone()
+    let n = mut_events.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key = mut_events[i].clone()
+            let j = i
+            while j > 0u64 && mut_events[j - 1u64].ts < key.ts {
+                mut_events[j] = mut_events[j - 1u64].clone()
+                j -= 1u64
+            }
+            mut_events[j] = key
+            i += 1u64
+        }
+    }
+    let seeds: Vec<LocalItem> = []
+    let seed_keys: Vec<str> = []
+    for ev in mut_events {
+        if seeds.len() >= max_rows { break }
+        let matched = stats_find_item(items.clone(), ev.clone())
+        if matched is .Some(it) {
+            if it.played == false && it.progress_ticks == 0u64 && ev.event == "start" { continue }
+            let label = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+            let key = stats_lower(label.clone())
+            if key.is_empty() || seed_keys.contains(key.clone()) { continue }
+            if it.genres.is_empty() && it.people.is_empty() { continue }
+            seed_keys.push(key)
+            seeds.push(it.clone())
+        }
+    }
+    for seed in seeds {
+        let mut_recs = stats_recommend_for_seed(seed.clone(), items.clone(), events.clone(), limit)
+        if mut_recs.is_empty() { continue }
+        let label = if seed.kind == "episode" { seed.series_name.clone() } else if !seed.title.is_empty() { seed.title.clone() } else { seed.base_name.clone() }
+        let sub = if !seed.genres.is_empty() { seed.genres.replace("|", " · ") } else { "Similar cast & crew".clone() }
+        rows.push(RecommendRow { title: "Because you watched ${truncate(label, 48u64)}".clone(), subtitle: truncate(sub, 64u64), items: mut_recs })
+    }
+    if rows.is_empty() {
+        let recs = stats_recommendations(events, items, limit, 0u64, "".clone())
+        if !recs.is_empty() {
+            rows.push(RecommendRow { title: "Unwatched picks for you".clone(), subtitle: "Highly rated items in your library".clone(), items: recs })
+        }
+    }
+    rows
+}
+
+pub fn stats_tonight_pick(events: Vec<WatchEvent>, items: Vec<LocalItem>, seed: u64, runtime_max_min: u64) -> Option<RecommendItem> {
+    let max_min = if runtime_max_min == 0u64 { 120u64 } else { runtime_max_min }
+    let recs = stats_recommendations(events, items, 12u64, max_min, "".clone())
+    if recs.len() == 0u64 { return .None }
+    let pick_i = seed % recs.len()
+    let mut_pick = recs[pick_i].clone()
+    if mut_pick.reason.starts_with("Unwatched") {
+        let mins = mut_pick.item.runtime_ticks / 600_000_000u64
+        if mins > 0u64 {
+            mut_pick.reason = "Under ${max_min}m pick · ${mins}m".clone()
+        }
+    }
+    .Some(mut_pick)
+}
+
+pub fn stats_semantic_search(items: Vec<LocalItem>, query: str, limit: u64) -> Vec<RecommendItem> {
+    let tokens: Vec<str> = []
+    for tok in stats_lower(query.clone()).split_whitespace() {
+        let t = tok.trim().clone()
+        if t.len() < 2u64 { continue }
+        if t == "the" || t == "and" || t == "with" || t == "about" || t == "like" || t == "movie" || t == "film" || t == "show" || t == "watch" || t == "something" || t == "find" || t == "that" || t == "this" || t == "for" || t == "from" { continue }
+        if !tokens.contains(t.clone()) { tokens.push(t) }
+    }
+    if tokens.is_empty() { return [] }
+    let out: Vec<RecommendItem> = []
+    for it in items.clone() {
+        let title = stats_lower("${it.title} ${it.base_name} ${it.series_name}".clone())
+        let genres = stats_lower(it.genres.clone())
+        let overview = stats_lower(it.overview.clone())
+        let ppl = ""
+        for entry in it.people.split("^") {
+            let f = entry.split("|")
+            if f.len() >= 2u64 { ppl.push(stats_lower(f[1u64].clone())); ppl.push(" ") }
+        }
+        let mut_score = 0u64
+        for t in tokens.clone() {
+            if title.contains(t.clone()) { mut_score += 18u64 }
+            if genres.contains(t.clone()) { mut_score += 12u64 }
+            if stats_lower(ppl.clone()).contains(t.clone()) { mut_score += 8u64 }
+            if overview.contains(t.clone()) { mut_score += 4u64 }
+        }
+        if mut_score == 0u64 { continue }
+        let mut_reason = "Matches \"${truncate(query.clone(), 36u64)}\"".clone()
+        if !it.genres.is_empty() { mut_reason = truncate(it.genres.replace("|", " · "), 60u64) }
+        out.push(RecommendItem { item: it.clone(), reason: mut_reason, score: mut_score })
+    }
+    let n = out.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key = out[i].clone()
+            let j = i
+            while j > 0u64 && (out[j - 1u64].score < key.score || (out[j - 1u64].score == key.score && stats_lower(out[j - 1u64].item.title.clone()) > stats_lower(key.item.title.clone()))) {
+                out[j] = out[j - 1u64].clone()
+                j -= 1u64
+            }
+            out[j] = key
+            i += 1u64
+        }
+    }
+    let mut_res: Vec<RecommendItem> = []
+    let cap = if limit == 0u64 { 12u64 } else { limit }
+    for i in 0..n {
+        if i >= cap { break }
+        mut_res.push(out[i].clone())
+    }
+    mut_res
+}
+
+pub fn stats_cleanup_candidates(events: Vec<WatchEvent>, items: Vec<LocalItem>, limit: u64) -> Vec<LocalItem> {
+    let watched_ids: Vec<str> = []
+    let watched_titles: Vec<str> = []
+    for ev in events {
+        if !ev.item_id.is_empty() && !watched_ids.contains(ev.item_id.clone()) { watched_ids.push(ev.item_id.clone()) }
+        if !ev.title.is_empty() && (ev.watched_secs > 0u64 || ev.event == "played" || ev.completion != 0u64) {
+            let t = stats_lower(ev.title.clone())
+            if !watched_titles.contains(t.clone()) { watched_titles.push(t) }
+        }
+    }
+    let out: Vec<LocalItem> = []
+    for it in items.clone() {
+        if it.played || it.progress_ticks > 0u64 || it.favorite { continue }
+        if watched_ids.contains(it.id.clone()) { continue }
+        let t = stats_lower(if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() })
+        if watched_titles.contains(t.clone()) { continue }
+        out.push(it.clone())
+    }
+    let n = out.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key = out[i].clone()
+            let j = i
+            while j > 0u64 && out[j - 1u64].size < key.size {
+                out[j] = out[j - 1u64].clone()
+                j -= 1u64
+            }
+            out[j] = key
+            i += 1u64
+        }
+    }
+    let mut_res: Vec<LocalItem> = []
+    let cap = if limit == 0u64 { 8u64 } else { limit }
+    for i in 0..n {
+        if i >= cap { break }
+        mut_res.push(out[i].clone())
+    }
+    mut_res
+}
+
+pub fn stats_largest_items(items: Vec<LocalItem>, limit: u64) -> Vec<LocalItem> {
+    let out: Vec<LocalItem> = []
+    for it in items { out.push(it.clone()) }
+    let n = out.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key = out[i].clone()
+            let j = i
+            while j > 0u64 && out[j - 1u64].size < key.size {
+                out[j] = out[j - 1u64].clone()
+                j -= 1u64
+            }
+            out[j] = key
+            i += 1u64
+        }
+    }
+    let mut_res: Vec<LocalItem> = []
+    let cap = if limit == 0u64 { 5u64 } else { limit }
+    for i in 0..n {
+        if i >= cap { break }
+        mut_res.push(out[i].clone())
+    }
+    mut_res
+}
+
+// ---------------- grounded answers / AI context ----------------
+
+fn stats_extract_runtime(prompt: str) -> u64 {
+    let toks: Vec<str> = []
+    for t in stats_lower(prompt.clone()).split_whitespace() { toks.push(t.clone()) }
+    for i in 0..toks.len() {
+        let n = parse_u64_loose(toks[i].clone())
+        if n == 0u64 { continue }
+        if i + 1u64 < toks.len() {
+            let next = toks[i + 1u64].clone()
+            if next.starts_with("min") { return n }
+            if next.starts_with("hour") || next.starts_with("hr") { return n * 60u64 }
+        }
+    }
+    0u64
+}
+
+fn stats_find_genre_in_prompt(items: Vec<LocalItem>, prompt: str) -> str {
+    let all: Vec<str> = []
+    for it in items.clone() {
+        for g in it.genres.split("|") {
+            let gn = stats_clean_field(g.clone())
+            if gn.len() >= 3u64 && !all.contains(gn.clone()) { all.push(gn) }
+        }
+    }
+    let low = stats_lower(prompt.clone())
+    for g in all {
+        if low.contains(stats_lower(g.clone())) { return g.clone() }
+    }
+    "".clone()
+}
+
+pub fn stats_answer_question(prompt: str, items: Vec<LocalItem>, events: Vec<WatchEvent>, now: u64) -> Option<str> {
+    let low = stats_lower(prompt.clone())
+    if low.trim().is_empty() { return .None }
+    let wants_rec = low.contains("recommend") || low.contains("suggest") || low.contains("what should i watch") || low.contains("tonight") || low.contains("something like") || low.contains("what to watch") || low.contains("movie night")
+    if wants_rec {
+        let runtime = stats_extract_runtime(low.clone())
+        let genre = stats_find_genre_in_prompt(items.clone(), low.clone())
+        let recs = stats_recommendations(events.clone(), items.clone(), 5u64, runtime, genre.clone())
+        if recs.is_empty() {
+            return .Some("I could not find an unwatched match in your Local Library for that request. Try a different genre or runtime.".clone())
+        }
+        let out = "Here are picks from your Local Library:\n".clone()
+        for i in 0..recs.len() {
+            let r = recs[i].clone()
+            let it = r.item.clone()
+            let name = if it.kind == "episode" { "${it.series_name} S${it.season}E${it.episode}" } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+            let mins = it.runtime_ticks / 600_000_000u64
+            let meta = if mins > 0u64 { "${it.year} · ${mins}m" } else { "${it.year}" }
+            out.push("${i + 1u64}. ${name} (${meta}) — ${r.reason}\n")
+        }
+        return .Some(out.trim().clone())
+    }
+    let wants_unwatched_q = low.contains("unwatched") || low.contains("not watched") || low.contains("never watched")
+    let wants_watch = !wants_unwatched_q && (low.contains("watch") || low.contains("how long") || low.contains("hours") || low.contains("stats") || low.contains("history"))
+    if wants_watch {
+        let range = if low.contains("today") { 4u64 }
+            else if low.contains("week") { 3u64 }
+            else if low.contains("month") { 2u64 }
+            else if low.contains("year") { 1u64 }
+            else { 0u64 }
+        let sum = stats_summarize(events.clone(), items.clone(), now, range)
+        let label = if range == 4u64 { "today" } else if range == 3u64 { "this week" } else if range == 2u64 { "this month" } else if range == 1u64 { "this year" } else { "all time" }
+        let mut_out = "Watch time ${label}: ${stats_duration_text(sum.total_secs)} across ${sum.sessions} session(s); completed ${sum.completed} of ${sum.started} title(s).".clone()
+        if sum.top_genres.len() > 0u64 { mut_out.push(" Top genre: ${sum.top_genres[0u64].name}.") }
+        if sum.top_titles.len() > 0u64 { mut_out.push(" Most watched: ${sum.top_titles[0u64].name}.") }
+        if sum.streak_days > 0u64 { mut_out.push(" Current streak: ${sum.streak_days} day(s).") }
+        return .Some(mut_out)
+    }
+    if low.contains("top genre") || low.contains("favorite genre") || low.contains("favourite genre") {
+        let sum = stats_summarize(events, items, now, 0u64)
+        if sum.top_genres.len() == 0u64 { return .Some("No genre history yet. Watch something from your Local Library or on Streamyfin and I will track it.".clone()) }
+        return .Some("Your top genre is ${sum.top_genres[0u64].name} (${stats_duration_text(sum.top_genres[0u64].secs)} watched).".clone())
+    }
+    if low.contains("top actor") || low.contains("favorite actor") || low.contains("favourite actor") || low.contains("top people") || low.contains("top star") {
+        let sum = stats_summarize(events, items, now, 0u64)
+        if sum.top_people.len() == 0u64 { return .Some("No cast/crew watch history yet. Refresh metadata so TMDB credits are loaded, then watch something.".clone()) }
+        let mut_out = "Most watched people:\n".clone()
+        for i in 0..sum.top_people.len() {
+            if i >= 3u64 { break }
+            let b = sum.top_people[i].clone()
+            mut_out.push("${i + 1u64}. ${b.name} — ${stats_duration_text(b.secs)}\n")
+        }
+        return .Some(mut_out.trim().clone())
+    }
+    if low.contains("most watched") || low.contains("top title") || low.contains("top show") || low.contains("top movie") {
+        let sum = stats_summarize(events, items, now, 0u64)
+        if sum.top_titles.len() == 0u64 { return .Some("No watch history yet.".clone()) }
+        let mut_out = "Most watched titles:\n".clone()
+        for i in 0..sum.top_titles.len() {
+            if i >= 3u64 { break }
+            let b = sum.top_titles[i].clone()
+            mut_out.push("${i + 1u64}. ${b.name} — ${stats_duration_text(b.secs)}\n")
+        }
+        return .Some(mut_out.trim().clone())
+    }
+    if low.contains("unwatched") || low.contains("not watched") || low.contains("never watched") {
+        let cands = stats_cleanup_candidates(events.clone(), items.clone(), 5u64)
+        let total = stats_cleanup_candidates(events.clone(), items.clone(), 500u64).len()
+        if total == 0u64 { return .Some("Everything in your Local Library has been watched or started - nothing unwatched.".clone()) }
+        let mut_out = "Unwatched in your Local Library: ${total} item(s). Largest:\n".clone()
+        for i in 0..cands.len() {
+            let it = cands[i].clone()
+            let name = if it.kind == "episode" { "${it.series_name} S${it.season}E${it.episode}" } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+            mut_out.push("- ${name} (${format_bytes(it.size)})\n")
+        }
+        return .Some(mut_out.trim().clone())
+    }
+    if low.contains("streak") {
+        let sum = stats_summarize(events, items, now, 0u64)
+        return .Some("Current watch streak: ${sum.streak_days} day(s); longest: ${sum.longest_streak} day(s).".clone())
+    }
+    if low.contains("wrapped") || low.contains("recap") {
+        let w = stats_wrapped(events, items, now, low.contains("month"));
+        return .Some(stats_wrapped_line(w))
+    }
+    if low.contains("library") || low.contains("storage") || low.contains("how many movies") || low.contains("how many episodes") {
+        let mut_bytes = 0u64
+        let mut_movies = 0u64
+        let mut_eps = 0u64
+        for it in items.clone() {
+            mut_bytes += it.size
+            if it.kind == "movie" { mut_movies += 1u64 } else { mut_eps += 1u64 }
+        }
+        return .Some("Local Library: ${mut_movies} movie(s), ${mut_eps} episode(s), ${format_bytes(mut_bytes)} total.".clone())
+    }
+    .None
+}
+
+pub fn stats_context_summary(events: Vec<WatchEvent>, items: Vec<LocalItem>, now: u64) -> str {
+    let sum = stats_summarize(events.clone(), items.clone(), now, 0u64)
+    let out = "Watch stats: all-time ${stats_duration_text(sum.total_secs)} across ${sum.sessions} session(s); this week ${stats_duration_text(sum.week_secs)}; completed ${sum.completed}/${sum.started}; streak ${sum.streak_days} day(s).".clone()
+    if sum.top_genres.len() > 0u64 {
+        out.push(" Top genres:")
+        for i in 0..sum.top_genres.len() {
+            if i >= 4u64 { break }
+            out.push(" ${sum.top_genres[i].name};")
+        }
+    }
+    if sum.top_people.len() > 0u64 {
+        out.push(" Top people:")
+        for i in 0..sum.top_people.len() {
+            if i >= 3u64 { break }
+            out.push(" ${sum.top_people[i].name};")
+        }
+    }
+    if sum.top_titles.len() > 0u64 {
+        out.push(" Most watched:")
+        for i in 0..sum.top_titles.len() {
+            if i >= 3u64 { break }
+            out.push(" ${sum.top_titles[i].name};")
+        }
+    }
+    out.push("\n")
+    let recs = stats_recommendations(events.clone(), items.clone(), 5u64, 0u64, "".clone())
+    if recs.len() > 0u64 {
+        out.push("Recommended unwatched picks:\n")
+        for r in recs {
+            let it = r.item.clone()
+            let nm = if it.kind == "episode" { "${it.series_name} S${it.season}E${it.episode}" } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+            out.push("- ${nm} (${it.year}) — ${r.reason}\n")
+        }
+    }
+    let cands = stats_cleanup_candidates(events.clone(), items.clone(), 4u64)
+    if cands.len() > 0u64 {
+        out.push("Largest never-watched items:\n")
+        for it in cands {
+            let nm = if it.kind == "episode" { "${it.series_name} S${it.season}E${it.episode}" } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+            out.push("- ${nm} (${format_bytes(it.size)})\n")
+        }
+    }
+    let wrapped = stats_wrapped(events.clone(), items.clone(), now, false)
+    out.push(stats_wrapped_line(wrapped.clone()))
+    out.push("\n")
+    out.push("Recent watch history:\n")
+    let rn = if sum.recent.len() < 10u64 { sum.recent.len() } else { 10u64 }
+    for i in 0..rn {
+        let ev = sum.recent[i].clone()
+        let nm = if !ev.series_name.is_empty() && ev.media_type == "episode" { "${ev.series_name} S${ev.season}E${ev.episode}" } else { ev.title.clone() }
+        out.push("- ${stats_date_full(ev.ts)} ${nm} (${ev.watched_secs}s, ${ev.client})\n")
+    }
+    out
+}
+
+// ---------------- collections (Jellyfin BoxSets) ----------------
+
+fn stats_collection_ids(list: Vec<RecommendItem>, max_ids: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    for r in list {
+        if ids.len() >= max_ids { break }
+        let id = r.item.id.clone()
+        if id.len() == 32u64 && !ids.contains(id.clone()) { ids.push(id) }
+    }
+    ids
+}
+
+fn stats_map_ai_suggestion(items: Vec<LocalItem>, title: str, media_type: str) -> Option<LocalItem> {
+    let t = stats_lower(title.clone())
+    if t.is_empty() { return .None }
+    for it in items.clone() {
+        let names: Vec<str> = [stats_lower(it.title.clone()), stats_lower(it.base_name.clone()), stats_lower(it.series_name.clone())]
+        for nm in names {
+            if !nm.is_empty() && (nm == t || nm.contains(t.clone()) || t.contains(nm.clone())) {
+                if media_type == "tv" && it.kind != "episode" && nm == stats_lower(it.title.clone()) && !it.series_name.is_empty() { continue }
+                return .Some(it.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn stats_map_ai_suggestion_strict(items: Vec<LocalItem>, title: str, media_type: str) -> Option<LocalItem> {
+    let t = stats_lower(title.clone())
+    if t.is_empty() { return .None }
+    for it in items.clone() {
+        if media_type == "tv" {
+            if it.kind == "episode" {
+                if stats_lower(it.series_name.clone()) == t { return .Some(it.clone()) }
+            } else if stats_lower(it.title.clone()) == t {
+                return .Some(it.clone())
+            }
+        } else {
+            if it.kind == "movie" && (stats_lower(it.title.clone()) == t || stats_lower(it.base_name.clone()).contains(t.clone())) { return .Some(it.clone()) }
+            if it.kind == "episode" && stats_lower(it.series_name.clone()) == t { return .Some(it.clone()) }
+        }
+    }
+    stats_map_ai_suggestion(items, title, media_type)
+}
+
+pub fn stats_build_collections(events: Vec<WatchEvent>, items: Vec<LocalItem>, ai_cols: Vec<AiCollection>, now: u64) -> Vec<ServeCollection> {
+    stats_build_collections_full(events, items, ai_cols, [], now)
+}
+
+pub fn stats_build_collections_full(events: Vec<WatchEvent>, items: Vec<LocalItem>, ai_cols: Vec<AiCollection>, watchlist: Vec<StreamMedia>, now: u64) -> Vec<ServeCollection> {
+    let out: Vec<ServeCollection> = []
+    let recs = stats_recommendations(events.clone(), items.clone(), 10u64, 0u64, "".clone())
+    let pick_ids = stats_collection_ids(recs.clone(), 10u64)
+    if !pick_ids.is_empty() {
+        out.push(ServeCollection {
+            id: stats_hash32("collection:torlink-picks".clone()),
+            name: "Torlink Picks".clone(),
+            overview: "Personalized picks based on your watch history and library".clone(),
+            item_ids: pick_ids,
+        })
+    }
+    let rows = stats_because_rows(events.clone(), items.clone(), 2u64, 8u64)
+    for row in rows.clone() {
+        let ids = stats_collection_ids(row.items.clone(), 8u64)
+        if ids.is_empty() { continue }
+        out.push(ServeCollection {
+            id: stats_hash32("collection:${stats_lower(row.title.clone())}".clone()),
+            name: truncate(row.title.clone(), 70u64),
+            overview: row.subtitle.clone(),
+            item_ids: ids,
+        })
+    }
+    for col in ai_cols {
+        let ids: Vec<str> = []
+        for sug in col.items {
+            match stats_map_ai_suggestion_strict(items.clone(), sug.title.clone(), sug.media_type.clone()) {
+                .Some(it) => {
+                    if !ids.contains(it.id.clone()) && ids.len() < 10u64 { ids.push(it.id.clone()) }
+                }
+                .None => (),
+            }
+        }
+        if ids.is_empty() { continue }
+        let mut_name = stats_clean_field(col.name.clone())
+        if mut_name.is_empty() { mut_name = "AI Picks".clone() }
+        let exists = false
+        for c in out.clone() { if stats_lower(c.name.clone()) == stats_lower(mut_name.clone()) { exists = true; break } }
+        let name = if exists { "${mut_name} (AI)".clone() } else { mut_name.clone() }
+        out.push(ServeCollection {
+            id: stats_hash32("collection:${stats_lower(name.clone())}".clone()),
+            name: truncate(name, 70u64),
+            overview: "AI mood collection from Torlink".clone(),
+            item_ids: ids,
+        })
+        if out.len() >= 16u64 { break }
+    }
+    let _ = now
+    if !watchlist.is_empty() {
+        let wids: Vec<str> = []
+        for media in watchlist.clone() {
+            let title = if !media.title.is_empty() { media.title.clone() } else { media.name.clone() }
+            if title.is_empty() { continue }
+            let mt = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+            match stats_map_ai_suggestion_strict(items.clone(), title.clone(), mt) {
+                .Some(it) => {
+                    if !wids.contains(it.id.clone()) && wids.len() < 16u64 { wids.push(it.id.clone()) }
+                }
+                .None => (),
+            }
+        }
+        if !wids.is_empty() {
+            out.push(ServeCollection {
+                id: stats_hash32("collection:my-watchlist".clone()),
+                name: "My Watchlist".clone(),
+                overview: "Torlink Stream watchlist titles available in your Local Library".clone(),
+                item_ids: wids,
+            })
+        }
+    }
+    let cands = stats_cleanup_candidates(events.clone(), items.clone(), 10u64)
+    if !cands.is_empty() {
+        let ids: Vec<str> = []
+        for it in cands {
+            if ids.len() >= 10u64 { break }
+            ids.push(it.id.clone())
+        }
+        out.push(ServeCollection {
+            id: stats_hash32("collection:leaving-soon".clone()),
+            name: "Leaving Soon".clone(),
+            overview: "Never-watched suggestions for storage review — nothing is deleted automatically".clone(),
+            item_ids: ids,
+        })
+    }
+    let fav_ids: Vec<str> = []
+    for it in items.clone() {
+        if it.favorite && fav_ids.len() < 20u64 { fav_ids.push(it.id.clone()) }
+    }
+    if !fav_ids.is_empty() {
+        out.push(ServeCollection {
+            id: stats_hash32("collection:my-favorites".clone()),
+            name: "My Favorites".clone(),
+            overview: "Favorites from your Torlink Local Library".clone(),
+            item_ids: fav_ids,
+        })
+    }
+    out
+}
+
+pub fn stats_collections_text(list: Vec<ServeCollection>) -> str {
+    let out = ""
+    for c in list {
+        if c.item_ids.is_empty() { continue }
+        let ids = ""
+        for i in 0..c.item_ids.len() {
+            if i > 0u64 { ids.push("|") }
+            ids.push(c.item_ids[i].clone())
+        }
+        let name = stats_clean_field(c.name.clone()).replace("|", " ")
+        let ov = stats_clean_field(c.overview.clone()).replace("|", " ")
+        out.push("${c.id}\t${name}\t${ov}\t${ids}\n")
+    }
+    out
+}
+
+pub fn stats_write_collections(events: Vec<WatchEvent>, items: Vec<LocalItem>, ai_cols: Vec<AiCollection>, watchlist: Vec<StreamMedia>, now: u64) -> (u64, bool) needs { std.sys.Env, std.sys.Fs } {
+    let list = stats_build_collections_full(events, items, ai_cols, watchlist, now)
+    let text = stats_collections_text(list.clone())
+    let path = stats_collections_path()
+    match stats_read_text(path.clone()) {
+        .Some(old) => { if old == text { return (list.len(), false) } }
+        .None => (),
+    }
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return (list.len(), false),
+    }
+    match (try std.sys.write_text(path, text)) {
+        .Ok(_) => (list.len(), true),
+        .Err(_) => (list.len(), false),
+    }
+}
+
+pub fn stats_refresh_collections(now: u64) -> (u64, bool) needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let items = load_local_library()
+    let events = watch_history_load()
+    let cols = ai_load_collections()
+    let watchlist = load_stream_data().watchlist
+    stats_write_collections(events, items, cols, watchlist, now)
+}
+
+// ---------------- tests ----------------
+
+test "watch history line round-trip and stats summary" {
+    let ev = WatchEvent {
+        ts: 1767225600u64,
+        event: "stop".clone(),
+        item_id: "0123456789abcdef0123456789abcdef".clone(),
+        tmdb_id: "123".clone(),
+        media_type: "movie".clone(),
+        title: "The Northman".clone(),
+        user: "me".clone(),
+        client: "Torlink".clone(),
+        watched_secs: 3600u64,
+        duration_secs: 4200u64,
+        completion: 1u64,
+        genres: "Action|Drama".clone(),
+    }
+    let line = watch_event_line(ev.clone())
+    let parsed = watch_history_parse(line)
+    assert parsed.len() == 1u64
+    assert parsed[0u64].title == "The Northman" && parsed[0u64].watched_secs == 3600u64
+    let item = LocalItem {
+        id: "0123456789abcdef0123456789abcdef".clone(),
+        kind: "movie".clone(),
+        title: "The Northman".clone(),
+        genres: "Action|Drama".clone(),
+        people: "p1|Alexander Skarsgard|Amleth|Actor|1^".clone(),
+        runtime_ticks: 4200u64 * 10_000_000u64,
+        size: 6_000_000_000u64,
+    }
+    let sum = stats_summarize([ev.clone()], [item.clone()], 1767225600u64, 0u64)
+    assert sum.total_secs == 3600u64 && sum.completed == 1u64 && sum.completion_pct == 100u64
+    assert sum.top_genres.len() == 2u64 && sum.top_genres[0u64].name == "Action"
+    assert sum.top_people.len() == 1u64 && sum.top_people[0u64].name == "Alexander Skarsgard"
+    assert stats_date_full(1767225600u64) == "2026-01-01"
+    assert stats_wrapped([ev.clone()], [item.clone()], 1767225600u64, false).total_secs == 3600u64
+    let item2 = LocalItem {
+        id: "fedcba9876543210fedcba9876543210".clone(),
+        kind: "movie".clone(),
+        title: "The Lighthouse".clone(),
+        genres: "Drama|Thriller".clone(),
+        runtime_ticks: 5400u64 * 10_000_000u64,
+        size: 3_000_000_000u64,
+    }
+    let recs = stats_recommendations([ev.clone()], [item.clone(), item2.clone()], 5u64, 0u64, "".clone())
+    assert recs.len() == 1u64 && recs[0u64].item.title == "The Lighthouse"
+    let clean = stats_cleanup_candidates([ev.clone()], [item.clone(), item2.clone()], 5u64)
+    assert clean.len() == 1u64 && clean[0u64].title == "The Lighthouse"
+    assert stats_duration_text(3660u64) == "1h 1m"
+}
+
+test "watch history import CSV and JSON" {
+    let csv = "Date,ItemName,ItemType,SeriesName,SeasonNumber,EpisodeNumber,UserName,ClientName,PlayDuration\n2026-01-02 10:00:00,The Northman,Movie,,0,0,alice,Streamyfin,4200\n2026-01-03T11:30:00Z,Severance,Episode,Severance,1,2,alice,Streamyfin,2700\n"
+    let rows = watch_history_import_parse(csv, "".clone())
+    assert rows.len() == 2u64
+    assert rows[0u64].title == "The Northman" && rows[0u64].watched_secs == 4200u64
+    assert rows[1u64].series_name == "Severance" && rows[1u64].season == 1u64 && rows[1u64].episode == 2u64
+    let json = "[{\"date\":\"2026-01-04T12:00:00Z\",\"itemName\":\"Dune\",\"itemType\":\"Movie\",\"user\":\"bob\",\"playDuration\":5000,\"genres\":\"Sci-Fi\"}]"
+    let rows2 = watch_history_import_parse(json, "".clone())
+    assert rows2.len() == 1u64 && rows2[0u64].title == "Dune" && rows2[0u64].user == "bob"
+    assert stats_parse_timestamp("2026-01-02 10:00:00".clone()) == 1767348000u64
+    assert stats_extract_runtime("under 90 minutes".clone()) == 90u64
+    assert stats_extract_runtime("under 2 hours".clone()) == 120u64
+}

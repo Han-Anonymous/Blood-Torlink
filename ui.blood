@@ -182,6 +182,7 @@ fn nav_icon(nav: u64) -> str {
         CAT_DOWNLOADS => "arrow.down.circle".clone(),
         CAT_SEEDING => "arrow.up.to.line".clone(),
         CAT_SETTINGS => "gearshape".clone(),
+        CAT_STATS => "chart.bar.fill".clone(),
         _ => "tray".clone(),
     }
 }
@@ -196,6 +197,7 @@ fn nav_color(nav: u64) -> ui.Color {
         CAT_DOWNLOADS => ui.Color.srgb(56u8, 189u8, 248u8, 1.0),
         CAT_SEEDING => ui.Color.srgb(74u8, 222u8, 128u8, 1.0),
         CAT_SETTINGS => ui.Color.srgb(165u8, 180u8, 252u8, 1.0),
+        CAT_STATS => ui.Color.srgb(95u8, 208u8, 197u8, 1.0),
         _ => c_accent(),
     }
 }
@@ -612,6 +614,7 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
         }
         v.space()
         v.rect("divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+        nav_item(mut v, "nav_stats", "Stats", CAT_STATS, s.screen == CAT_STATS, 0u64, false)
         ai_sidebar_item(s, mut v)
         nav_item(mut v, "nav_settings", "Settings", CAT_SETTINGS, s.screen == CAT_SETTINGS, 0u64, s.update_available)
         let eng_c = if s.engine_ready { c_good() } else { c_warn() }
@@ -1867,6 +1870,7 @@ fn draw_ai_overlay(s: AppState, mut v: ui.View<Msg>) {
                     } else {
                         icon_pill(mut v, "ai_ov_off", "exclamationmark.triangle.fill", "Setup needed", c_warn(), 9.5)
                     }
+                    action_button(mut v, "ai_ov_new", "arrow.clockwise", "New chat", .Hug, 30.0, 3u64, .AiChatClear)
                     action_button(mut v, "ai_ov_settings", "gearshape", "AI settings", .Hug, 30.0, 1u64, .OpenAiSettings)
                     action_button(mut v, "ai_ov_close", "xmark", "Close", .Hug, 30.0, 3u64, .AiOverlayClose)
                 }
@@ -1948,7 +1952,39 @@ fn draw_ai_overlay(s: AppState, mut v: ui.View<Msg>) {
                     pad: ui.Insets.xy(12.0, 10.0),
                 })
                 v.col("ai_ov_answer_box", ui.Box { h: .Hug, gap: 6.0, style: ans_st }) { mut v =>
-                    if s.ai_busy {
+                    if s.ai_chat.len() > 0u64 {
+                        v.scroll("ai_ov_chat_scroll", ui.Box { h: .Fixed { pt: 220.0 }, gap: 6.0 }) { mut v =>
+                            let cn = s.ai_chat.len()
+                            let start = if cn > 14u64 { cn - 14u64 } else { 0u64 }
+                            for i in start..cn {
+                                let turn = s.ai_chat[i].clone()
+                                let is_user = turn.role == "user"
+                                let bubble_bg = if is_user { c_card() } else { ui.Color.over_srgb(c_card(), c_accent2(), 0.12) }
+                                let bubble_border = if is_user { c_border() } else { c_accent2().scale_alpha(0.38) }
+                                let bubble_st = v.style(ui.Style {
+                                    bg: .Some(bubble_bg),
+                                    border_w: 1.0,
+                                    border: .Some(bubble_border),
+                                    radius: 9.0,
+                                    pad: ui.Insets.xy(10.0, 7.0),
+                                    animate: true,
+                                })
+                                v.col("ai_turn_${i}", ui.Box { h: .Hug, gap: 2.0, style: bubble_st }) { mut v =>
+                                    let who = if is_user { "You".clone() } else { "Torlink AI".clone() }
+                                    v.text("who", who, ts(mut v, 9.5, ui.FACE_SEMIBOLD, if is_user { c_muted() } else { c_accent2() }))
+                                    v.text("body", turn.text.clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_text()))
+                                }
+                            }
+                            if s.ai_busy {
+                                v.row("ai_ov_chat_busy", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                    ui.kit.spinner(mut v, "ai_ov_chat_spin", 15.0, c_warn())
+                                    let busy_raw = if s.ai_status.is_empty() { "Thinking...".clone() } else { s.ai_status.clone() }
+                                    v.text("t", truncate(busy_raw.clone(), 80u64), ts(mut v, 11.0, ui.FACE_MEDIUM, c_warn()))
+                                }
+                            }
+                            v.spacer("ai_ov_chat_bottom", .Fill, .Fixed { pt: 4.0 })
+                        }
+                    } else if s.ai_busy {
                         v.row("ai_ov_ans_busy", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                             ui.kit.spinner(mut v, "ai_ov_ans_spin", 16.0, c_warn())
                             let busy_t = if s.ai_status.is_empty() { "Working...".clone() } else { s.ai_status.clone() }
@@ -1968,7 +2004,7 @@ fn draw_ai_overlay(s: AppState, mut v: ui.View<Msg>) {
                         let sc = if s.ai_status_ok { c_good() } else { c_bad() }
                         v.text("ai_ov_ans_status", s.ai_status.clone(), ts(mut v, 12.0, ui.FACE_MEDIUM, sc))
                     } else {
-                        v.text("ai_ov_ans_hint", "Ask a question or run a quick AI tool above. Answers use your local library, progress, gaps, downloads and history as context.".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
+                        v.text("ai_ov_ans_hint", "Ask a question or run a quick AI tool above. Watch stats, Wrapped recaps and recommendation questions answer locally using your watch-history log; other questions use your AI subscription with library/download/context.".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
                     }
                 }
                 let foot = if prov_ok { "Also available via the Quick palette (Ctrl+K, type ai <question>) and torlink-cli ai / MCP. Esc closes this panel.".clone() } else { "Esc closes this panel.".clone() }
@@ -2573,6 +2609,8 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
                         draw_seeding(s, mut v)
                     } else if s.screen == CAT_STREAM {
                         draw_stream_app(s, mut v)
+                    } else if s.screen == CAT_STATS {
+                        draw_stats_screen(s, mut v)
                     } else {
                         draw_settings(s, mut v)
                     }

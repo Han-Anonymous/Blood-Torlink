@@ -903,7 +903,7 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
     let tone = if it.kind == "episode" { ui.Color.srgb(96u8, 165u8, 250u8, 1.0) } else { ui.Color.srgb(52u8, 211u8, 153u8, 1.0) }
     let vp = v.vp()
     let menu_w = 286.0
-    let est_h = 268.0
+    let est_h = 366.0
     let max_x = if vp.w - menu_w - 10.0 > 10.0 { vp.w - menu_w - 10.0 } else { 10.0 }
     let max_y = if vp.h - est_h - 10.0 > 10.0 { vp.h - est_h - 10.0 } else { 10.0 }
     let mx = s.local_ctx_x.clamp(10.0, max_x)
@@ -949,6 +949,10 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
                     ctx_item(mut v, "lctx_ext", "arrow.up.right.square", c_good(), "Open in external video player", "Default app".clone(), .LocalOpenExternal(it.clone()))
                     ctx_item(mut v, "lctx_folder", "folder", c_warn(), "Open containing folder", "".clone(), .LocalOpenFolder(it.clone()))
                     ctx_item(mut v, "lctx_copy", "doc.on.doc", c_accent2(), "Copy file path", "".clone(), .LocalCopyPath(it.clone()))
+                    let played_lbl = if it.played { "Mark as unwatched".clone() } else { "Mark as watched".clone() }
+                    ctx_item(mut v, "lctx_played", "checkmark.circle", c_good(), played_lbl, "Shared with Streamyfin".clone(), .LocalTogglePlayed(it.clone()))
+                    let fav_lbl = if it.favorite { "Remove from favorites".clone() } else { "Add to favorites".clone() }
+                    ctx_item(mut v, "lctx_fav", "star.fill", c_warn(), fav_lbl, "Shared with Streamyfin".clone(), .LocalToggleFavorite(it.clone()))
                 }
             }
         }
@@ -981,7 +985,7 @@ fn local_grid(s: AppState, items: Vec<LocalItem>, prefix: str, mut v: ui.View<Ms
 
 fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
-    let filtered = local_filter_items(s.local_items.clone(), s.local_filter.clone())
+    let filtered = local_apply_chip(s.local_items.clone(), s.local_filter.clone(), s.local_chip, s.local_shuffle)
     let sub = if s.local_items.len() == 0u64 {
         "No local media scanned yet - downloads and organized library files appear here".clone()
     } else {
@@ -1021,6 +1025,55 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
                 ui.kit.spinner(mut v, "ll_sub_spin", 14.0, c_accent2())
             }
         }
+        v.row("ll_chips", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(20.0, 3.0) }) { mut v =>
+            let chip_names = ["All".clone(), "Unwatched".clone(), "In progress".clone(), "Watched".clone(), "Random".clone()]
+            for ci in 0..5u64 {
+                let active = s.local_chip == ci
+                let chip_bg = if active { ui.Color.over_srgb(c_card(), c_accent2(), 0.18) } else { c_card() }
+                let chip_border = if active { c_accent2().scale_alpha(0.55) } else { c_border() }
+                let chip_st = v.style(ui.Style {
+                    bg: .Some(chip_bg),
+                    hover_bg: .Some(c_card_hover()),
+                    border_w: 1.0,
+                    border: .Some(chip_border),
+                    radius: 9.0,
+                    pad: ui.Insets.xy(10.0, 5.0),
+                    animate: true,
+                })
+                v.row("ll_chip_${ci}", ui.Box { h: .Hug, align: .Center, style: chip_st }) { mut v =>
+                    v.on_click(Msg.LocalChip(ci))
+                    v.text("t", chip_names[ci].clone(), ts(mut v, 11.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if active { c_accent2() } else { c_muted() }))
+                }
+            }
+            action_button(mut v, "ll_tonight", "sparkles", "Tonight (under 120m)", .Hug, 30.0, 1u64, .LocalTonight)
+            action_button(mut v, "ll_surprise", "arrow.clockwise", "Surprise me", .Hug, 30.0, 1u64, .LocalSurprise)
+            if s.local_chip == 1u64 { icon_pill(mut v, "ll_chip_hint", "info.circle", "Never started".clone(), c_warn(), 9.0) }
+        }
+        if !s.local_tonight.item.id.is_empty() {
+            let tpi = s.local_tonight.item.clone()
+            let tpname = if tpi.kind == "episode" { "${tpi.series_name} S${tpi.season}E${tpi.episode}" } else if !tpi.title.is_empty() { tpi.title.clone() } else { tpi.base_name.clone() }
+            let tpst = v.style(ui.Style {
+                bg: .Some(ui.Color.over_srgb(c_card(), c_accent2(), 0.10)),
+                border_w: 1.0,
+                border: .Some(c_accent2().scale_alpha(0.4)),
+                radius: 11.0,
+                pad: ui.Insets.xy(12.0, 8.0),
+                animate: true,
+            })
+            v.row("ll_tonight_pick", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
+                v.col("ll_tonight_card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: tpst }) { mut v =>
+                    v.row("ll_tp_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                        stream_poster_box(s, tpi.poster.clone(), 40.0, 60.0, 5.0, "ll_tp_img", mut v)
+                        v.col("ll_tp_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("ll_tp_t", truncate(tpname.clone(), 54u64), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                            let rsub = "${s.local_tonight.reason} · ${local_item_subtitle(tpi.clone())}"
+                            v.text("ll_tp_r", truncate(rsub.clone(), 76u64), ts(mut v, 10.5, ui.FACE_MEDIUM, c_accent2()))
+                        }
+                        action_button(mut v, "ll_tp_play", "play.circle", "Play", .Hug, 32.0, 0u64, .LocalPlayTonight)
+                    }
+                }
+            }
+        }
         if !s.local_pending_id.is_empty() {
             v.row("ll_remux_row", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
                 ui.kit.spinner(mut v, "ll_remux_spin", 15.0, c_warn())
@@ -1044,6 +1097,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
         }
         v.scroll("ll_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
             draw_ai_picks(s, mut v)
+            draw_local_recs(s, mut v)
             if s.local_items.len() > 0u64 {
                 let dups = local_find_duplicates(s.local_items.clone())
                 let gaps = local_series_gaps(s.local_items.clone())

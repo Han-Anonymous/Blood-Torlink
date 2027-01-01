@@ -59,13 +59,21 @@ fn ai_mcp_tools_json() -> str {
     out.push("{\"name\":\"ai_collections\",\"description\":\"Read AI-generated mood collections from the latest daily picks.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":true}},")
     out.push("{\"name\":\"ai_triage_downloads\",\"description\":\"Classify active downloads, tag them, suggest low-priority pauses and watch order.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}},")
     out.push("{\"name\":\"ai_apply_triage\",\"description\":\"Pause low-priority downloads from the AI triage plan. Requires confirm=true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"confirm\":{\"type\":\"boolean\"}},\"required\":[\"confirm\"]},\"annotations\":{\"readOnlyHint\":false}},")
-    out.push("{\"name\":\"ai_daily_digest\",\"description\":\"Generate the AI daily digest (new picks, completed downloads, missing subtitles, storage warnings).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}}")
+    out.push("{\"name\":\"ai_daily_digest\",\"description\":\"Generate the AI daily digest (new picks, completed downloads, missing subtitles, storage warnings).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"watch_stats\",\"description\":\"Watch-time analytics: total/week/month/year time, sessions, completion, streaks, top genres/actors/titles, Wrapped recaps and recent events.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"range\":{\"type\":\"string\",\"enum\":[\"all\",\"year\",\"month\",\"week\",\"today\"]}}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"watch_history\",\"description\":\"Read recent watch-history events (title, episode, user, client, device, watched seconds).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":500}}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"watch_recommend\",\"description\":\"Recommend unwatched Local Library items using watch history, shared genres/cast, optional runtime limit and genre filter.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"runtimeMax\":{\"type\":\"integer\",\"minimum\":1},\"genre\":{\"type\":\"string\"}}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"watch_tonight\",\"description\":\"Runtime-aware 'What should I watch tonight?' pick (default under 120 minutes).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"runtimeMax\":{\"type\":\"integer\",\"minimum\":1}}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"library_search\",\"description\":\"Search the Local Library by title, genre, overview and cast/crew with relevance ranking.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50}},\"required\":[\"query\"]},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"watch_history_import\",\"description\":\"Import watch history from a Jellyfin Playback Reporting, Jellystat or Streamystats export (JSON/CSV/TSV file).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]},\"annotations\":{\"readOnlyHint\":false}},")
+    out.push("{\"name\":\"stats_wrapped\",\"description\":\"Get the Wrapped recap for the current year or month.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"month\":{\"type\":\"boolean\"}}},\"annotations\":{\"readOnlyHint\":true}},")
+    out.push("{\"name\":\"serve_collections_refresh\",\"description\":\"Regenerate Jellyfin/Streamyfin BoxSet collections from AI mood collections, recommendations, history and cleanup suggestions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}},\"annotations\":{\"readOnlyHint\":false}}")
     out.push("]}")
     out
 }
 
 fn ai_mcp_resources_json() -> str {
-    "{\"resources\":[{\"uri\":\"torlink://status\",\"name\":\"Torlink status\",\"description\":\"App, library, downloads and server status\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://library\",\"name\":\"Local Library\",\"description\":\"Scanned local movies and episodes\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://downloads\",\"name\":\"Downloads\",\"description\":\"Active downloads and history\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://settings\",\"name\":\"Settings\",\"description\":\"Redacted Torlink configuration\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-suggestions\",\"name\":\"AI suggestions\",\"description\":\"Latest AI daily movie/TV picks\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-collections\",\"name\":\"AI mood collections\",\"description\":\"AI-generated mood collections\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-triage\",\"name\":\"AI download triage\",\"description\":\"Latest AI download triage plan\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-digest\",\"name\":\"AI daily digest\",\"description\":\"Latest AI daily digest text\",\"mimeType\":\"text/plain\"}]}".clone()
+    "{\"resources\":[{\"uri\":\"torlink://status\",\"name\":\"Torlink status\",\"description\":\"App, library, downloads and server status\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://library\",\"name\":\"Local Library\",\"description\":\"Scanned local movies and episodes\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://downloads\",\"name\":\"Downloads\",\"description\":\"Active downloads and history\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://settings\",\"name\":\"Settings\",\"description\":\"Redacted Torlink configuration\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-suggestions\",\"name\":\"AI suggestions\",\"description\":\"Latest AI daily movie/TV picks\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-collections\",\"name\":\"AI mood collections\",\"description\":\"AI-generated mood collections\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-triage\",\"name\":\"AI download triage\",\"description\":\"Latest AI download triage plan\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://ai-digest\",\"name\":\"AI daily digest\",\"description\":\"Latest AI daily digest text\",\"mimeType\":\"text/plain\"},{\"uri\":\"torlink://watch-stats\",\"name\":\"Watch stats\",\"description\":\"Watch-time analytics summary and recent events\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://watch-history\",\"name\":\"Watch history\",\"description\":\"Watch event log entries\",\"mimeType\":\"application/json\"},{\"uri\":\"torlink://serve-collections\",\"name\":\"Streamyfin collections\",\"description\":\"Generated Jellyfin BoxSet collections\",\"mimeType\":\"application/json\"}]}".clone()
 }
 
 fn ai_tool_invoke(name: str, args: std.json.Cursor) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, AiSys, http.Client, std.tasks.Tasks } {
@@ -193,10 +201,44 @@ fn ai_tool_invoke(name: str, args: std.json.Cursor) -> Result<str, str> needs { 
     if name == "ai_daily_digest" {
         return ai_task_digest()
     }
+    if name == "watch_stats" {
+        let range = ai_arg_str(args, "range", "all".clone())
+        return ai_core_watch_stats(range)
+    }
+    if name == "watch_history" {
+        let lim = ai_arg_u64(args, "limit", 50u64)
+        return ai_core_watch_history(lim)
+    }
+    if name == "watch_recommend" {
+        let lim = ai_arg_u64(args, "limit", 8u64)
+        let runtime = ai_arg_u64(args, "runtimeMax", 0u64)
+        let genre = ai_arg_str(args, "genre", "".clone())
+        return ai_core_watch_recommend(runtime, genre, lim)
+    }
+    if name == "watch_tonight" {
+        let runtime = ai_arg_u64(args, "runtimeMax", 120u64)
+        return ai_core_stats_tonight(runtime)
+    }
+    if name == "library_search" {
+        let q = ai_arg_str(args, "query", "".clone())
+        let lim = ai_arg_u64(args, "limit", 12u64)
+        return ai_core_library_search(q, lim)
+    }
+    if name == "watch_history_import" {
+        let path = ai_arg_str(args, "path", "".clone())
+        return ai_core_watch_import(path)
+    }
+    if name == "stats_wrapped" {
+        let month = ai_arg_bool(args, "month", false)
+        return ai_core_wrapped(month)
+    }
+    if name == "serve_collections_refresh" {
+        return ai_core_collections_refresh()
+    }
     .Err("Unknown tool: ${name}")
 }
 
-fn ai_mcp_read_resource(uri: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys, CliSys, AiSys } {
+fn ai_mcp_read_resource(uri: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, ServeSys, SecretSys, CliSys, AiSys } {
     if uri == "torlink://status" { return ai_core_status() }
     if uri == "torlink://library" { return ai_core_library_list("".clone(), "".clone(), 100u64) }
     if uri == "torlink://downloads" { return ai_core_downloads_list() }
@@ -207,6 +249,26 @@ fn ai_mcp_read_resource(uri: str) -> Result<str, str> needs { std.sys.Env, std.s
     if uri == "torlink://ai-digest" {
         let text = match serve_read_text(ai_digest_path()) { .Some(t) => t, .None => "".clone() }
         return .Ok(text)
+    }
+    if uri == "torlink://watch-stats" { return ai_core_watch_stats("all".clone()) }
+    if uri == "torlink://watch-history" { return ai_core_watch_history(100u64) }
+    if uri == "torlink://serve-collections" {
+        let items = load_local_library()
+        let evs = watch_history_load()
+        let cols = stats_build_collections(evs, items, ai_load_collections(), 0u64)
+        let out = "{\"ok\":true,\"count\":${cols.len()},\"collections\":[".clone()
+        for i in 0..cols.len() {
+            if i > 0u64 { out.push(",") }
+            let c = cols[i].clone()
+            out.push("{\"id\":${jstr(c.id.clone())},\"name\":${jstr(c.name.clone())},\"overview\":${jstr(c.overview.clone())},\"itemIds\":[")
+            for k in 0..c.item_ids.len() {
+                if k > 0u64 { out.push(",") }
+                out.push(jstr(c.item_ids[k].clone()))
+            }
+            out.push("]}")
+        }
+        out.push("]}")
+        return .Ok(out)
     }
     .Err("Unknown resource: ${uri}")
 }

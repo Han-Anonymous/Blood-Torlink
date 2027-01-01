@@ -1,0 +1,439 @@
+/// Native Stats & Insights screen, Wrapped recap, live session controls,
+/// cleanup/storage insights, watch-history import and local Library rows.
+namespace torlink
+
+fn stats_ui_card(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_card()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 10.0),
+        animate: true,
+    })
+}
+
+fn stats_ui_section(mut v: ui.View<Msg>, key: str, symbol: str, title: str, sub: str) {
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.system_symbol("ic", symbol, 15.0, 12.0, 1u8, ui.IconTint.Color { color: c_accent2() })
+        v.text("t", title, ts(mut v, 14.0, ui.FACE_SEMIBOLD, c_text()))
+        if !sub.is_empty() {
+            v.text("s", sub, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+fn stats_ui_tile(mut v: ui.View<Msg>, key: str, label: str, value: str, sub: str, tone: ui.Color) {
+    let card = stats_ui_card(mut v)
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: 92.0 }, gap: 4.0, style: card }) { mut v =>
+        v.row("head", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(tone), corners: .Circle }) })
+            v.text("lbl", label, ts(mut v, 10.0, ui.FACE_SEMIBOLD, c_muted()))
+        }
+        v.text("val", truncate(value, 24u64), ts(mut v, 22.0, ui.FACE_BOLD, c_text()))
+        v.text("sub", truncate(sub, 40u64), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+    }
+}
+
+fn stats_ui_bars(mut v: ui.View<Msg>, key: str, list: Vec<StatsBucket>, tone: ui.Color) {
+    if list.len() == 0u64 {
+        v.text("${key}_empty", "No data yet - watch something in Torlink or Streamyfin to populate this.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        return
+    }
+    let n = if list.len() < 6u64 { list.len() } else { 6u64 }
+    let max_secs = if list[0u64].secs > 0u64 { list[0u64].secs } else { 1u64 }
+    for i in 0..n {
+        let b = list[i].clone()
+        let frac = b.secs.to_f32() / max_secs.to_f32()
+        let f = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+        v.row("${key}_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.col("name_col", ui.Box { w: .Fixed { pt: 140.0 }, h: .Hug, gap: 0.0 }) { mut v =>
+                v.text("name", truncate(b.name, 22u64), ts(mut v, 11.0, ui.FACE_MEDIUM, c_text()))
+            }
+            ui.kit.progress_bar(mut v, "${key}_bar_${i}", f, 180.0, .Dark)
+            v.text("val", stats_duration_text(b.secs), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+            v.space()
+            if i == 0u64 {
+                icon_pill(mut v, "${key}_top", "star.fill", "Top", tone, 9.0)
+            }
+        }
+    }
+}
+
+fn stats_ui_range_chip(mut v: ui.View<Msg>, key: str, label: str, range: u64, active: bool) {
+    let st = if active {
+        v.style(ui.Style {
+            bg: .Some(c_accent().scale_alpha(0.20)),
+            hover_bg: .Some(c_accent().scale_alpha(0.28)),
+            border_w: 1.0,
+            border: .Some(c_accent().scale_alpha(0.55)),
+            radius: 8.0,
+            pad: ui.Insets.xy(10.0, 5.0),
+            animate: true,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(c_card()),
+            hover_bg: .Some(c_card_hover()),
+            border_w: 1.0,
+            border: .Some(c_border()),
+            radius: 8.0,
+            pad: ui.Insets.xy(10.0, 5.0),
+            animate: true,
+        })
+    }
+    v.row(key, ui.Box { h: .Hug, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.StatsRange(range))
+        v.text("t", label, ts(mut v, 11.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if active { c_accent2() } else { c_muted() }))
+    }
+}
+
+fn stats_ui_history_row(mut v: ui.View<Msg>, ev: WatchEvent, i: u64) {
+    let is_ep = ev.media_type == "episode"
+    let name = if is_ep && !ev.series_name.is_empty() { "${ev.series_name} S${ev.season}E${ev.episode}" } else if !ev.title.is_empty() { ev.title.clone() } else { ev.series_name.clone() }
+    let detail = if ev.watched_secs > 0u64 {
+        "${stats_duration_text(ev.watched_secs)} watched · ${ev.client}"
+    } else {
+        "${ev.event} · ${ev.client}"
+    }
+    let tone = if is_ep { c_blue() } else { c_good() }
+    v.row("st_hist_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        v.text("when", "${stats_date_short(ev.ts)} ${stats_time_short(ev.ts)}", ts(mut v, 10.0, ui.FACE_MEDIUM, c_faint()))
+        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(tone), corners: .Circle }) })
+        v.text("name", truncate(name, 48u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+        v.space()
+        v.text("detail", truncate(detail, 42u64), ts(mut v, 10.0, ui.FACE_REGULAR, c_muted()))
+    }
+}
+
+fn stats_ui_chart(mut v: ui.View<Msg>, daily: Vec<StatsBucket>) {
+    let max_secs = 0u64
+    for b in daily.clone() {
+        if b.secs > max_secs { max_secs = b.secs }
+    }
+    let card = stats_ui_card(mut v)
+    v.col("st_chart", ui.Box { h: .Hug, gap: 8.0, style: card }) { mut v =>
+        stats_ui_section(mut v, "st_chart_head", "chart.bar.fill", "Watch time - last 14 days".clone(), "Daily watch time across Torlink and Streamyfin".clone())
+        v.row("st_chart_bars", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+            let dn = daily.len()
+            for i in 0..dn {
+                let b = daily[i].clone()
+                let frac = if max_secs > 0u64 { b.secs.to_f32() / max_secs.to_f32() } else { 0.0 }
+                let f = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+                let bh = 4.0 + f * 78.0
+                let is_today = i + 1u64 == dn
+                let bar_color = if is_today { c_accent2() } else { c_accent().scale_alpha(0.65) }
+                v.col("st_day_${i}", ui.Box { w: .Fixed { pt: 36.0 }, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    v.col("st_barwrap_${i}", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 84.0 }, justify: .End, align: .Center }) { mut v =>
+                        v.rect("st_bar_${i}", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: bh }, style: v.style(ui.Style { bg: .Some(bar_color), radius: 4.0 }) })
+                    }
+                    v.text("st_day_lbl_${i}", truncate(b.name, 5u64), ts(mut v, 8.0, ui.FACE_REGULAR, if is_today { c_accent2() } else { c_faint() }))
+                }
+            }
+        }
+        if max_secs == 0u64 {
+            v.text("st_chart_empty", "No watch time in the last 14 days yet.".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+fn stats_ui_wrapped(mut v: ui.View<Msg>, wy: WrappedStats, wm: WrappedStats) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(c_card(), c_warn(), 0.08)),
+        border_w: 1.0,
+        border: .Some(c_warn().scale_alpha(0.35)),
+        radius: 12.0,
+        pad: ui.Insets.xy(12.0, 10.0),
+        animate: true,
+    })
+    v.col("st_wrapped", ui.Box { h: .Hug, gap: 8.0, style: st }) { mut v =>
+        stats_ui_section(mut v, "st_wrapped_head", "sparkles", "${wy.period_label}  ·  Wrapped recap".clone(), wm.period_label.clone())
+        if wy.total_secs == 0u64 && wy.sessions == 0u64 {
+            v.text("st_wrapped_empty", "Your Wrapped recap will appear after you watch something. Streamyfin and Local Theater playback are tracked automatically.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+        } else {
+            v.row("st_wrapped_stats", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                icon_pill(mut v, "w_time", "clock.arrow.circlepath", stats_wrapped_time_text(wy.total_secs).clone(), c_warn(), 10.0)
+                icon_pill(mut v, "w_titles", "video.fill", "${wy.titles} titles".clone(), c_accent2(), 10.0)
+                icon_pill(mut v, "w_done", "checkmark.circle.fill", "${wy.completed} completed".clone(), c_good(), 10.0)
+                if wy.longest_streak > 1u64 { icon_pill(mut v, "w_streak", "bolt.fill", "${wy.longest_streak} day streak".clone(), c_cyan(), 10.0) }
+            }
+            if !wy.top_genre.is_empty() || !wy.top_person.is_empty() || !wy.top_title.is_empty() {
+                let line = "Top genre: ${wy.top_genre}   ·   Top person: ${wy.top_person}   ·   Most watched: ${wy.top_title}".clone()
+                v.text("st_wrapped_top", truncate(line, 110u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+            }
+            v.text("st_wrapped_month", truncate(stats_wrapped_line(wm.clone()), 120u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+        }
+    }
+}
+
+fn stats_ui_live_sessions(s: AppState, mut v: ui.View<Msg>) {
+    let card = stats_ui_card(mut v)
+    let active_n = 0u64
+    for c in s.serve_status.clients.clone() {
+        if c.active || c.playing { active_n += 1u64 }
+    }
+    v.col("st_live", ui.Box { h: .Hug, gap: 8.0, style: card }) { mut v =>
+        stats_ui_section(mut v, "st_live_head", "play.circle", "Live sessions".clone(), if s.serve_status.running { "${active_n} active client(s) - control Streamyfin remotely".clone() } else { "Background server is not running".clone() })
+        let shown = 0u64
+        let clients = s.serve_status.clients.clone()
+        for i in 0..clients.len() {
+            if shown >= 6u64 { break }
+            let c = clients[i].clone()
+            if !c.active && !c.playing && shown >= 2u64 { continue }
+            shown += 1u64
+            let key = if !c.device_id.is_empty() { c.device_id.clone() } else if !c.user.is_empty() { c.user.clone() } else { c.device.clone() }
+            let who = if !c.client.is_empty() { c.client.clone() } else if !c.device.is_empty() { c.device.clone() } else { "Streamyfin".clone() }
+            let status_raw = if c.playing {
+                if c.paused { "Paused: ${truncate(c.item.clone(), 38u64)}" } else { "Playing: ${truncate(c.item.clone(), 38u64)}" }
+            } else if c.active { "Online · ${c.device}" } else { "Known client · ${c.device}" }
+            let status_txt = status_raw.clone()
+            let tone = if c.playing && !c.paused { c_good() } else if c.playing { c_warn() } else { c_faint() }
+            v.row("st_sess_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: v.style(ui.Style { bg: .Some(tone), corners: .Circle }) })
+                v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                    v.text("who", truncate("${who} · ${c.user} (${c.ip})", 64u64), ts(mut v, 11.0, ui.FACE_MEDIUM, c_text()))
+                    v.text("what", truncate(status_txt.clone(), 76u64), ts(mut v, 10.0, ui.FACE_REGULAR, tone))
+                }
+                if c.playing {
+                    if c.paused {
+                        action_button(mut v, "st_res_${i}", "play.circle", "Resume", .Hug, 26.0, 3u64, .StatsResumeSession(key.clone()))
+                    } else {
+                        action_button(mut v, "st_pause_${i}", "pause.circle", "Pause", .Hug, 26.0, 3u64, .StatsPauseSession(key.clone()))
+                    }
+                    action_button(mut v, "st_stop_${i}", "xmark.circle", "Stop", .Hug, 26.0, 2u64, .StatsStopSession(key.clone()))
+                } else if c.active {
+                    action_button(mut v, "st_stop_${i}", "xmark.circle", "Stop", .Hug, 26.0, 2u64, .StatsStopSession(key.clone()))
+                }
+                action_button(mut v, "st_rev_${i}", "arrow.clockwise", "Revoke", .Hug, 26.0, 3u64, .ServeRevokeClient(key.clone()))
+            }
+        }
+        if shown == 0u64 {
+            v.text("st_live_empty", "No active Streamyfin clients. Open Streamyfin on your phone or TV and play something to see it here.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+fn stats_ui_recommend_card(s: AppState, mut v: ui.View<Msg>) {
+    let card = stats_ui_card(mut v)
+    v.col("st_rec_card", ui.Box { h: .Hug, gap: 8.0, style: card }) { mut v =>
+        v.row("st_rec_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            stats_ui_section(mut v, "st_rec_title", "sparkles", "What should I watch tonight?".clone(), "Runtime-aware pick under 120 minutes using your watch history".clone())
+            v.space()
+            action_button(mut v, "st_tonight_btn", "sparkles", "Pick", .Hug, 30.0, 1u64, .StatsTonight)
+        }
+        if !s.stats_tonight.item.id.is_empty() {
+            let it = s.stats_tonight.item.clone()
+            let nm = if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+            let mins = it.runtime_ticks / 600_000_000u64
+            v.row("st_tonight_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                stream_poster_box(s, it.poster.clone(), 48.0, 72.0, 6.0, "st_tonight_poster", mut v)
+                v.col("st_tonight_info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("t", truncate(nm, 50u64), ts(mut v, 13.0, ui.FACE_SEMIBOLD, c_text()))
+                    let meta_raw = if mins > 0u64 { "${it.year} · ${mins}m · ${it.genres.replace("|", " · ")}" } else { "${it.year} · ${it.genres.replace("|", " · ")}" }
+                    let meta = meta_raw.clone()
+                    v.text("m", truncate(meta, 70u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                    v.text("r", truncate(s.stats_tonight.reason.clone(), 70u64), ts(mut v, 10.5, ui.FACE_MEDIUM, c_accent2()))
+                }
+                action_button(mut v, "st_tonight_play", "play.circle", "Play", .Hug, 32.0, 0u64, .StatsPlayTonight)
+            }
+        } else {
+            v.text("st_tonight_hint", "Press Pick and Torlink will choose an unwatched movie or episode under 120 minutes based on your watch history and genres.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        }
+        let rows = stats_because_rows(s.stats_events.clone(), s.local_items.clone(), 2u64, 4u64)
+        for ri in 0..rows.len() {
+            let r = rows[ri].clone()
+            if r.items.len() == 0u64 { continue }
+            let pick_items: Vec<LocalItem> = []
+            for p in r.items.clone() { pick_items.push(p.item.clone()) }
+            stats_ui_section(mut v, "st_because_${ri}", "video.fill", r.title.clone(), r.subtitle.clone())
+            local_grid(s, pick_items, "st_because_grid_${ri}", mut v)
+        }
+    }
+}
+
+fn stats_ui_storage(s: AppState, mut v: ui.View<Msg>) {
+    let card = stats_ui_card(mut v)
+    let total_bytes = 0u64
+    for it in s.local_items.clone() { total_bytes += it.size }
+    let largest = stats_largest_items(s.local_items.clone(), 5u64)
+    let cleanup = stats_cleanup_candidates(s.stats_events.clone(), s.local_items.clone(), 6u64)
+    let cleanup_all = stats_cleanup_candidates(s.stats_events.clone(), s.local_items.clone(), 500u64)
+    let cleanup_bytes = 0u64
+    for it in cleanup_all.clone() { cleanup_bytes += it.size }
+    v.col("st_storage", ui.Box { h: .Hug, gap: 8.0, style: card }) { mut v =>
+        v.row("st_storage_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            stats_ui_section(mut v, "st_storage_title", "folder", "Storage & cleanup preview".clone(), "Suggestions only - nothing is ever deleted automatically".clone())
+            v.space()
+            action_button(mut v, "st_coll_refresh", "arrow.clockwise", "Refresh collections", .Hug, 30.0, 1u64, .StatsRefreshCollections)
+        }
+        v.row("st_storage_pills", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_pill(mut v, "st_lib_bytes", "folder", "Library: ${format_bytes(total_bytes)}".clone(), c_good(), 10.0)
+            icon_pill(mut v, "st_clean_bytes", "info.circle", "${cleanup_all.len()} never watched (${format_bytes(cleanup_bytes)})".clone(), c_warn(), 10.0)
+        }
+        if largest.len() > 0u64 {
+            v.text("st_largest_lbl", "Largest items".clone(), ts(mut v, 11.0, ui.FACE_SEMIBOLD, c_muted()))
+            for i in 0..largest.len() {
+                let it = largest[i].clone()
+                let nm = if it.kind == "episode" { "${it.series_name} S${it.season}E${it.episode}" } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+                v.row("st_large_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("nm", truncate(nm, 52u64), ts(mut v, 11.0, ui.FACE_MEDIUM, c_text()))
+                    v.space()
+                    v.text("sz", "${it.year} · ${format_bytes(it.size)}".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                }
+            }
+        }
+        if cleanup.len() > 0u64 {
+            v.text("st_cleanup_lbl", "Never watched - added to the 'Leaving Soon' Streamyfin collection for review".clone(), ts(mut v, 11.0, ui.FACE_SEMIBOLD, c_warn()))
+            for i in 0..cleanup.len() {
+                let it = cleanup[i].clone()
+                let nm = if it.kind == "episode" { "${it.series_name} S${it.season}E${it.episode}" } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+                v.row("st_clean_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("nm", truncate(nm, 52u64), ts(mut v, 11.0, ui.FACE_REGULAR, c_text()))
+                    v.space()
+                    v.text("sz", "${it.year} · ${format_bytes(it.size)}".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                }
+            }
+        } else if s.local_items.len() > 0u64 {
+            v.text("st_clean_none", "No never-watched items found - your library is fully watched or started.".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+        } else {
+            v.text("st_clean_empty", "Scan your Local Library to see storage and cleanup suggestions.".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+fn stats_ui_import(s: AppState, mut v: ui.View<Msg>) {
+    let card = stats_ui_card(mut v)
+    v.col("st_import", ui.Box { h: .Hug, gap: 8.0, style: card }) { mut v =>
+        stats_ui_section(mut v, "st_import_head", "arrow.down.circle", "Import watch history".clone(), "Jellyfin Playback Reporting, Jellystat or Streamystats export (JSON / CSV / TSV)".clone())
+        v.row("st_import_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let f_st = field_style(mut v)
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("st_import_path", "C:\\path\\to\\export.json or .csv", s.stats_import_path.clone(), spec, |move text| Msg.StatsImportPathChanged(text))
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, Msg.StatsImportRun)
+            action_button(mut v, "st_import_btn", "arrow.down.circle", "Import", .Hug, 36.0, 0u64, .StatsImportRun)
+        }
+        if !s.stats_msg.is_empty() {
+            let col = if s.stats_msg_ok { c_good() } else { c_bad() }
+            v.text("st_import_msg", truncate(s.stats_msg.clone(), 120u64), ts(mut v, 10.5, ui.FACE_MEDIUM, col))
+        }
+        v.text("st_import_hint", "Imported events are deduplicated, stored locally in watch-history.tsv and included in stats, recommendations and Wrapped. They are never uploaded.".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+    }
+}
+
+pub fn draw_stats_screen(s: AppState, mut v: ui.View<Msg>) {
+    let screen_st = screen_style(mut v)
+    let items = s.local_items.clone()
+    let events = s.stats_events.clone()
+    let range = s.stats_range
+    let range_base = if range == 1u64 { "this year" } else if range == 2u64 { "this month" } else if range == 3u64 { "this week" } else if range == 4u64 { "today" } else { "all time" }
+    let range_label = range_base.clone()
+    let sum = stats_summarize(events.clone(), items.clone(), s.now_secs, range)
+    let wy = stats_wrapped(events.clone(), items.clone(), s.now_secs, false)
+    let wm = stats_wrapped(events.clone(), items.clone(), s.now_secs, true)
+    let mut_bytes = 0u64
+    for it in items.clone() { mut_bytes += it.size }
+    let active_n = 0u64
+    for c in s.serve_status.clients.clone() { if c.active || c.playing { active_n += 1u64 } }
+    v.col("stats_screen", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
+        v.row("st_head", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
+            icon_tile(mut v, "st_ic", "chart.bar.fill", c_accent().scale_alpha(0.13), c_accent2(), 38.0, 10.0)
+            v.col("st_titles", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("st_t", "Stats & Insights", ts(mut v, 20.0, ui.FACE_SEMIBOLD, c_text()))
+                v.text("st_s", "${s.stats_events.len()} watch event(s) · ${range_label} · history + Streamyfin + Local Theater".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
+            }
+            v.space()
+            action_button(mut v, "st_refresh", "arrow.clockwise", "Refresh", .Hug, 34.0, 0u64, .StatsRefresh)
+        }
+        v.row("st_ranges", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(20.0, 3.0) }) { mut v =>
+            v.text("st_range_lbl", "RANGE".clone(), ts(mut v, 9.5, ui.FACE_SEMIBOLD, c_faint()))
+            stats_ui_range_chip(mut v, "r_all", "All time", 0u64, range == 0u64)
+            stats_ui_range_chip(mut v, "r_year", "This year", 1u64, range == 1u64)
+            stats_ui_range_chip(mut v, "r_month", "This month", 2u64, range == 2u64)
+            stats_ui_range_chip(mut v, "r_week", "This week", 3u64, range == 3u64)
+            stats_ui_range_chip(mut v, "r_today", "Today", 4u64, range == 4u64)
+            v.space()
+            if s.serve_status.running {
+                icon_pill(mut v, "st_srv_on", "checkmark.circle.fill", "Streamyfin server running".clone(), c_good(), 9.5)
+            } else {
+                icon_pill(mut v, "st_srv_off", "info.circle", "Streamyfin server off".clone(), c_faint(), 9.5)
+            }
+        }
+        v.scroll("st_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            v.row("st_tiles1", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                stats_ui_tile(mut v, "t_watch", "WATCH TIME".clone(), stats_duration_text(sum.total_secs), "This week: ${stats_duration_text(sum.week_secs)}".clone(), c_accent2())
+                stats_ui_tile(mut v, "t_sessions", "SESSIONS".clone(), "${sum.sessions}", "Avg ${stats_duration_text(sum.avg_session_secs)}".clone(), c_cyan())
+                stats_ui_tile(mut v, "t_streak", "CURRENT STREAK".clone(), "${sum.streak_days} days".clone(), "Longest ${sum.longest_streak} days".clone(), c_warn())
+                stats_ui_tile(mut v, "t_comp", "COMPLETION".clone(), "${sum.completion_pct}%".clone(), "${sum.completed} of ${sum.started} titles".clone(), c_good())
+            }
+            v.row("st_tiles2", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                stats_ui_tile(mut v, "t_movies", "MOVIES".clone(), stats_duration_text(sum.movie_secs), "${sum.movie_plays} play(s)".clone(), c_purple())
+                stats_ui_tile(mut v, "t_episodes", "TV EPISODES".clone(), stats_duration_text(sum.episode_secs), "${sum.episode_plays} play(s)".clone(), c_blue())
+                stats_ui_tile(mut v, "t_library", "LOCAL LIBRARY".clone(), "${items.len()} items".clone(), format_bytes(mut_bytes).clone(), c_good())
+                stats_ui_tile(mut v, "t_live", "LIVE SESSIONS".clone(), "${active_n} active".clone(), "${s.serve_status.known_clients} known client(s)".clone(), if active_n > 0u64 { c_warn() } else { c_faint() })
+            }
+            stats_ui_chart(mut v, sum.daily.clone())
+            stats_ui_wrapped(mut v, wy.clone(), wm.clone())
+            v.row("st_breakdown", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+                let card1 = stats_ui_card(mut v)
+                v.col("st_genres", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: card1 }) { mut v =>
+                    stats_ui_section(mut v, "st_genres_head", "star.fill", "Top genres".clone(), "From your watch history".clone())
+                    stats_ui_bars(mut v, "st_genre", sum.top_genres.clone(), c_accent2())
+                }
+                let card2 = stats_ui_card(mut v)
+                v.col("st_people", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: card2 }) { mut v =>
+                    stats_ui_section(mut v, "st_people_head", "person.2.fill", "Top cast & crew".clone(), "TMDB credits matched to watch history".clone())
+                    stats_ui_bars(mut v, "st_person", sum.top_people.clone(), c_cyan())
+                }
+            }
+            v.row("st_lower", ui.Box { h: .Hug, gap: 12.0 }) { mut v =>
+                let card3 = stats_ui_card(mut v)
+                v.col("st_titles_col", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: card3 }) { mut v =>
+                    stats_ui_section(mut v, "st_top_head", "video.fill", "Most watched".clone(), "Movies and series by watch time".clone())
+                    stats_ui_bars(mut v, "st_title", sum.top_titles.clone(), c_good())
+                }
+                let card4 = stats_ui_card(mut v)
+                v.col("st_source_col", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: card4 }) { mut v =>
+                    stats_ui_section(mut v, "st_source_head", "person.2.fill", "Viewer profiles".clone(), "Watch time per viewer / Streamyfin account".clone())
+                    stats_ui_bars(mut v, "st_user", sum.top_users.clone(), c_accent())
+                    v.text("st_src_note", "Local Theater writes delta watch time under your Torlink username; Streamyfin and imported events keep their user name.".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+                }
+            }
+            stats_ui_live_sessions(s, mut v)
+            stats_ui_recommend_card(s, mut v)
+            stats_ui_storage(s, mut v)
+            v.col("st_recent_card", ui.Box { h: .Hug, gap: 7.0, style: stats_ui_card(mut v) }) { mut v =>
+                stats_ui_section(mut v, "st_recent_head", "clock.arrow.circlepath", "Recent watch history".clone(), "Newest first - from Torlink, Streamyfin and imports".clone())
+                if sum.recent.len() == 0u64 {
+                    v.text("st_recent_empty", "No watch events yet. Play something in Local Theater or Streamyfin and the timeline fills in automatically.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+                } else {
+                    let rn = if sum.recent.len() < 14u64 { sum.recent.len() } else { 14u64 }
+                    for i in 0..rn {
+                        stats_ui_history_row(mut v, sum.recent[i].clone(), i)
+                    }
+                }
+            }
+            stats_ui_import(s, mut v)
+            v.spacer("st_bottom", .Fill, .Fixed { pt: 10.0 })
+        }
+    }
+}
+
+fn stats_ui_rec_to_items(list: Vec<RecommendItem>) -> Vec<LocalItem> {
+    let out: Vec<LocalItem> = []
+    for r in list { out.push(r.item.clone()) }
+    out
+}
+
+pub fn draw_local_recs(s: AppState, mut v: ui.View<Msg>) {
+    if s.local_items.len() == 0u64 { return }
+    let events = if s.stats_loaded { s.stats_events.clone() } else { [] }
+    let rows = stats_because_rows(events, s.local_items.clone(), 2u64, 4u64)
+    for ri in 0..rows.len() {
+        let r = rows[ri].clone()
+        let its = stats_ui_rec_to_items(r.items.clone())
+        if its.len() == 0u64 { continue }
+        stats_ui_section(mut v, "local_rec_${ri}_head", "sparkles", r.title.clone(), r.subtitle.clone())
+        local_grid(s, its, "local_rec_${ri}", mut v)
+        v.spacer("local_rec_${ri}_gap", .Fill, .Fixed { pt: 4.0 })
+    }
+}

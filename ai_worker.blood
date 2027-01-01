@@ -50,6 +50,11 @@ pub struct AiCollection {
     pub items: Vec<AiSuggestion> = [],
 }
 
+pub struct AiChatTurn {
+    pub role: str = "user",
+    pub text: str = "",
+}
+
 pub struct AiTriageRow {
     pub id: str = "",
     pub name: str = "",
@@ -106,6 +111,55 @@ pub fn ai_digest_state_path() -> str needs { std.sys.Env } {
 
 pub fn ai_last_answer_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\ai-last-answer.txt".clone()
+}
+
+pub fn ai_chat_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\ai-chat.tsv".clone()
+}
+
+pub fn ai_load_chat() -> Vec<AiChatTurn> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<AiChatTurn> = []
+    let text = match ai_read_opt(ai_chat_path()) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 2u64 { continue }
+        let role = ai_clean_field(f[0u64].clone())
+        let body = f[1u64].clone().replace("\\n", "\n").replace("\\t", "\t")
+        if body.trim().is_empty() { continue }
+        out.push(AiChatTurn { role: if role == "assistant" { "assistant".clone() } else { "user".clone() }, text: body.clone() })
+        if out.len() >= 40u64 { break }
+    }
+    out
+}
+
+pub fn ai_save_chat(turns: Vec<AiChatTurn>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let out = ""
+    let n = turns.len()
+    let start = if n > 24u64 { n - 24u64 } else { 0u64 }
+    for i in start..n {
+        let t = turns[i].clone()
+        let role = if t.role == "assistant" { "assistant".clone() } else { "user".clone() }
+        let body = ai_clean_field(t.text.clone()).replace("\\", "\\\\")
+        out.push("${role}\t${body}\n")
+    }
+    ai_datetime_touch(ai_chat_path(), out)
+}
+
+pub fn ai_chat_transcript() -> str needs { std.sys.Env, std.sys.Fs } {
+    let turns = ai_load_chat()
+    let out = ""
+    let n = turns.len()
+    let start = if n > 8u64 { n - 8u64 } else { 0u64 }
+    for i in start..n {
+        let t = turns[i].clone()
+        let who = if t.role == "assistant" { "Assistant".clone() } else { "User".clone() }
+        out.push("${who}: ${truncate(t.text.clone(), 400u64)}\n")
+    }
+    out
 }
 
 pub fn ai_covers_dir() -> str needs { std.sys.Env } {
@@ -789,7 +843,7 @@ pub fn ai_make_translate_req() -> Option<AiReq> needs { std.sys.Env, std.sys.Fs 
     .None
 }
 
-pub fn ai_build_assistant_context() -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn ai_build_assistant_context() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let lines = "Local Library:\n".clone()
     let items = load_local_library()
     let n = if items.len() < 80u64 { items.len() } else { 80u64 }
@@ -821,6 +875,12 @@ pub fn ai_build_assistant_context() -> str needs { std.sys.Env, std.sys.Fs } {
     }
     let dups = local_find_duplicates(items.clone())
     lines.push("Duplicate groups: ${dups.len()}\n")
+    let now = ai_now_secs()
+    let evs = watch_history_load()
+    lines.push("\nWatch history and stats tools (use exact numbers from here):\n")
+    lines.push(stats_context_summary(evs.clone(), items.clone(), now))
+    lines.push("\nConversation so far:\n")
+    lines.push(ai_chat_transcript())
     lines
 }
 
@@ -834,14 +894,24 @@ fn ai_task_assistant_core(cfg: Config, prompt: str, context: str) -> Result<str,
     .Ok(out)
 }
 
-pub fn ai_task_assistant(prompt: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, AiSys } {
-    let res = ai_task_assistant_core(load_config(), prompt, ai_build_assistant_context())?
+pub fn ai_task_assistant(prompt: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AiSys } {
+    let p = prompt.trim().clone()
+    if p.is_empty() { return .Err("Prompt is required.".clone()) }
+    let items = load_local_library()
+    let evs = watch_history_load()
+    let now = ai_now_secs()
+    if stats_answer_question(p.clone(), items.clone(), evs.clone(), now) is .Some(answer) {
+        let out = "{\"ok\":true,\"reply\":${jstr(answer.clone())},\"local\":true}".clone()
+        let _ = ai_datetime_touch(ai_last_answer_path(), out.clone())
+        return .Ok(out)
+    }
+    let res = ai_task_assistant_core(load_config(), p, ai_build_assistant_context())?
     let path = ai_last_answer_path()
     let _ = ai_datetime_touch(path, res.clone())
     .Ok(res)
 }
 
-pub fn ai_make_assistant_req(prompt: str) -> AiReq needs { std.sys.Env, std.sys.Fs } {
+pub fn ai_make_assistant_req(prompt: str) -> AiReq needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     AiReq.Assistant { cfg: load_config(), prompt: prompt.clone(), context: ai_build_assistant_context(), answer_path: ai_last_answer_path() }
 }
 
@@ -1063,6 +1133,13 @@ pub fn ai_digest_context() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock
     let dups = local_find_duplicates(items.clone())
     let gb = total_bytes / 1_000_000_000u64
     let out = "Library items: ${items.len()} (${gb} GB), unfinished: ${unfinished}, series gaps: ${gaps.len()}, duplicate groups: ${dups.len()}, items missing subtitles: ${missing_subs}. Completed downloads in last 24h: ${completed_24h} (${completed_names}). Failed downloads: ${failed} (${failed_names}). AI picks: ${sugs.len()}, mood collections: ${cols.len()}.".clone()
+    let evs = watch_history_load()
+    let sum = stats_summarize(evs.clone(), items.clone(), now, 0u64)
+    out.push(" Watch time all-time: ${stats_duration_text(sum.total_secs)} across ${sum.sessions} session(s); this week ${stats_duration_text(sum.week_secs)}; completed ${sum.completed} of ${sum.started}; streak ${sum.streak_days} day(s).")
+    if sum.top_genres.len() > 0u64 { out.push(" Top genre: ${sum.top_genres[0u64].name}.") }
+    if sum.top_titles.len() > 0u64 { out.push(" Most watched: ${sum.top_titles[0u64].name}.") }
+    let wrapped = stats_wrapped(evs.clone(), items.clone(), now, false)
+    out.push(" ${stats_wrapped_line(wrapped)}")
     out
 }
 

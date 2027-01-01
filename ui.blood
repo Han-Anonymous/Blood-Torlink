@@ -1601,14 +1601,16 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
         })
         v.col("sy_stats_box", ui.Box { h: .Hug, gap: 6.0, style: ss_box_st }) { mut v =>
             v.row("sy_stats_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                icon_pill(mut v, "sy_stats_pill", "chart.bar.fill", "Streamystats integration ready", c_accent2(), 10.0)
-                v.text("sy_stats_url", "Use ${url} in Streamyfin > More > Integrations > Streamystats".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+                icon_pill(mut v, "sy_stats_pill", "chart.bar.fill", "Streamystats + Seerr integrations ready", c_accent2(), 10.0)
+                v.text("sy_stats_url", "Use ${url} in Streamyfin > More > Integrations > Streamystats; Seerr is auto-configured".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
                 v.space()
                 action_button(mut v, "sy_copy_stats_url", "link", "Copy Streamystats URL", .Hug, 30.0, 1u64, .ServeCopyStatsUrl)
             }
             v.text("sy_stats_desc", "In Streamyfin's Streamystats screen, enter the same server URL above. Custom headers can stay None or Jellyfin (Streamyfin sends your Jellyfin token automatically). Enable Movie recommendations, Series recommendations and Promoted watchlists to show Torlink's watch-history picks, AI mood collections, Because-you-watched rows, watchlist and favorites on the Streamyfin home page.".clone(), small_st)
             let ep_txt = "Also available: Streamystats search (movies, series, episodes, cast & crew) and user watchlists in Streamyfin's Watchlists tab — saved locally in serve-watchlists.tsv.".clone()
             v.text("sy_stats_ep", ep_txt, small_st)
+            let seerr_txt = "Seerr is built in: Torlink advertises its Seerr-compatible API (discover, search, TMDB details, requests) through Streamyfin plugin settings so the Seerr URL and API key are configured automatically. Approved requests appear in Stats > Seerr requests with a Find torrents shortcut.".clone()
+            v.text("sy_stats_seerr", seerr_txt, small_st)
         }
         v.row("sy_pair_row", ui.Box { h: .Hug, align: .Start, gap: 14.0 }) { mut v =>
             if !s.serve_qr_image.is_none() {

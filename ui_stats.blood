@@ -251,6 +251,54 @@ fn stats_ui_recommend_card(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn stats_ui_seerr_requests(s: AppState, mut v: ui.View<Msg>) {
+    let card = stats_ui_card(mut v)
+    let open_n = 0u64
+    for r in s.seerr_requests.clone() {
+        if seerr_request_is_open(r.status) { open_n += 1u64 }
+    }
+    v.col("st_seerr", ui.Box { h: .Hug, gap: 8.0, style: card }) { mut v =>
+        v.row("st_seerr_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            stats_ui_section(mut v, "st_seerr_title", "arrow.down.circle", "Seerr requests".clone(), "From Streamyfin's Seerr integration - Torlink's server is the Seerr backend".clone())
+            v.space()
+            if open_n > 0u64 { icon_pill(mut v, "st_seerr_open", "clock", "${open_n} open".clone(), c_warn(), 9.5) }
+            action_button(mut v, "st_seerr_refresh", "arrow.clockwise", "Refresh", .Hug, 30.0, 1u64, .SeerrRefreshRequests)
+        }
+        if s.seerr_requests.len() == 0u64 {
+            v.text("st_seerr_empty", "No Seerr requests yet. In Streamyfin, connect the Seerr integration (Torlink auto-configures the URL and API key through Streamyfin plugin settings), then request a movie or series. Requests appear here so you can find torrents for them.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        } else {
+            let n = s.seerr_requests.len()
+            let shown = if n > 8u64 { 8u64 } else { n }
+            for i in 0..shown {
+                let row = s.seerr_requests[n - 1u64 - i].clone()
+                let is_tv = row.media_type == "tv"
+                let kind = if is_tv { "TV".clone() } else { "Movie".clone() }
+                let year_txt = if row.year > 0u64 { " · ${row.year}" } else { "" }.clone()
+                let seasons_txt = seerr_request_season_label(row.clone())
+                let meta = if seasons_txt.is_empty() { "${kind}${year_txt} · by ${row.requested_by}" } else { "${kind}${year_txt} · ${seasons_txt} · by ${row.requested_by}" }.clone()
+                let tone = if row.status == 1u64 { c_warn() } else if row.status == 2u64 { c_accent2() } else if row.status == 3u64 { c_bad() } else if row.status == 5u64 { c_good() } else { c_muted() }
+                let tname = if row.title.is_empty() { "Request #${row.id}".clone() } else { row.title.clone() }
+                v.row("st_seerr_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("t", truncate(tname.clone(), 54u64), ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text()))
+                        v.text("m", truncate(meta.clone(), 82u64), ts(mut v, 10.0, ui.FACE_REGULAR, c_muted()))
+                    }
+                    icon_pill(mut v, "st_seerr_status_${i}", "info.circle", seerr_request_status_label(row.status), tone, 9.5)
+                    if seerr_request_is_open(row.status) {
+                        let q = seerr_request_query(row.clone())
+                        if !q.is_empty() {
+                            action_button(mut v, "st_seerr_find_${i}", "magnifyingglass", "Find torrents", .Hug, 28.0, 1u64, .TorrentSearchFor(q))
+                        }
+                    }
+                }
+            }
+            if n > shown {
+                v.text("st_seerr_more", "... and ${n - shown} older request(s)".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+            }
+        }
+    }
+}
+
 fn stats_ui_storage(s: AppState, mut v: ui.View<Msg>) {
     let card = stats_ui_card(mut v)
     let total_bytes = 0u64
@@ -400,6 +448,7 @@ pub fn draw_stats_screen(s: AppState, mut v: ui.View<Msg>) {
             }
             stats_ui_live_sessions(s, mut v)
             stats_ui_recommend_card(s, mut v)
+            stats_ui_seerr_requests(s, mut v)
             stats_ui_storage(s, mut v)
             v.col("st_recent_card", ui.Box { h: .Hug, gap: 7.0, style: stats_ui_card(mut v) }) { mut v =>
                 stats_ui_section(mut v, "st_recent_head", "clock.arrow.circlepath", "Recent watch history".clone(), "Newest first - from Torlink, Streamyfin and imports".clone())

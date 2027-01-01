@@ -19,6 +19,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <wincrypt.h>
+#include <winhttp.h>
 #include <bcrypt.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,7 +46,7 @@
 #define LIB_COLLECTIONS_ID "10000000000000000000000000000003"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
-#define TSERVER_API_VERSION 4
+#define TSERVER_API_VERSION 5
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -3237,6 +3239,11 @@ static void item_dto_json(SB *b, const Item *it, int include_media) {
         sb_kv_raw(b, "CommunityRating", rb, 1);
     }
     sb_genres(b, it->meta_genres);
+    if (it->meta_tmdb_id[0]) {
+        sb_add(b, ",\"ProviderIds\":{\"Tmdb\":");
+        json_escape(b, it->meta_tmdb_id);
+        sb_ch(b, '}');
+    }
     append_people_json(b, it->meta_people);
     sb_kv_str(b, "DateCreated", dateiso, 1);
     sb_kv_ll(b, "RunTimeTicks", (long long)disp_runtime, 1);
@@ -6814,6 +6821,9 @@ static void serve_subtitle_response(Req *r, const char *item_id, int index) {
     free(bytes);
 }
 
+#include "torlink_seerr_tmdb.inc"
+#include "torlink_seerr.inc"
+
 static void route_request(Req *r) {
     if (streqi(r->method, "OPTIONS")) {
         send_response_raw(r->sock, 204, "text/plain", NULL, "", 0, 0, 0);
@@ -6828,6 +6838,11 @@ static void route_request(Req *r) {
         Session sess;
         if (!auth_session(r, &sess)) return;
         handle_websocket(r, &sess);
+        return;
+    }
+
+    if (nseg >= 2 && streqi(segs[0], "api") && streqi(segs[1], "v1")) {
+        handle_seerr_api(r, segs, nseg);
         return;
     }
 
@@ -7013,11 +7028,23 @@ static void route_request(Req *r) {
     }
 
     if (nseg >= 2 && streqi(segs[0], "QuickConnect")) {
+        if (nseg == 2 && streqi(segs[1], "Enabled")) {
+            send_response_raw(r->sock, 200, "application/json; charset=utf-8", NULL, "false", 5, 0, 0);
+            return;
+        }
         respond_json_err(r->sock, 404, "Quick Connect is not available");
         return;
     }
 
     if (streqi(segs[0], "Streamyfin")) {
+        if (nseg == 4 && streqi(segs[1], "v1") && streqi(segs[2], "config") && streqi(segs[3], "resolved")) {
+            handle_streamyfin_plugin_config(r, 0);
+            return;
+        }
+        if (nseg == 2 && streqi(segs[1], "config")) {
+            handle_streamyfin_plugin_config(r, 1);
+            return;
+        }
         respond_json_err(r->sock, 404, "Streamyfin plugin is not installed");
         return;
     }
@@ -7428,6 +7455,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
     g_prev_cfg = cfg;
     load_states_locked();
     load_watchlists_locked();
+    load_seerr_state_locked();
     load_tokens_locked(&cfg);
     g_started_at = time(NULL);
     g_started_iso[0] = 0;

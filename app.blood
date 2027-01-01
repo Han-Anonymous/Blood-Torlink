@@ -116,6 +116,7 @@ pub enum Msg {
     ServeCopyUrl,
     ServeCopyLogin,
     ServeCopyStatsUrl,
+    SeerrRefreshRequests,
     ServeRefresh,
     ServeToggleLan,
     ServeRevokeClient(str),
@@ -458,6 +459,8 @@ pub struct AppState {
     pub local_shuffle: u64 = 0u64,
     pub local_tonight: RecommendItem = RecommendItem {},
     pub ai_chat: Vec<AiChatTurn> = [],
+    pub seerr_requests: Vec<SeerrRequestRow> = [],
+    pub seerr_req_tick: u64 = 0u64,
 }
 
 pub fn find_stream_img_index(s: AppState, key: str) -> Option<u64> {

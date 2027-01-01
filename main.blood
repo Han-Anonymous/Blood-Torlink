@@ -1811,6 +1811,10 @@ fn handle_msg(
                 s.stats_events = stats_load_events(s.local_items.clone(), s.now_secs)
                 s.stats_loaded = true
             }
+            if s.seerr_req_tick == 0u64 || s.ticks - s.seerr_req_tick >= 100u64 {
+                s.seerr_req_tick = s.ticks
+                s.seerr_requests = load_seerr_requests()
+            }
             if !s.stream_data.api_key.is_empty() && !s.serve_meta_busy
                 && (s.serve_meta_tick == 0u64 || s.ticks - s.serve_meta_tick >= 150u64) {
                 let sent_meta = stream_sink.try_send(StreamReq.EnrichServe {
@@ -3521,6 +3525,8 @@ fn handle_msg(
             }
             s.stats_events = stats_load_events(s.local_items.clone(), s.now_secs)
             s.stats_loaded = true
+            s.seerr_requests = load_seerr_requests()
+            s.seerr_req_tick = s.ticks
             s.stats_last_tick = s.ticks
             let (cols, _changed) = stats_refresh_collections(s.now_secs)
             s.stats_msg = "Watch history refreshed: ${s.stats_events.len()} event(s), ${cols} Streamyfin collection(s).".clone()
@@ -3627,6 +3633,11 @@ fn handle_msg(
             if !s.local_tonight.item.id.is_empty() {
                 local_play_item(mut s, s.local_tonight.item.clone())
             }
+        }
+        Msg.SeerrRefreshRequests => {
+            s.seerr_requests = load_seerr_requests()
+            s.seerr_req_tick = s.ticks
+            set_notice(mut s, "Seerr requests refreshed: ${s.seerr_requests.len()} request(s).", 0u64)
         }
         Msg.AiChatClear => {
             s.ai_chat = []

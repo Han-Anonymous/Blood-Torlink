@@ -1,0 +1,98 @@
+/// Seerr-compatible request log written by the native server
+/// (`serve-requests.tsv`) and surfaced in Torlink's Stats screen.
+namespace torlink
+
+pub struct SeerrRequestRow {
+    pub id: u64 = 0u64,
+    pub tmdb_id: u64 = 0u64,
+    pub media_type: str = "",
+    pub title: str = "",
+    pub year: u64 = 0u64,
+    pub poster_path: str = "",
+    pub backdrop_path: str = "",
+    pub overview: str = "",
+    pub seasons: str = "",
+    pub status: u64 = 0u64,
+    pub requested_by: str = "",
+    pub created_at: u64 = 0u64,
+    pub updated_at: u64 = 0u64,
+    pub is4k: bool = false,
+    pub date: str = "",
+}
+
+pub fn seerr_requests_path() -> str needs { std.sys.Env } {
+    "${data_dir()}\\serve-requests.tsv".clone()
+}
+
+pub fn load_seerr_requests() -> Vec<SeerrRequestRow> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<SeerrRequestRow> = []
+    let text = match local_read_text(seerr_requests_path()) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 13u64 { continue }
+        let row = SeerrRequestRow {}
+        row.id = parse_u64_loose(f[0u64].clone())
+        row.tmdb_id = parse_u64_loose(f[1u64].clone())
+        row.media_type = f[2u64].trim().clone()
+        row.title = f[3u64].clone()
+        row.year = parse_u64_loose(f[4u64].clone())
+        row.poster_path = f[5u64].clone()
+        row.backdrop_path = f[6u64].clone()
+        row.overview = f[7u64].clone()
+        row.seasons = f[8u64].clone()
+        row.status = parse_u64_loose(f[9u64].clone())
+        row.requested_by = f[10u64].clone()
+        row.created_at = parse_u64_loose(f[11u64].clone())
+        row.updated_at = parse_u64_loose(f[12u64].clone())
+        if f.len() > 13u64 { row.is4k = f[13u64].trim() == "1" }
+        if f.len() > 14u64 { row.date = f[14u64].clone() }
+        out.push(row)
+    }
+    out
+}
+
+pub fn seerr_request_status_label(status: u64) -> str {
+    match status {
+        1u64 => "Pending",
+        2u64 => "Approved",
+        3u64 => "Declined",
+        4u64 => "Failed",
+        5u64 => "Completed",
+        _ => "Requested",
+    }
+}
+
+pub fn seerr_request_is_open(status: u64) -> bool {
+    status == 1u64 || status == 2u64
+}
+
+pub fn seerr_request_query(row: SeerrRequestRow) -> str {
+    if row.title.is_empty() { return "".clone() }
+    if row.year > 0u64 { "${row.title} ${row.year}".clone() } else { row.title.clone() }
+}
+
+pub fn seerr_request_season_label(row: SeerrRequestRow) -> str {
+    if row.media_type != "tv" || row.seasons.is_empty() { return "".clone() }
+    let out = ""
+    for part in row.seasons.split(",") {
+        let s = part.trim().clone()
+        if s.is_empty() { continue }
+        if !out.is_empty() { out.push(", ") }
+        if s == "0" { out.push("Specials") }
+        else { out.push("Season ${s}") }
+    }
+    out
+}
+
+test "seerr request parsing helpers" {
+    let r = SeerrRequestRow { id: 3u64, title: "Fight Club".clone(), year: 1999u64, media_type: "movie".clone() }
+    assert seerr_request_query(r.clone()) == "Fight Club 1999"
+    assert seerr_request_status_label(2u64) == "Approved"
+    assert seerr_request_is_open(1u64) && !seerr_request_is_open(3u64)
+    let tv = SeerrRequestRow { media_type: "tv".clone(), seasons: "1,2".clone() }
+    assert seerr_request_season_label(tv) == "Season 1, Season 2"
+}

@@ -328,3 +328,18 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Verified isolated server: `/api/recommendations` ids/full, `/api/watchlists/promoted`, promoted collection detail ids/full, watchlist create/update/delete/add/remove persisted and reloaded, `/api/search` ids/full for movie and actor queries, `/Items?ids=` Person + movie resolution.
 - Verification baseline: `blood check`, `blood test` (32/32), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.13**.
+
+---
+
+# v0.12.14 - Seerr integration for Streamyfin + Torlink requests inbox
+
+- [x] Native server now implements a Seerr/Overseerr-compatible API under `/api/v1/*` for Streamyfin's Seerr integration: `/status` (3.4.1), `/settings/public`, `/settings/discover` sliders, `/auth/jellyfin` password login (Torlink credentials) with `connect.sid` cookie session, `/auth/me`, X-Api-Key, cookie and Jellyfin-token authentication.
+- [x] Streamyfin plugin auto-configuration: `GET /Streamyfin/v1/config/resolved` and legacy `/Streamyfin/config` return locked `seerrServerUrl` and `seerrApiKey` (persistent key in `serve-seerr-api-key.txt`), so Streamyfin discovers and signs in to Torlink's Seerr backend automatically without manual URL/key entry. `GET /api/v1/user/jellyfin/{jellyfinUserId}` supports API-key sign-in.
+- [x] TMDB-backed Seerr catalog via WinHTTP + DPAPI TMDB key from `stream.json`: discover trending/movies/tv, multi-search, movie/TV/season/person/combined-credits details, ratings placeholders, `/api/v1/media` Recently Added built from Torlink's local library, generic snake_case-to-camelCase JSON conversion and mediaType injection for discover rows.
+- [x] Seerr `mediaInfo` injection: local library matches expose `status: 5` (Available) + `jellyfinMediaId` + available TV seasons so Streamyfin opens/plays them directly in Torlink; pending/approved requests appear in details. Jellyfin item DTOs now emit `ProviderIds.Tmdb` for Streamyfin's Seerr links and "Request more".
+- [x] Requests workflow: `POST /api/v1/request` (movie/TV seasons, duplicate and season-overlap conflict checks, approved immediately for the admin user), list/filter/paging, detail, approve/decline, delete, count; TMDB title/poster cached in `serve-seerr-meta.tsv`; persistence in `serve-requests.tsv`; `/api/v1/issue` and service placeholders for Streamyfin's request/issue UI.
+- [x] Torlink Stats screen: new **Seerr requests** card showing Seerr request status (Pending/Approved/Declined/Completed), media type, seasons, requester, with a **Find torrents** button that searches the request title/year in the Torrents workspace. Settings Streamyfin card updated to explain built-in Streamystats + Seerr integrations.
+- [x] Server API version bumped to 5 (auto-restarts old background server after update).
+- [x] Verified isolated server against live TMDB: plugin config URL/key, password + API-key auth, discover movies/TV/trending, search, movie/TV/season/person/credits details, media list, ProviderIds, request create/duplicate conflict/list/decline, mediaInfo requests, issue/service/quota responses.
+- Verification baseline: `blood check`, `blood test` (32/32), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.14**.

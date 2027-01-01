@@ -545,3 +545,10 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] Interop test (`scripts/test_peer_interop.ps1`) updated to sign PowerShell peer requests and media URLs, assert legacy static secret/query rejection and nonce replay rejection, verify saved-search/alias/search-history add/delete convergence, pre-seed `.part` resume, and actively cancel a 4 MB transfer mid-flight, assert partial file retention, retry and assert resumed progress starts at the partial offset with matching final hash.
 - Verification baseline: `blood check`, `blood test` (48/48), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
 - Release version: **0.12.29**.
+---
+
+# v0.12.30 - Copy pairing code button
+
+- [x] Added a **Copy code** button next to the active pairing code in **Settings > Machines**; copies only the one-time code to the clipboard, shows a confirmation notice, and handles missing-code/clipboard failures.
+- Verification: `blood check`, `blood test` (48/48), `blood lint` (0 findings), `scripts/build.ps1`; confirmed built `torlink.exe` contains the Copy code string/PeerCopyCode handler.
+- Release version: **0.12.30**.

@@ -2090,6 +2090,7 @@ fn draw_machines_settings_card(s: AppState, mut v: ui.View<Msg>) {
             action_button(mut v, "cm_start_pair", "key.fill", "Show pairing code", .Hug, 34.0, 1u64, .PeerStartPairing)
             if !s.peer_pairing_code.is_empty() {
                 icon_pill(mut v, "cm_code_pill", "key.fill", "Code: ${s.peer_pairing_code}", c_warn(), 11.0)
+                action_button(mut v, "cm_copy_code", "doc.on.doc", "Copy code", .Hug, 28.0, 3u64, .PeerCopyCode)
                 v.text("cm_code_hint", "Enter this machine's URL ${serve_local_url(s.serve_cfg.port)} and this code on the other PC within 5 minutes.", small_st)
             } else {
                 v.text("cm_code_hint", "Generate a one-time code on this machine, then enter it on the other PC with this machine's URL.", small_st)

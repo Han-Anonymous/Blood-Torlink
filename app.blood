@@ -170,6 +170,7 @@ pub enum Msg {
     PeerUrlChanged(str),
     PeerCodeChanged(str),
     PeerStartPairing,
+    PeerCopyCode,
     PeerPairSubmit,
     PeerRemove(str),
     PeerSyncNow,

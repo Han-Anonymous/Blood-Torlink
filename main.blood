@@ -3917,6 +3917,17 @@ fn handle_msg(
             set_notice(mut s, "Pairing code ready: ${code} - valid for 5 minutes.", 1u64)
             let _ = expires
         }
+        Msg.PeerCopyCode => {
+            if s.peer_pairing_code.is_empty() {
+                set_notice(mut s, "No pairing code active - press Show pairing code first.", 0u64)
+            } else if copy_text(s.peer_pairing_code.clone()) {
+                set_notice(mut s, "Pairing code copied to clipboard.", 1u64)
+                s.peer_msg = "Pairing code copied - enter it on the other PC within 5 minutes.".clone()
+                s.peer_msg_ok = true
+            } else {
+                set_notice(mut s, "Could not write the pairing code to the clipboard.", 3u64)
+            }
+        }
         Msg.PeerPairSubmit => {
             let url = s.peer_url_input.trim().clone()
             let code = s.peer_code_input.trim().clone()

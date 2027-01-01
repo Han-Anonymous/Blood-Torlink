@@ -1725,6 +1725,202 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_android_tv_settings_card(s: AppState, mut v: ui.View<Msg>) {
+    let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
+    let small_st = ts(mut v, 11.0, ui.FACE_REGULAR, c_faint())
+    let lbl_st = ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text())
+    let card = card_style(mut v)
+    let running = s.serve_status.running
+    let enabled = s.serve_cfg.enabled
+    let ts_ok = tailscale_connected(s.tailscale.clone())
+    let url = serve_display_url(s)
+    let magic = serve_magic_url(s.tailscale.clone(), s.serve_cfg.port)
+    let atv_known = serve_android_tv_count(s.serve_status.clone())
+    let atv_active = serve_android_tv_active(s.serve_status.clone())
+    v.col("card_androidtv", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
+        card_header(mut v, "atv_head", "tv", "Jellyfin Android TV", "Serve your Torlink downloads to Jellyfin for Android TV over Tailscale. Quick Connect is intentionally disabled so the TV app automatically switches to Username/Password login with the credentials below.")
+        v.row("atv_status_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if enabled && running {
+                icon_pill(mut v, "atv_status_pill", "checkmark.circle.fill", "Server running", c_good(), 10.5)
+                let info = "Port ${s.serve_status.port}  �  ${atv_active} active / ${atv_known} TV  �  ${s.serve_status.library_items} items".clone()
+                v.text("atv_status_txt", truncate(info, 64u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+                v.space()
+                action_button(mut v, "atv_toggle", "xmark", "Stop server", .Hug, 32.0, 1u64, .ToggleServe)
+            } else if enabled {
+                if !s.serve_status.error.is_empty() {
+                    icon_pill(mut v, "atv_status_pill", "exclamationmark.triangle.fill", "Server error", c_bad(), 10.5)
+                    v.text("atv_status_txt", truncate(s.serve_status.error.clone(), 78u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_bad()))
+                } else {
+                    icon_pill(mut v, "atv_status_pill", "arrow.triangle.2.circlepath", "Server starting...", c_warn(), 10.5)
+                    v.text("atv_status_txt", "Waiting for torlink.exe --serve to listen...".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_muted()))
+                }
+                v.space()
+                action_button(mut v, "atv_toggle", "xmark", "Stop server", .Hug, 32.0, 1u64, .ToggleServe)
+            } else {
+                icon_pill(mut v, "atv_status_pill", "pause.circle", "Server off", c_faint(), 10.5)
+                v.text("atv_status_txt", "Enable the Jellyfin server to connect Jellyfin for Android TV.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_muted()))
+                v.space()
+                action_button(mut v, "atv_toggle", "checkmark", "Enable server", .Hug, 32.0, 0u64, .ToggleServe)
+            }
+        }
+        v.row("atv_auto_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_pill(mut v, "atv_auto_pill", if s.serve_autostart { "checkmark.circle.fill" } else { "clock" }, if s.serve_autostart { "Starts at sign-in" } else { "Not started at sign-in" }, if s.serve_autostart { c_good() } else { c_faint() }, 10.5)
+            v.text("atv_auto_txt", "The background server runs torlink.exe --serve at sign-in with no window so Android TV can reach Torlink after a reboot.".clone(), small_st)
+            v.space()
+            action_button(mut v, "atv_auto_btn", if s.serve_autostart { "xmark" } else { "checkmark" }, if s.serve_autostart { "Disable sign-in" } else { "Run at sign-in" }, .Hug, 32.0, 1u64, .ToggleServeAutostart)
+        }
+        v.row("atv_ts_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if ts_ok {
+                icon_pill(mut v, "atv_ts_pill", "checkmark.circle.fill", "Tailscale connected", c_good(), 10.5)
+                let detail = "IP ${s.tailscale.ip}  �  ${s.tailscale.dns}  �  ${s.tailscale.tailnet}".clone()
+                v.text("atv_ts_txt", truncate(detail, 82u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+            } else if !s.tailscale.installed {
+                icon_pill(mut v, "atv_ts_pill", "exclamationmark.triangle.fill", "Tailscale not found", c_warn(), 10.5)
+                v.text("atv_ts_txt", "Install Tailscale on the PC and TV (or enable LAN access below) so the TV can reach Torlink.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_muted()))
+            } else {
+                let st = "Tailscale ${s.tailscale.state}".clone()
+                icon_pill(mut v, "atv_ts_pill", "exclamationmark.triangle.fill", st, c_warn(), 10.5)
+                v.text("atv_ts_txt", "Open Tailscale and connect to your tailnet, then press Refresh.".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_muted()))
+            }
+            v.space()
+            action_button(mut v, "atv_refresh", "arrow.clockwise", "Refresh", .Hug, 32.0, 1u64, .ServeRefresh)
+        }
+        v.row("atv_net_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if s.serve_cfg.allow_lan {
+                icon_pill(mut v, "atv_net_pill", "exclamationmark.triangle.fill", "LAN access allowed", c_warn(), 10.5)
+                v.text("atv_net_txt", "Any local-network TV can reach the login page. Use only on trusted networks.".clone(), small_st)
+            } else {
+                icon_pill(mut v, "atv_net_pill", "checkmark.circle.fill", "Tailscale + localhost only", c_good(), 10.5)
+                v.text("atv_net_txt", "TVs outside Tailscale are refused with 403. Enable LAN only if the TV is not on Tailscale.".clone(), small_st)
+            }
+            v.space()
+            action_button(mut v, "atv_net_btn", if s.serve_cfg.allow_lan { "checkmark" } else { "globe" }, if s.serve_cfg.allow_lan { "Tailscale only" } else { "Allow LAN" }, .Hug, 32.0, 1u64, .ServeToggleLan)
+        }
+        v.row("atv_url_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("atv_url_lbl", "Android TV server URL", lbl_st)
+            let url_st = v.style(ui.Style {
+                bg: .Some(c_field()),
+                border_w: 1.0,
+                border: .Some(c_border_hi()),
+                radius: 8.0,
+                pad: ui.Insets.xy(10.0, 6.0),
+            })
+            v.row("atv_url_box", ui.Box { w: .Hug, h: .Hug, align: .Center, style: url_st }) { mut v =>
+                v.text("atv_url", url.clone(), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_cyan()))
+            }
+            action_button(mut v, "atv_copy_url", "link", "Copy URL", .Hug, 32.0, 1u64, .ServeCopyUrl)
+            action_button(mut v, "atv_copy_setup_top", "key", "Copy setup + login", .Hug, 32.0, 1u64, .ServeCopyAndroidTv)
+        }
+        if ts_ok && !magic.is_empty() && magic != url {
+            let alt = "MagicDNS address: ${magic}".clone()
+            v.text("atv_magic", alt, small_st)
+        }
+        let guide_st = v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(c_field(), c_cyan(), 0.08)),
+            border_w: 1.0,
+            border: .Some(c_cyan().scale_alpha(0.35)),
+            radius: 10.0,
+            pad: ui.Insets.xy(12.0, 9.0),
+            animate: true,
+        })
+        v.col("atv_guide_box", ui.Box { h: .Hug, gap: 6.0, style: guide_st }) { mut v =>
+            v.row("atv_guide_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                icon_pill(mut v, "atv_guide_pill", "info.circle", "Setup on Android TV", c_cyan(), 10.0)
+                v.text("atv_guide_url", "Use ${url} in Jellyfin for Android TV".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+                v.space()
+                action_button(mut v, "atv_copy_setup", "key", "Copy setup + login", .Hug, 30.0, 1u64, .ServeCopyAndroidTv)
+            }
+            v.text("atv_step1", "1. Install Jellyfin for Android TV on the TV and connect it to the same Tailscale tailnet (or enable LAN access above).".clone(), desc_st)
+            v.text("atv_step2", "2. Choose Add Server and enter ${url}".clone(), desc_st)
+            if ts_ok && !magic.is_empty() && magic != url {
+                v.text("atv_step2b", "MagicDNS works too: ${magic}".clone(), small_st)
+            }
+            v.text("atv_step3", "3. Quick Connect is unavailable: the app automatically switches to Username and Password. Enter the credentials below and sign in.".clone(), desc_st)
+            v.text("atv_step4", "4. Home shows Continue Watching, Next Up, Latest and My Media with Movies / TV Shows; playback uses direct play and sidecar subtitles.".clone(), small_st)
+        }
+        v.row("atv_cred_row", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            v.text("atv_u_lbl", "Username", lbl_st)
+            let f_st = field_style(mut v)
+            let spec_u = ui.FieldSpec { w: .Fixed { pt: 130.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("atv_user", "torlink", s.serve_user_input.clone(), spec_u, |move text| Msg.ServeUserChanged(text))
+            v.text("atv_p_lbl", "Password", lbl_st)
+            let spec_p = ui.FieldSpec { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("atv_pass", "password", s.serve_pass_input.clone(), spec_p, |move text| Msg.ServePassChanged(text))
+            v.text("atv_port_lbl", "Port", lbl_st)
+            let spec_port = ui.FieldSpec { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(12.5, ui.FACE_REGULAR)) }
+            v.field("atv_port", "8096", s.serve_port_input.clone(), spec_port, |move text| Msg.ServePortChanged(text))
+            v.space()
+            action_button(mut v, "atv_save", "checkmark", "Save", .Hug, 36.0, 1u64, .ServeSaveSettings)
+            action_button(mut v, "atv_gen", "arrow.triangle.2.circlepath", "Generate password", .Hug, 36.0, 1u64, .ServeGeneratePassword)
+        }
+        if !s.serve_msg.is_empty() {
+            let mc = if s.serve_msg_ok { c_good() } else { c_bad() }
+            v.row("atv_msg_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.system_symbol("atv_msg_ic", if s.serve_msg_ok { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, 15.0, 12.0, 1u8, ui.IconTint.Color { color: mc })
+                v.text("atv_msg", s.serve_msg.clone(), ts(mut v, 12.0, ui.FACE_MEDIUM, mc))
+            }
+        }
+        v.row("atv_lib_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let lib_c = if s.serve_status.scan_ok { c_cyan() } else { c_warn() }
+            let lib_txt = "Library: ${s.serve_status.movies} movies  �  ${s.serve_status.series} series  �  ${s.serve_status.episodes} episodes".clone()
+            icon_pill(mut v, "atv_lib_pill", "video.fill", lib_txt, lib_c, 10.5)
+            let dir = "Serving video files from ${s.serve_cfg.media_dir} (rescanned automatically)".clone()
+            v.text("atv_lib_txt", truncate(dir, 82u64), small_st)
+        }
+        v.row("atv_clients_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("atv_clients_title", "Android TV devices", lbl_st)
+            let atv_pill_label = if atv_active > 0u64 { "${atv_active} active  �  ${atv_known} known" } else { "0 active  �  ${atv_known} known" }
+            icon_pill(mut v, "atv_clients_pill", "tv", atv_pill_label, if atv_active > 0u64 { c_good() } else { c_faint() }, 10.5)
+            v.space()
+            let hint = if ts_ok && running { "Add the URL in Jellyfin for Android TV, then sign in as Username/Password.".clone() } else if running { "Connect Tailscale on the TV/PC or allow LAN so the TV can reach Torlink.".clone() } else { "Enable the server to accept Jellyfin Android TV connections.".clone() }
+            v.text("atv_clients_hint", truncate(hint, 48u64), small_st)
+            if atv_known > 0u64 {
+                action_button(mut v, "atv_revoke_tv", "xmark.circle", "Sign out TV devices", .Hug, 28.0, 1u64, .ServeRevokeAndroidTv)
+            }
+        }
+        if atv_known == 0u64 {
+            v.text("atv_clients_empty", "No Android TV devices yet. Add ${url} in Jellyfin for Android TV and sign in; the TV appears here with online, live socket and playback status.".clone(), desc_st)
+        } else {
+            for i in 0..s.serve_status.clients.len() {
+                let c = s.serve_status.clients[i].clone()
+                if serve_client_is_android_tv(c.clone()) {
+                    let c_col = if c.active { c_good() } else { c_faint() }
+                    let dev = if c.device.is_empty() { c.client.clone() } else if c.client.is_empty() { c.device.clone() } else { "${c.client}  �  ${c.device}".clone() }
+                    let state_txt = if c.playing {
+                        if c.paused { "Paused ${truncate(c.item.clone(), 34u64)}" } else { "Playing ${truncate(c.item.clone(), 34u64)}" }
+                    } else if c.active {
+                        "Online".clone()
+                    } else if c.last_seen > 0u64 {
+                        "Last seen ${format_relative(c.last_seen, s.now_secs)}".clone()
+                    } else {
+                        "Saved login".clone()
+                    }
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(if c.active { c_card().scale_alpha(0.95) } else { c_panel().scale_alpha(0.6) }),
+                        border_w: 1.0,
+                        border: .Some(if c.active { c_col.scale_alpha(0.35) } else { c_border() }),
+                        radius: 9.0,
+                        pad: ui.Insets.xy(10.0, 7.0),
+                    })
+                    v.row("atv_client_${i}", ui.Box { h: .Hug, align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                        v.system_symbol("atv_client_ic", if c.playing { "play.circle.fill" } else { "play.circle" }, 16.0, 12.5, 1u8, ui.IconTint.Color { color: if c.playing { c_accent2() } else { c_col } })
+                        v.text("atv_client_name", truncate(dev, 42u64), ts(mut v, 12.0, ui.FACE_SEMIBOLD, c_text()))
+                        let meta = "user ${c.user}  �  ${c.ip}".clone()
+                        v.text("atv_client_meta", truncate(meta, 42u64), small_st)
+                        v.space()
+                        if c.ws { icon_pill(mut v, "atv_client_ws", "bolt.fill", "Live socket", c_accent2(), 9.0) }
+                        if c.active { icon_pill(mut v, "atv_client_active", "checkmark.circle.fill", "Active", c_good(), 9.0) }
+                        v.text("atv_client_state", state_txt, ts(mut v, 11.0, ui.FACE_MEDIUM, if c.playing { c_accent2() } else { c_col }))
+                        let revoke_key = if c.device_id.is_empty() { c.client.clone() } else { c.device_id.clone() }
+                        action_button(mut v, "atv_client_rev_${i}", "xmark.circle", "Revoke", .Hug, 26.0, 1u64, .ServeRevokeClient(revoke_key))
+                    }
+                }
+            }
+        }
+        v.text("atv_other_hint", "Streamyfin phone clients and other Jellyfin apps are managed in the Streamyfin & integrations section.".clone(), small_st)
+    }
+}
+
 fn draw_local_settings_card(s: AppState, mut v: ui.View<Msg>) {
     let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
     let small_st = ts(mut v, 11.0, ui.FACE_REGULAR, c_faint())
@@ -2501,6 +2697,7 @@ fn settings_section_symbol(sec: u64) -> str {
         SETTINGS_SEC_UPDATES => "arrow.down.circle".clone(),
         SETTINGS_SEC_APP => "tray".clone(),
         SETTINGS_SEC_STREAMYFIN => "play.circle".clone(),
+        SETTINGS_SEC_ANDROIDTV => "tv".clone(),
         SETTINGS_SEC_SEARCH => "magnifyingglass".clone(),
         SETTINGS_SEC_STREAMING => "tv".clone(),
         SETTINGS_SEC_LIBRARY => "folder".clone(),
@@ -2516,6 +2713,7 @@ fn settings_section_title(sec: u64) -> str {
         SETTINGS_SEC_UPDATES => "Updates".clone(),
         SETTINGS_SEC_APP => "App & system".clone(),
         SETTINGS_SEC_STREAMYFIN => "Streamyfin & integrations".clone(),
+        SETTINGS_SEC_ANDROIDTV => "Jellyfin Android TV".clone(),
         SETTINGS_SEC_SEARCH => "Search & Marlin API".clone(),
         SETTINGS_SEC_STREAMING => "Streaming & TMDB".clone(),
         SETTINGS_SEC_LIBRARY => "Local Library".clone(),
@@ -2532,6 +2730,7 @@ fn settings_section_subtitle(sec: u64) -> str {
         SETTINGS_SEC_UPDATES => "Check for new Torlink releases, background download staging and restart prompts.".clone(),
         SETTINGS_SEC_APP => "Installed edition, tray and startup behavior, background prefetch service and caches.".clone(),
         SETTINGS_SEC_STREAMYFIN => "Jellyfin-compatible server, Tailscale QR pairing, Streamystats, Seerr and Marlin integration setup.".clone(),
+        SETTINGS_SEC_ANDROIDTV => "Connect Jellyfin for Android TV, copy the TV setup and login, manage credentials and sign out TV devices.".clone(),
         SETTINGS_SEC_SEARCH => "Aliases, inline filters, saved searches, search analytics, Marlin token protection and admin index endpoints.".clone(),
         SETTINGS_SEC_STREAMING => "TMDB API key, metadata language, stream provider, embedded player and WebView behavior.".clone(),
         SETTINGS_SEC_LIBRARY => "Organizer, FFmpeg fallback, bundled mpv theater, subtitle sidecars and OpenSubtitles.".clone(),
@@ -2548,6 +2747,7 @@ fn settings_section_tone(sec: u64) -> ui.Color {
         SETTINGS_SEC_UPDATES => c_warn(),
         SETTINGS_SEC_APP => c_cyan(),
         SETTINGS_SEC_STREAMYFIN => c_accent2(),
+        SETTINGS_SEC_ANDROIDTV => c_cyan(),
         SETTINGS_SEC_SEARCH => c_purple(),
         SETTINGS_SEC_STREAMING => ui.Color.srgb(244u8, 114u8, 182u8, 1.0),
         SETTINGS_SEC_LIBRARY => c_good(),
@@ -2725,6 +2925,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let show_updates = f.is_empty() || local_contains_ci("updates update version auto install restart release changelog".clone(), f.clone())
     let show_app = f.is_empty() || local_contains_ci("app system tray close notifications single instance background prefetch cache data folder installed portable".clone(), f.clone())
     let show_serve = f.is_empty() || local_contains_ci("streamyfin server jellyfin tailscale qr pair client lan password port access streamystats seerr marlin integrations".clone(), f.clone())
+    let show_androidtv = f.is_empty() || local_contains_ci("android tv androidtv jellyfin tv television shield living room quick connect tv app connect device playback login credentials".clone(), f.clone())
     let show_search = f.is_empty() || local_contains_ci("search marlin aliases synonyms saved token filters analytics trending index bookmarks history".clone(), f.clone())
     let show_stream = f.is_empty() || local_contains_ci("streaming tmdb api key metadata language source webview player theater".clone(), f.clone())
     let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles opensubtitles organize organizer rescan theater player mpv".clone(), f.clone())
@@ -2738,6 +2939,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     if show_updates { matched += 1u64 }
     if show_app { matched += 1u64 }
     if show_serve { matched += 1u64 }
+    if show_androidtv { matched += 1u64 }
     if show_search { matched += 1u64 }
     if show_stream { matched += 1u64 }
     if show_ai { matched += 1u64 }
@@ -2749,6 +2951,8 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let u_badge = if searching { if show_updates { "match".clone() } else { "".clone() } } else if s.update_available { "New".clone() } else { "".clone() }
     let a_badge = if searching { if show_app { "match".clone() } else { "".clone() } } else if !s.installed_app { "Portable".clone() } else { "".clone() }
     let sy_badge = if searching { if show_serve { "match".clone() } else { "".clone() } } else if s.serve_status.running { "Live".clone() } else if s.serve_cfg.enabled { "Starting".clone() } else { "Off".clone() }
+    let atv_known = serve_android_tv_count(s.serve_status.clone())
+    let atv_badge = if searching { if show_androidtv { "match".clone() } else { "".clone() } } else if s.serve_status.running { if atv_known > 0u64 { "${atv_known} TV".clone() } else { "Live".clone() } } else if s.serve_cfg.enabled { "Starting".clone() } else { "Off".clone() }
     let se_badge = if searching { if show_search { "match".clone() } else { "".clone() } } else if !s.marlin_token_input.trim().is_empty() { "Token".clone() } else { "".clone() }
     let st_badge = if searching { if show_stream { "match".clone() } else { "".clone() } } else if s.stream_data.api_key.is_empty() { "Setup".clone() } else { "".clone() }
     let li_badge = if searching { if show_local { "match".clone() } else { "".clone() } } else { "${s.local_items.len()}".clone() }
@@ -2811,6 +3015,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
                     v.spacer("set_nav_gap1", .Fill, .Fixed { pt: 2.0 })
                     settings_nav_group(mut v, "sg_integrations", "INTEGRATIONS".clone())
                     settings_nav_item(mut v, "set_nav_streamyfin", "play.circle", "Streamyfin server", SETTINGS_SEC_STREAMYFIN, !searching && selected == SETTINGS_SEC_STREAMYFIN, settings_section_tone(SETTINGS_SEC_STREAMYFIN), sy_badge.clone(), if s.serve_status.running { c_good() } else if s.serve_cfg.enabled { c_warn() } else { c_faint() })
+                    settings_nav_item(mut v, "set_nav_androidtv", "tv", "Jellyfin Android TV", SETTINGS_SEC_ANDROIDTV, !searching && selected == SETTINGS_SEC_ANDROIDTV, settings_section_tone(SETTINGS_SEC_ANDROIDTV), atv_badge.clone(), if s.serve_status.running { c_good() } else if s.serve_cfg.enabled { c_warn() } else { c_faint() })
                     settings_nav_item(mut v, "set_nav_search", "magnifyingglass", "Search & Marlin", SETTINGS_SEC_SEARCH, !searching && selected == SETTINGS_SEC_SEARCH, settings_section_tone(SETTINGS_SEC_SEARCH), se_badge.clone(), if !s.marlin_token_input.trim().is_empty() { c_good() } else { c_faint() })
                     settings_nav_item(mut v, "set_nav_streaming", "tv", "Streaming & TMDB", SETTINGS_SEC_STREAMING, !searching && selected == SETTINGS_SEC_STREAMING, settings_section_tone(SETTINGS_SEC_STREAMING), st_badge.clone(), if s.stream_data.api_key.is_empty() { c_warn() } else { c_good() })
                     v.spacer("set_nav_gap2", .Fill, .Fixed { pt: 2.0 })
@@ -2858,6 +3063,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
                         if show_updates { draw_update_card(s, mut v) }
                         if show_app { draw_app_system_card(s, mut v) }
                         if show_serve { draw_streamyfin_card(s, mut v) }
+                        if show_androidtv { draw_android_tv_settings_card(s, mut v) }
                         if show_search { draw_search_settings_card(s, mut v) }
                         if show_stream { draw_stream_settings_card(s, mut v) }
                         if show_ai { draw_ai_settings_card(s, mut v) }
@@ -2873,6 +3079,8 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
                         draw_app_system_card(s, mut v)
                     } else if selected == SETTINGS_SEC_STREAMYFIN {
                         draw_streamyfin_card(s, mut v)
+                    } else if selected == SETTINGS_SEC_ANDROIDTV {
+                        draw_android_tv_settings_card(s, mut v)
                     } else if selected == SETTINGS_SEC_SEARCH {
                         draw_search_settings_card(s, mut v)
                     } else if selected == SETTINGS_SEC_STREAMING {

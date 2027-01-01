@@ -364,6 +364,54 @@ pub fn serve_magic_url(ts: TailscaleInfo, port: u64) -> str {
     "".clone()
 }
 
+fn serve_ci_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn serve_contains_ci(hay: str, needle: str) -> bool {
+    let n = needle.trim()
+    if n.is_empty() { return true }
+    let hb = std.bytes.of_str(hay.clone())
+    let nb = std.bytes.of_str(n.clone())
+    if nb.len() > hb.len() { return false }
+    for i in 0..(hb.len() - nb.len() + 1u64) {
+        let hit = true
+        for j in 0..nb.len() {
+            if serve_ci_byte(hb[i + j]) != serve_ci_byte(nb[j]) {
+                hit = false
+                break
+            }
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// True for Jellyfin for Android TV sessions reported by the server.
+pub fn serve_client_is_android_tv(c: ServeClientInfo) -> bool {
+    serve_contains_ci(c.client.clone(), "android tv".clone()) ||
+    serve_contains_ci(c.client.clone(), "androidtv".clone()) ||
+    serve_contains_ci(c.device.clone(), "android tv".clone()) ||
+    serve_contains_ci(c.device.clone(), "androidtv".clone())
+}
+
+pub fn serve_android_tv_count(status: ServeStatus) -> u64 {
+    let n = 0u64
+    for i in 0..status.clients.len() {
+        if serve_client_is_android_tv(status.clients[i].clone()) { n += 1u64 }
+    }
+    n
+}
+
+pub fn serve_android_tv_active(status: ServeStatus) -> u64 {
+    let n = 0u64
+    for i in 0..status.clients.len() {
+        let c = status.clients[i].clone()
+        if c.active && serve_client_is_android_tv(c.clone()) { n += 1u64 }
+    }
+    n
+}
+
 /// Launches the background server, replacing a still-running pre-update server
 /// whose status lacks the current API version (so new endpoints are picked up
 /// right after an automatic update).
@@ -454,6 +502,44 @@ pub fn serve_revoke_all() -> bool needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+/// Builds control-file revoke lines for every Android TV client in status.
+pub fn serve_android_tv_revoke_payload(status: ServeStatus) -> str {
+    let lines = "".clone()
+    for i in 0..status.clients.len() {
+        let c = status.clients[i].clone()
+        if serve_client_is_android_tv(c.clone()) {
+            let raw = if c.device_id.is_empty() { c.client.clone() } else { c.device_id.clone() }
+            let clean = raw.clone().replace("\t", " ").replace("\n", " ").replace("\r", " ").trim().clone()
+            if !clean.is_empty() {
+                lines.push("revoke\t")
+                lines.push(clean)
+                lines.push("\n")
+            }
+        }
+    }
+    lines
+}
+
+/// Signs out all Android TV sessions in one control-file write. Returns count queued.
+pub fn serve_revoke_android_tv(status: ServeStatus) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let lines = serve_android_tv_revoke_payload(status)
+    if lines.is_empty() { return 0u64 }
+    let count = lines.lines().len()
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return 0u64,
+    }
+    let path = serve_control_path()
+    let previous = match serve_read_text(path.clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    match (try std.sys.write_text(path, "${previous}${lines}".clone())) {
+        .Ok(_) => count,
+        .Err(_) => 0u64,
+    }
+}
+
 pub fn serve_qr_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\serve-qr.png".clone()
 }
@@ -493,4 +579,29 @@ test "Streamyfin URL falls back to localhost without Tailscale" {
     assert serve_public_url(ts.clone(), 8096u64) == "http://127.0.0.1:8096"
     let missing = TailscaleInfo {}
     assert !tailscale_connected(missing.clone())
+}
+
+test "Android TV clients are recognized in server status" {
+    let tv = ServeClientInfo { client: "Jellyfin for Android TV".clone(), device: "NVIDIA Shield".clone(), active: true }
+    let tv2 = ServeClientInfo { client: "Other".clone(), device: "Android TV".clone() }
+    let phone = ServeClientInfo { client: "Streamyfin".clone(), device: "Pixel 8".clone(), active: true }
+    assert serve_client_is_android_tv(tv.clone())
+    assert serve_client_is_android_tv(tv2.clone())
+    assert !serve_client_is_android_tv(phone.clone())
+    let status = ServeStatus { active_clients: 1u64, known_clients: 3u64, clients: [tv, tv2, phone] }
+    assert serve_android_tv_count(status.clone()) == 2u64
+    assert serve_android_tv_active(status.clone()) == 1u64
+    let tvs = ServeStatus {
+        active_clients: 1u64,
+        known_clients: 3u64,
+        clients: [
+            ServeClientInfo { client: "Jellyfin for Android TV".clone(), device_id: "tv-shield".clone() },
+            ServeClientInfo { client: "Jellyfin for Android TV".clone(), device: "Bedroom TV".clone(), device_id: "".clone() },
+            ServeClientInfo { client: "Streamyfin".clone(), device_id: "phone".clone() },
+        ],
+    }
+    let payload = serve_android_tv_revoke_payload(tvs)
+    assert payload.contains("revoke\ttv-shield\n")
+    assert payload.contains("revoke\tJellyfin for Android TV\n")
+    assert !payload.contains("phone")
 }

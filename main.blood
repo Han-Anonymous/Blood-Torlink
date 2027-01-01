@@ -1659,7 +1659,7 @@ fn serve_save_inputs(mut s: AppState) needs { std.sys.Env, std.sys.Fs, ServeSys,
             s.serve_relaunch_at = s.ticks + 5u64
             s.serve_msg = "Saved - starting server on port ${port}...".clone()
         } else if creds_changed {
-            s.serve_msg = "Saved - Streamyfin will ask clients to sign in again.".clone()
+            s.serve_msg = "Saved - Streamyfin and Android TV clients will need to sign in again.".clone()
         } else {
             s.serve_msg = "Server settings saved.".clone()
         }
@@ -2981,9 +2981,9 @@ fn handle_msg(
                 let _ = serve_set_autostart(false)
                 s.serve_autostart = false
                 s.serve_relaunch_at = 0u64
-                s.serve_msg = "Streamyfin server disabled.".clone()
+                s.serve_msg = "Jellyfin server disabled.".clone()
                 s.serve_msg_ok = true
-                set_notice(mut s, "Streamyfin server disabled.", 0u64)
+                set_notice(mut s, "Jellyfin server disabled.", 0u64)
             } else {
                 s.serve_cfg.enabled = true
                 s.serve_meta_tick = 0u64
@@ -2994,13 +2994,13 @@ fn handle_msg(
                 s.serve_relaunch_at = 0u64
                 if serve_launch_fresh(s.serve_status.clone()) == 1 {
                     s.serve_notify_pending = true
-                    s.serve_msg = "Streamyfin server started - connect from Streamyfin with the URL below.".clone()
+                    s.serve_msg = "Jellyfin server started - connect from Streamyfin or Jellyfin Android TV with the URL below.".clone()
                     s.serve_msg_ok = true
-                    set_notice(mut s, "Streamyfin server starting in the background...", 2u64)
+                    set_notice(mut s, "Jellyfin server starting in the background...", 2u64)
                 } else {
-                    s.serve_msg = "Could not start the Streamyfin server process.".clone()
+                    s.serve_msg = "Could not start the Jellyfin server process.".clone()
                     s.serve_msg_ok = false
-                    set_notice(mut s, "Could not start the Streamyfin server.", 3u64)
+                    set_notice(mut s, "Could not start the Jellyfin server.", 3u64)
                 }
             }
         }
@@ -3057,6 +3057,29 @@ fn handle_msg(
                 set_notice(mut s, "Could not write to the clipboard.", 3u64)
             }
         }
+        Msg.ServeCopyAndroidTv => {
+            let url = serve_display_url(s)
+            let magic = serve_magic_url(s.tailscale.clone(), s.serve_cfg.port)
+            let alt = if !magic.is_empty() && magic != url { "\nMagicDNS URL: ${magic}" } else { "" }
+            let text = "Jellyfin Android TV\nServer URL: ${url}${alt}\nUsername: ${s.serve_cfg.username}\nPassword: ${s.serve_cfg.password}\n\nOn the TV: install Jellyfin for Android TV, choose Add Server, enter the server URL above, then choose Username/Password (Quick Connect is disabled) and sign in with the credentials above.".clone()
+            if copy_text(text) {
+                set_notice(mut s, "Copied Android TV URL, login and setup steps.", 1u64)
+            } else {
+                set_notice(mut s, "Could not write to the clipboard.", 3u64)
+            }
+        }
+        Msg.ServeRevokeAndroidTv => {
+            let count = serve_revoke_android_tv(s.serve_status.clone())
+            if count > 0u64 {
+                s.serve_msg = "Signed out ${count} Android TV device(s).".clone()
+                s.serve_msg_ok = true
+                s.serve_last_tick = 0u64
+                set_notice(mut s, "Signed out ${count} Android TV device(s).", 1u64)
+            } else {
+                s.serve_msg = "No Android TV devices to sign out.".clone()
+                s.serve_msg_ok = false
+            }
+        }
         Msg.ServeCopyStatsUrl => {
             let url = serve_display_url(s)
             if copy_text(url.clone()) {
@@ -3087,7 +3110,7 @@ fn handle_msg(
                 s.serve_msg = "Client revoked - its session will be signed out now.".clone()
                 s.serve_msg_ok = true
                 s.serve_last_tick = 0u64
-                set_notice(mut s, "Revoked Streamyfin client session.", 1u64)
+                set_notice(mut s, "Revoked client session.", 1u64)
             } else {
                 s.serve_msg = "Could not revoke that client.".clone()
                 s.serve_msg_ok = false
@@ -3095,10 +3118,10 @@ fn handle_msg(
         }
         Msg.ServeRevokeAll => {
             if serve_revoke_all() {
-                s.serve_msg = "All Streamyfin clients have been signed out.".clone()
+                s.serve_msg = "All Jellyfin clients have been signed out.".clone()
                 s.serve_msg_ok = true
                 s.serve_last_tick = 0u64
-                set_notice(mut s, "Signed out all Streamyfin clients.", 1u64)
+                set_notice(mut s, "Signed out all Jellyfin clients.", 1u64)
             } else {
                 s.serve_msg = "Could not sign out clients.".clone()
                 s.serve_msg_ok = false

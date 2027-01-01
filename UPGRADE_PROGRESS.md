@@ -463,3 +463,15 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verification: validated every response used by Android TV against generated `jellyfin-sdk-kotlin` model required fields/booleans/enums via a recursive DTO checker; tested login, `/Users/Me`, `/UserViews` (DisplayPreferencesId), `/Users/{uid}/Items/Latest`, `/UserItems/Resume` (Video vs Audio), `/Shows/NextUp` + series fallback, `/Shows/{id}/Seasons|Episodes`, `/Genres`, `/Items/{id}/Similar`, `/Items/{id}/PlaybackInfo` POST, stream Range (206), subtitle stream, item images, played/favorite sync, DisplayPreferences persistence across server restart, `/Sessions` with active now-playing item, WebSocket `ForceKeepAlive` + 3.7 s idle keepalive/ping, and Quick Connect fallback. Old profile without display-prefs file migrated cleanly.
 - Verification baseline: `blood check`, `blood test` (41/41), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.23**.
+
+---
+
+# v0.12.24 - Jellyfin Android TV settings
+
+- [x] Added a dedicated **Settings > Jellyfin Android TV** section under Integrations (new `SETTINGS_SEC_ANDROIDTV`, sidebar entry with live/off badge and Android TV client count, searchable via Android TV / Jellyfin TV / TV / Quick Connect keywords).
+- [x] Added Android TV connection management: server enable/stop, starts-at-sign-in toggle, fresh status + Tailscale refresh, Tailscale-only/Allow LAN toggle, TV server URL + MagicDNS, numbered Android TV setup steps, and editable username/password/port fields with Save and Generate password (shared with the Jellyfin/Streamyfin server settings).
+- [x] Added **Copy setup + login**: copies the Android TV server URL, MagicDNS alternative, username, password and step-by-step TV login instructions to the clipboard in one action.
+- [x] Added an **Android TV devices** list filtered from server status (`serve_client_is_android_tv` detects Jellyfin for Android TV client/device names): shows active/TV count, device/client names, user, IP, live socket, active/playing/paused/last-seen state, per-device **Revoke**, and **Sign out TV devices** (batch control-file revoke via `serve_revoke_android_tv`). Streamyfin/other clients remain in Streamyfin & integrations.
+- [x] Generalized shared server status/notices from Streamyfin-only wording to Jellyfin-server wording where Android TV also uses them; added unit test for Android TV client detection/count/active counts.
+- Verification baseline: `blood check`, `blood test` (42/42), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.24**.

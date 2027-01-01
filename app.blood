@@ -119,6 +119,8 @@ pub enum Msg {
     ServeGeneratePassword,
     ServeCopyUrl,
     ServeCopyLogin,
+    ServeCopyAndroidTv,
+    ServeRevokeAndroidTv,
     ServeCopyStatsUrl,
     SeerrRefreshRequests,
     ServeRefresh,

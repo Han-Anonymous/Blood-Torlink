@@ -47,7 +47,7 @@
 #define LIB_COLLECTIONS_ID "10000000000000000000000000000003"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
-#define TSERVER_API_VERSION 9
+#define TSERVER_API_VERSION 10
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -2676,6 +2676,47 @@ static int send_all(SOCKET s, const char *data, size_t len) {
     return 1;
 }
 
+static int uuid_hex_char(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* Jellyfin SDK/JVM URL builders serialize UUIDs with hyphens (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx),
+   while Torlink stores 32-hex IDs. Normalize UUID-shaped tokens in paths/queries in place. */
+static void normalize_uuids_in_place(char *s) {
+    if (!s || !s[0]) return;
+    size_t len = strlen(s);
+    size_t i = 0;
+    while (i + 36u <= len) {
+        int ok = 1;
+        for (size_t j = 0; j < 36u; j++) {
+            char c = s[i + j];
+            if (j == 8u || j == 13u || j == 18u || j == 23u) {
+                if (c != '-') { ok = 0; break; }
+            } else if (!uuid_hex_char(c)) {
+                ok = 0; break;
+            }
+        }
+        if (ok) {
+            int before_ok = (i == 0u) || !isalnum((unsigned char)s[i - 1u]);
+            int after_ok = (i + 36u == len) || !isalnum((unsigned char)s[i + 36u]);
+            if (before_ok && after_ok) {
+                size_t w = i;
+                for (size_t j = 0; j < 36u; j++) {
+                    char c = s[i + j];
+                    if (j == 8u || j == 13u || j == 18u || j == 23u) continue;
+                    if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+                    s[w++] = c;
+                }
+                memmove(s + w, s + i + 36u, len - (i + 36u) + 1u);
+                len -= 4u;
+                i = w;
+                continue;
+            }
+        }
+        i++;
+    }
+}
+
 static const char *status_text(int code) {
     switch (code) {
         case 200: return "OK";
@@ -2765,8 +2806,10 @@ static int req_query(const Req *r, const char *key, char *out, size_t cap) {
         char kbuf[128];
         url_decode_n(p, (size_t)(kend - p), kbuf, sizeof(kbuf));
         if (streqi(kbuf, key)) {
-            if (eq) url_decode_n(eq + 1, (size_t)(end - (eq + 1)), out, cap);
-            else if (cap) out[0] = 0;
+            if (eq) {
+                url_decode_n(eq + 1, (size_t)(end - (eq + 1)), out, cap);
+                normalize_uuids_in_place(out);
+            } else if (cap) out[0] = 0;
             return 1;
         }
         if (!amp) break;
@@ -3613,6 +3656,7 @@ static int req_query_join(const Req *r, const char *key, char *out, size_t cap) 
             if (eq) {
                 char val[512];
                 url_decode_n(eq + 1, (size_t)(end - (eq + 1)), val, sizeof(val));
+                normalize_uuids_in_place(val);
                 char *v = val;
                 while (*v == ' ') v++;
                 size_t vl = strlen(v);
@@ -7065,6 +7109,7 @@ static void update_session_playback(Req *r, Session *sess, int kind) {
     int paused = 0;
     if (r->body) {
         json_str_value(r->body, "ItemId", item_id, sizeof(item_id));
+        normalize_uuids_in_place(item_id);
         json_i64_value(r->body, "PositionTicks", &pos);
         json_bool_value(r->body, "IsPaused", &paused);
     }
@@ -8091,6 +8136,8 @@ static void handle_client(SOCKET sock, struct sockaddr_in addr) {
         *q = 0;
     }
     url_decode_n(r->target, strlen(r->target), r->path, sizeof(r->path));
+    normalize_uuids_in_place(r->path);
+    normalize_uuids_in_place(r->query);
     int header_bytes = 0;
     for (;;) {
         if (!rx_read_line(rx, line, sizeof(line))) break;

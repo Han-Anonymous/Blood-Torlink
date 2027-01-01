@@ -488,3 +488,15 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Added unit tests for managed-media manifest cleaning/dedupe and aria2 `files` path parsing; verified on an isolated profile with a manifest-listed managed movie plus unrelated videos in the download folder and a separate personal folder: organizer linked only the managed movie; server (with malicious `media_dir`/`library_dir` in `serve.json`) exposed only the managed movie, ignored personal/outside videos in search/latest/items, returned no `Path` or system paths in any response, and streamed only the managed file. Privacy test profile cleaned up.
 - Verification baseline: `blood check`, `blood test` (43/43), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.25**.
+
+---
+
+# v0.12.26 - Android TV hyphenated UUID compatibility
+
+- [x] Root cause of Android TV home/library/details/image/click failures: Jellyfin SDK on JVM/Android TV (`java.util.UUID`) serializes UUID path/query/body IDs with hyphens, while Torlink stored/compared 32-hex IDs. Images returned 404 for hyphenated `/Items/{uuid}/Images/{type}`, details returned 404 for hyphenated `/Items/{uuid}` (so clicks bounced straight back), `parentId`/`seriesId`/`seasonId`/`startItemId` queries missed library/series IDs, and `Sessions/Playing` body `ItemId` was not matched for progress/played tracking.
+- [x] Added `normalize_uuids_in_place` in `native/torlink_serve.c` and applied it to decoded request paths, query values (`req_query` / `req_query_join`), and playback report body `ItemId`. Hyphenated UUIDs are converted to Torlink's 32-hex lowercase form while preserving non-UUID strings such as display-preference IDs and 32-hex IDs.
+- [x] Now Android TV works end-to-end: home Latest rows, My Media library tiles (posters + navigation), branch browsing (`parentId`), details screen on click, seasons/episodes, Next Up by `seriesId`, item/playback images, `PlaybackInfo`, hyphenated `/Videos/{id}/stream` URLs, played/favorite updates, DisplayPreferences and `Sessions/Playing*` item matching.
+- [x] Server API version bumped to 10 (`TSERVER_API_VERSION` / `SERVE_API_VERSION`) so pre-update background servers restart with UUID compatibility automatically; updated README/version 0.12.26.
+- Verification: isolated profile with a managed movie + series + unrelated personal video: organizer linked only managed files; simulated Android TV SDK requests using hyphenated UUIDs for `/Users/{id}/Views`, `/UserViews`, `/Items/Latest?parentId=`, `/Items?parentId=`, `/Items/{id}` detail, `/Items/{id}/Images/Primary`, `/Items/{id}/PlaybackInfo`, `/Videos/{id}/stream`, `/Sessions/Playing` with hyphenated body `ItemId` -> Resume progress, `/UserPlayedItems`/`UserFavoriteItems`, `/Shows/{id}/Seasons|Episodes`, `/Shows/NextUp?seriesId=`, episode PlaybackInfo and `/DisplayPreferences/{id}` all succeeded; privacy checks still blocked personal/outside media and omitted filesystem paths.
+- Verification baseline: `blood check`, `blood test` (43/43), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.26**.

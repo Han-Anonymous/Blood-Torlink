@@ -37,6 +37,22 @@ fn pick_folder_dialog(start: str) -> Option<str> needs { ui.desktop.Host } {
     }
 }
 
+fn pick_subtitle_dialog(start: str) -> Option<str> needs { ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Choose subtitle file"),
+        prompt: .Some("Load subtitle"),
+        directory: if start.is_empty() { Option<str>.None } else { .Some(start.clone()) },
+        can_choose_files: true,
+        can_choose_directories: false,
+        allows_multiple: false,
+        allowed_extensions: ["srt", "vtt", "ass", "ssa"],
+    }
+    match (try ui.desktop.open_files(opts)) {
+        .Ok(.Some(paths)) => if paths.len() > 0u64 { .Some(paths[0u64].clone()) } else { .None },
+        _ => .None,
+    }
+}
+
 fn reveal_dir(path: str) -> Result<(), str> needs { ui.desktop.Host, std.sys.Fs, std.sys.Env } {
     let dir = if path.trim().is_empty() { data_dir() } else { path.trim().clone() }
     match (try std.sys.Fs.make_dir_all(dir.clone())) {
@@ -1133,13 +1149,108 @@ fn local_save_player_progress(mut s: AppState) needs { std.sys.Env, std.sys.Fs, 
     }
 }
 
+fn local_player_item(s: AppState) -> Option<LocalItem> {
+    if s.player_local_id.is_empty() { return .None }
+    local_item_by_id(s.local_items.clone(), s.player_local_id.clone())
+}
+
+fn local_apply_subtitle_file(mut s: AppState, src_path: str) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys } {
+    if !s.player_active || s.player_local_id.is_empty() {
+        set_notice(mut s, "Start a Local Library video before loading a subtitle.", 2u64)
+        return
+    }
+    let clean = src_path.trim().clone()
+    if local_sub_kind_from_path(clean.clone()).is_empty() {
+        set_notice(mut s, "Unsupported subtitle file - use .srt, .vtt, .ass or .ssa.", 3u64)
+        return
+    }
+    if !(std.sys.Fs.exists(clean.clone()) ?? false) {
+        set_notice(mut s, "Subtitle file was not found.", 3u64)
+        return
+    }
+    let found = local_player_item(s.clone())
+    if found is .None {
+        s.local_items = load_local_library()
+    }
+    let current = match local_player_item(s.clone()) {
+        .Some(it) => it,
+        .None => {
+            set_notice(mut s, "Could not find the playing Local Library item for this subtitle.", 3u64)
+            return
+        },
+    }
+    let dst = local_import_subtitle_target(current.path.clone(), clean.clone())
+    if dst.is_empty() {
+        set_notice(mut s, "Could not choose a subtitle path in the app library.", 3u64)
+        return
+    }
+    let same = std.text.ascii_lower_str(dst.clone()) == std.text.ascii_lower_str(clean.clone())
+    if !same {
+        if std.sys.Fs.exists(dst.clone()) ?? false {
+            match (try std.sys.Fs.remove(dst.clone())) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+        let sb = std.bytes.of_str(clean.clone())
+        let db = std.bytes.of_str(dst.clone())
+        if ServeSys.link_file(sb.view_of(), db.view_of()) == 0 {
+            set_notice(mut s, "Could not copy the subtitle into the app library.", 3u64)
+            return
+        }
+    }
+    local_rescan(mut s, false, false)
+    let sub_count = match local_item_by_id(s.local_items.clone(), current.id.clone()) {
+        .Some(fresh) => fresh.subs.len(),
+        .None => s.player_sub_count + 1u64,
+    }
+    let (_, dst_file) = local_split_path(dst.clone())
+    let (_, src_file) = local_split_path(clean.clone())
+    let label = if !dst_file.is_empty() { dst_file.clone() } else { src_file.clone() }
+    s.player_sub_count = sub_count
+    if s.player_native {
+        let pb = std.bytes.of_str(dst.clone())
+        if Mpv.add_sub(pb.view_of(), 1i32) == 1 {
+            s.player_subtitle_name = truncate(label.clone(), 48u64)
+            set_notice(mut s, "Subtitle loaded in native player and shared with Jellyfin/Android TV: ${truncate(label, 46u64)}", 1u64)
+        } else {
+            set_notice(mut s, "Subtitle was added to the library but the native player could not load it.", 3u64)
+        }
+    } else {
+        let codec = local_sub_kind_from_path(dst.clone())
+        if codec == "srt" || codec == "vtt" {
+            let data = local_sub_data_url(dst.clone(), codec.clone())
+            if data.is_empty() {
+                set_notice(mut s, "Subtitle was added to the library but could not be read for the embedded player.", 3u64)
+            } else {
+                let lang_raw = local_subtitle_lang_from_path(dst.clone())
+                let lang = if lang_raw.is_empty() { "und".clone() } else { lang_raw }
+                let lb = std.bytes.of_str(label.clone())
+                let gb = std.bytes.of_str(lang)
+                let durl = std.bytes.of_str(data)
+                if WebPlayer.add_sub(lb.view_of(), gb.view_of(), durl.view_of()) == 1 {
+                    s.player_subtitle_name = truncate(label.clone(), 48u64)
+                    set_notice(mut s, "Subtitle loaded in the local player and shared with Jellyfin/Android TV: ${truncate(label, 44u64)}", 1u64)
+                } else {
+                    set_notice(mut s, "Subtitle was added to the library but the embedded player could not load it.", 3u64)
+                }
+            }
+        } else {
+            s.player_subtitle_name = truncate(label.clone(), 48u64)
+            set_notice(mut s, "Subtitle added to the library for Jellyfin/Android TV; ASS/SSA tracks play in native mpv.", 2u64)
+        }
+    }
+}
+
 fn local_play_native(mut s: AppState, it: LocalItem) -> bool needs { Mpv, AppSys, ServeSys } {
     let start_ms = it.progress_ticks / 10000u64
     let audio_langs = local_probe_audio_langs(it.path.clone())
     let pref_lang = if audio_langs.is_empty() { "".clone() } else { audio_langs.split(",")[0u64].clone() }
+    let ordered_subs = local_subs_ordered(it.clone(), pref_lang.clone())
     let pb = std.bytes.of_str(it.path.clone())
     let ab = std.bytes.of_str(pref_lang)
-    if Mpv.play(pb.view_of(), start_ms, ab.view_of()) != 1 { return false }
+    let subs_b = std.bytes.of_str(local_subs_args(ordered_subs.clone()))
+    if Mpv.play(pb.view_of(), start_ms, ab.view_of(), subs_b.view_of()) != 1 { return false }
     let (folder, file) = local_split_path(it.path.clone())
     s.player_active = true
     s.player_embedded = true
@@ -1164,6 +1275,10 @@ fn local_play_native(mut s: AppState, it: LocalItem) -> bool needs { Mpv, AppSys
     s.player_local_id = it.id.clone()
     s.player_local_folder = folder
     s.player_local_file = file
+    s.player_sub_count = ordered_subs.len()
+    s.player_subtitle_name = if ordered_subs.len() > 0u64 {
+        truncate(local_sub_display_label(ordered_subs[0u64].clone()), 48u64)
+    } else { "".clone() }
     s.player_local_logged_ms = 0u64
     let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
     let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
@@ -1189,6 +1304,7 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
     let start_ms = it.progress_ticks / 10000u64
     let audio_langs = local_probe_audio_langs(it.path.clone())
     let pref_lang = if audio_langs.is_empty() { "".clone() } else { audio_langs.split(",")[0u64].clone() }
+    let ordered_subs = local_subs_ordered(it.clone(), pref_lang.clone())
     let html = local_player_html(it.clone(), folder.clone(), file.clone(), start_ms, pref_lang)
     let hb = std.bytes.of_str(html)
     let fb = std.bytes.of_str(folder.clone())
@@ -1216,6 +1332,10 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
         s.player_local_id = it.id.clone()
         s.player_local_folder = folder.clone()
         s.player_local_file = file.clone()
+        s.player_sub_count = ordered_subs.len()
+        s.player_subtitle_name = if ordered_subs.len() > 0u64 {
+            truncate(local_sub_display_label(ordered_subs[0u64].clone()), 48u64)
+        } else { "".clone() }
         s.player_local_logged_ms = 0u64
         let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
         let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
@@ -1235,6 +1355,17 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
 }
 
 fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys } {
+    // Pick up subtitle sidecars added after organizing (next to the app-library
+    // video or next to the original Torlink download) before starting playback.
+    local_rescan(mut s, true, false)
+    let fresh = match local_item_by_id(s.local_items.clone(), it.id.clone()) {
+        .Some(v) => v,
+        .None => it,
+    }
+    local_play_item_now(mut s, fresh)
+}
+
+fn local_play_item_now(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys } {
     if Mpv.available() == 1 {
         stop_stream_player(mut s)
         if local_play_native(mut s, it.clone()) { return }
@@ -1445,6 +1576,8 @@ fn stop_stream_player(mut s: AppState) needs { WebPlayer, Mpv, std.sys.Env, std.
     s.player_local_id = "".clone()
     s.player_local_folder = "".clone()
     s.player_local_file = "".clone()
+    s.player_sub_count = 0u64
+    s.player_subtitle_name = "".clone()
 }
 
 fn stream_build_for(s: AppState, media: StreamMedia, season: u64, episode: u64, imdb_id: str, kp_id: str) -> (str, str) {
@@ -1851,6 +1984,19 @@ fn handle_msg(
             }
             stream_qr_sync(mut s)
             local_tick(mut s, stream_sink)
+            let drop_buf: Vec<u8> = Vec.filled(2048u64, 0u8)
+            let drop_dst = drop_buf.slice_mut(0u64, 2048u64)
+            let drop_len = AppSys.drop_poll(mut drop_dst)
+            if drop_len > 0 {
+                match (try std.text.from_utf8(drop_buf.slice(0u64, drop_len.to_u64()))) {
+                    .Ok(path) => {
+                        if s.player_active && !s.player_local_id.is_empty() && !path.trim().is_empty() {
+                            local_apply_subtitle_file(mut s, path.trim().clone())
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            }
             schedule_thumbs(mut s, thumb_sink)
             serve_tick(mut s)
             if s.local_loaded && (s.stats_coll_tick == 0u64 || s.ticks - s.stats_coll_tick >= 300u64) {
@@ -2761,6 +2907,22 @@ fn handle_msg(
                     WebPlayer.command(std.bytes.of_str("reload".clone()).view_of())
                     set_notice(mut s, "Reloading embedded player...", 2u64)
                 }
+            }
+        }
+        Msg.StreamPlayerPickSubtitle => {
+            if s.player_active && !s.player_local_id.is_empty() {
+                let start = if local_player_item(s.clone()) is .Some(it) {
+                    let (folder, _file) = local_split_path(it.path.clone())
+                    folder
+                } else {
+                    s.player_local_folder.clone()
+                }
+                match pick_subtitle_dialog(start) {
+                    .Some(path) => local_apply_subtitle_file(mut s, path),
+                    .None => (),
+                }
+            } else {
+                set_notice(mut s, "Subtitles can be loaded for Local Library playback.", 2u64)
             }
         }
         Msg.StreamPlayerOpenBrowser => {

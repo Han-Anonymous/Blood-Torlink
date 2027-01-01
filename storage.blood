@@ -309,6 +309,7 @@ pub extern service AppSys {
     fn media_needs_transcode(input: [u8]) -> i32 = "torlink_media_needs_transcode"
     fn ffmpeg_progress(mut out: [u8]) -> i32 = "torlink_ffmpeg_progress"
     fn open_external(path: [u8]) -> i32 = "torlink_open_external"
+    fn drop_poll(mut out: [u8]) -> i32 = "torlink_drop_poll"
 }
 
 pub shareable extern service MpvSys {
@@ -318,7 +319,8 @@ pub shareable extern service MpvSys {
 
 pub extern service Mpv {
     fn available() -> i32 = "torlink_mpv_available"
-    fn play(path: [u8], start_ms: u64, alang: [u8]) -> i32 = "torlink_mpv_play"
+    fn play(path: [u8], start_ms: u64, alang: [u8], subs: [u8]) -> i32 = "torlink_mpv_play"
+    fn add_sub(path: [u8], select: i32) -> i32 = "torlink_mpv_add_sub"
     fn close() -> () = "torlink_mpv_close"
     fn command(cmd: [u8]) -> () = "torlink_mpv_command"
     fn flags() -> u32 = "torlink_mpv_flags"

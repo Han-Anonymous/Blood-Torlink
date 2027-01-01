@@ -1780,6 +1780,9 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                 v.text("pl_sub", sub_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             }
             v.space()
+            if !s.player_local_id.is_empty() {
+                action_button(mut v, "pl_subs", "captions.bubble", "Subtitles", .Hug, 32.0, 1u64, .StreamPlayerPickSubtitle)
+            }
             action_button(mut v, "pl_reload", "arrow.clockwise", "Reload", .Hug, 32.0, 1u64, .StreamPlayerReload)
             action_button(mut v, "pl_fs", "arrow.up.and.down", "Fullscreen", .Hug, 32.0, 1u64, .StreamPlayerFullscreen)
             if s.player_local_id.is_empty() {
@@ -1818,14 +1821,22 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                 }
                 let sc = if s.player_failed { c_bad() } else if s.player_loading || !s.player_found { c_warn() } else { c_good() }
                 v.text("pl_status", status, ts(mut v, 11.5, ui.FACE_MEDIUM, sc))
+                if !s.player_local_id.is_empty() && (!s.player_subtitle_name.is_empty() || s.player_sub_count > 0u64) {
+                    let slbl = if !s.player_subtitle_name.is_empty() {
+                        "Subtitles: ${truncate(s.player_subtitle_name.clone(), 34u64)}".clone()
+                    } else {
+                        "${s.player_sub_count} subtitle track(s)".clone()
+                    }
+                    icon_pill(mut v, "pl_sub_state", "captions.bubble", slbl, c_accent2(), 9.5)
+                }
                 if s.player_blocked > 0u32 {
                     icon_pill(mut v, "pl_blocked", "eye.slash", "${s.player_blocked} blocked", c_accent2(), 9.5)
                 }
             }
             let hint = if s.player_native {
-                "Native player: bundled FFmpeg codecs decode MKV, HEVC 10-bit, AV1 and EAC3 instantly with hardware decoding. Move the mouse for controls; Space pauses, Left/Right seek 10s, double-click or F toggles fullscreen, Esc exits. Progress syncs with Streamyfin.".clone()
+                "Native player: bundled FFmpeg codecs decode MKV, HEVC 10-bit, AV1 and EAC3 instantly with hardware decoding. Matching sidecar subtitles auto-load; drag & drop an .srt/.vtt/.ass anywhere on the player or click Subtitles to load one manually (shared with Jellyfin/Android TV). Move the mouse for controls; Space pauses, Left/Right seek 10s, double-click or F toggles fullscreen, Esc exits.".clone()
             } else if !s.player_local_id.is_empty() {
-                "Local theater: hardware-decoded playback via WebView2. Sidecar VTT/SRT subtitles are available in the player's CC menu; progress syncs with Streamyfin.".clone()
+                "Local theater: hardware-decoded playback via WebView2. Sidecar subtitles auto-load; drag & drop a subtitle file on the player or click Subtitles to load one manually (shared with Jellyfin/Android TV); progress syncs with Streamyfin.".clone()
             } else {
                 "Popups and known ad/tracker hosts are blocked. Playback progress and watched status are saved automatically.".clone()
             }

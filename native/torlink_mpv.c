@@ -7,6 +7,7 @@
  * files start instantly without an FFmpeg remux/transcode pass.
  */
 #include <windows.h>
+#include <shellapi.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 
 extern void *torlink_get_main_hwnd(void);
 extern void torlink_set_os_fullscreen(int32_t on);
+extern void torlink_drop_push_hdrop(void *hdrop_ptr);
 
 /* State bits mirror torlink_webview.c so main.blood can use the same flags. */
 #define MPV_FLAG_READY 1u
@@ -49,6 +51,10 @@ static int g_pipe_cs_ready = 0;
 static volatile LONG g_pipe_stop = 0;
 static wchar_t g_pipe_name[256];
 static unsigned int g_pipe_seq = 0;
+/* Sub-add commands issued before mpv's IPC pipe is ready are queued and
+   flushed by the reader thread as soon as the pipe opens. */
+static char g_pending_sub_lines[8][4096];
+static int g_pending_sub_count = 0;
 
 static volatile LONG g_loading = 0;
 static volatile LONG g_failed = 0;
@@ -211,6 +217,9 @@ static void mpv_fit_children(void) {
 
 static LRESULT CALLBACK mpv_host_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_DROPFILES:
+        torlink_drop_push_hdrop((void *)(uintptr_t)wp);
+        return 0;
     case WM_SIZE:
         mpv_fit_children();
         return 0;
@@ -264,6 +273,7 @@ static int mpv_ensure_host(void) {
     g_host = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"TorlinkMpvHost", L"", WS_POPUP,
                              0, 0, 16, 16, g_main, NULL, GetModuleHandleW(NULL), NULL);
     if (g_host == NULL) return 0;
+    DragAcceptFiles(g_host, TRUE);
     ShowWindow(g_host, SW_HIDE);
     SetTimer(g_host, 1, 16, NULL);
     return 1;
@@ -470,6 +480,10 @@ static DWORD WINAPI mpv_reader_thread(LPVOID arg) {
     }
     g_pipe_r = h;
     g_pipe_w = wh;
+    for (int i = 0; i < g_pending_sub_count; i++) {
+        mpv_write_handle(h, g_pending_sub_lines[i]);
+    }
+    g_pending_sub_count = 0;
     LeaveCriticalSection(&g_pipe_cs);
 
     static const char *obs[] = {
@@ -535,6 +549,7 @@ static void mpv_reset_state(void) {
     InterlockedExchange(&g_core_idle, 1);
     InterlockedExchange64(&g_time_ms, 0);
     InterlockedExchange64(&g_dur_ms, 0);
+    g_pending_sub_count = 0;
 }
 
 static void mpv_stop_process(void) {
@@ -589,6 +604,37 @@ static int mpv_append_quoted(wchar_t *buf, size_t cap, size_t *len, const wchar_
     return mpv_append_w(buf, cap, len, L"\"");
 }
 
+static int mpv_json_escape(const uint8_t *src, size_t len, char *out, size_t cap) {
+    if (out == NULL || cap < 2) return 0;
+    size_t o = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = src[i];
+        if (c == '"' || c == '\\') {
+            if (o + 2 >= cap) return 0;
+            out[o++] = '\\';
+            out[o++] = (char)c;
+        } else if (c == '\n') {
+            if (o + 2 >= cap) return 0;
+            out[o++] = '\\'; out[o++] = 'n';
+        } else if (c == '\r') {
+            if (o + 2 >= cap) return 0;
+            out[o++] = '\\'; out[o++] = 'r';
+        } else if (c == '\t') {
+            if (o + 2 >= cap) return 0;
+            out[o++] = '\\'; out[o++] = 't';
+        } else if (c < 0x20u) {
+            if (o + 6 >= cap) return 0;
+            snprintf(out + o, cap - o, "\\u%04x", (unsigned)c);
+            o += 6;
+        } else {
+            if (o + 1 >= cap) return 0;
+            out[o++] = (char)c;
+        }
+    }
+    out[o] = '\0';
+    return 1;
+}
+
 /* ---------------- exported FFI ---------------- */
 
 __declspec(dllexport) int32_t torlink_mpv_available(void) {
@@ -598,7 +644,8 @@ __declspec(dllexport) int32_t torlink_mpv_available(void) {
 
 __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_len,
                                                uint64_t start_ms,
-                                               const uint8_t *alang, size_t alang_len) {
+                                               const uint8_t *alang, size_t alang_len,
+                                               const uint8_t *subs, size_t subs_len) {
     if (path == NULL || path_len == 0 || path_len > 1800) return 0;
     if (!g_pipe_cs_ready) {
         InitializeCriticalSection(&g_pipe_cs);
@@ -633,6 +680,7 @@ __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_
                       L" --no-config --no-terminal --idle=yes --keep-open=yes --force-window=yes"
                       L" --no-resume-playback --save-position-on-quit=no --hwdec=auto-safe"
                       L" --sub-auto=fuzzy --osc=yes --cursor-autohide=1000"
+                      L" --drag-and-drop=no --input-builtin-drag-and-drop=no"
                       L" --script-opts=osc-visibility=auto")) return 0;
 
     wchar_t opt[512];
@@ -649,6 +697,26 @@ __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_
         if (mpv_utf8_to_wide((const char *)alang, alang_len, alang_w, 256) > 0) {
             if (!mpv_append_w(cmd, 12000, &clen, L" --alang=")) return 0;
             if (!mpv_append_w(cmd, 12000, &clen, alang_w)) return 0;
+        }
+    }
+    if (subs != NULL && subs_len > 0) {
+        size_t pos = 0;
+        int added_subs = 0;
+        while (pos < subs_len && added_subs < 16) {
+            size_t end = pos;
+            while (end < subs_len && subs[end] != '\n' && subs[end] != '\r') end++;
+            size_t sl = end - pos;
+            if (sl > 0 && sl < 1800) {
+                wchar_t sub_w[2048];
+                if (mpv_utf8_to_wide((const char *)subs + pos, sl, sub_w, 2048) > 0) {
+                    if (!mpv_append_w(cmd, 12000, &clen, L" --sub-file=")) return 0;
+                    if (!mpv_append_quoted(cmd, 12000, &clen, sub_w)) return 0;
+                    added_subs++;
+                }
+            }
+            if (end >= subs_len) break;
+            pos = end + 1;
+            while (pos < subs_len && (subs[pos] == '\n' || subs[pos] == '\r')) pos++;
         }
     }
     if (!mpv_append_w(cmd, 12000, &clen, L" -- ")) return 0;
@@ -680,6 +748,34 @@ __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_
 
     mpv_apply_bounds();
     return 1;
+}
+
+__declspec(dllexport) int32_t torlink_mpv_add_sub(const uint8_t *path, size_t path_len, int32_t select) {
+    if (path == NULL || path_len == 0 || path_len > 1800) return 0;
+    if (!g_pipe_cs_ready) {
+        InitializeCriticalSection(&g_pipe_cs);
+        g_pipe_cs_ready = 1;
+    }
+    char esc[4096];
+    if (!mpv_json_escape(path, path_len, esc, sizeof(esc))) return 0;
+    char line[4600];
+    int n = snprintf(line, sizeof(line), "{\"command\":[\"sub-add\",\"%s\",\"%s\"]}",
+                     esc, select ? "select" : "auto");
+    if (n <= 0 || (size_t)n >= sizeof(line)) return 0;
+    int queued = 0;
+    EnterCriticalSection(&g_pipe_cs);
+    if (g_pipe_w != INVALID_HANDLE_VALUE) {
+        mpv_write_handle(g_pipe_w, line);
+        LeaveCriticalSection(&g_pipe_cs);
+        return 1;
+    }
+    if (g_pending_sub_count < 8) {
+        memcpy(g_pending_sub_lines[g_pending_sub_count], line, (size_t)n + 1);
+        g_pending_sub_count++;
+        queued = 1;
+    }
+    LeaveCriticalSection(&g_pipe_cs);
+    return queued;
 }
 
 __declspec(dllexport) void torlink_mpv_close(void) {

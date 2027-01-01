@@ -143,6 +143,54 @@ __declspec(dllexport) int32_t torlink_claim_single_instance(void) {
     return 1;
 }
 
+/* ---------------- player file-drop queue ---------------- */
+
+#define TORLINK_DROP_QUEUE_CAP 16
+#define TORLINK_DROP_PATH_CAP 2048
+static char g_drop_paths[TORLINK_DROP_QUEUE_CAP][TORLINK_DROP_PATH_CAP];
+static int g_drop_head = 0;
+static int g_drop_tail = 0;
+static int g_drop_count = 0;
+
+static void drop_push_utf8(const char *path) {
+    if (path == NULL || path[0] == '\0') return;
+    size_t len = strlen(path);
+    if (len >= TORLINK_DROP_PATH_CAP) return;
+    if (g_drop_count >= TORLINK_DROP_QUEUE_CAP) {
+        g_drop_head = (g_drop_head + 1) % TORLINK_DROP_QUEUE_CAP;
+        g_drop_count--;
+    }
+    memcpy(g_drop_paths[g_drop_tail], path, len + 1);
+    g_drop_tail = (g_drop_tail + 1) % TORLINK_DROP_QUEUE_CAP;
+    g_drop_count++;
+}
+
+__declspec(dllexport) void torlink_drop_push_hdrop(void *hdrop_ptr) {
+    HDROP hdrop = (HDROP)hdrop_ptr;
+    if (hdrop == NULL) return;
+    UINT count = DragQueryFileW(hdrop, 0xFFFFFFFFu, NULL, 0);
+    for (UINT i = 0; i < count; i++) {
+        wchar_t wpath[1024];
+        if (DragQueryFileW(hdrop, i, wpath, 1024) <= 0) continue;
+        char utf8[TORLINK_DROP_PATH_CAP];
+        int n = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+        if (n > 1) drop_push_utf8(utf8);
+    }
+    DragFinish(hdrop);
+}
+
+__declspec(dllexport) int32_t torlink_drop_poll(uint8_t *out, size_t cap) {
+    if (out == NULL || cap == 0 || g_drop_count <= 0) return 0;
+    const char *path = g_drop_paths[g_drop_head];
+    size_t len = strlen(path);
+    if (len >= cap) len = cap - 1;
+    memcpy(out, path, len);
+    out[len] = '\0';
+    g_drop_head = (g_drop_head + 1) % TORLINK_DROP_QUEUE_CAP;
+    g_drop_count--;
+    return (int32_t)len;
+}
+
 /* ---------------- tray icon, close-to-tray, notifications ---------------- */
 
 #define TRAY_CALLBACK_MSG (WM_APP + 0x62)
@@ -161,11 +209,15 @@ static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
 static int tray_subclass_window(HWND h) {
     if (!h) return 0;
-    if (g_tray_hwnd == h && g_tray_prev_proc) return 1;
+    if (g_tray_hwnd == h && g_tray_prev_proc) {
+        DragAcceptFiles(h, TRUE);
+        return 1;
+    }
     WNDPROC prev = (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)tray_wndproc);
     if (!prev) return 0;
     g_tray_hwnd = h;
     g_tray_prev_proc = prev;
+    DragAcceptFiles(h, TRUE);
     return 1;
 }
 
@@ -233,6 +285,10 @@ static void tray_show_menu(HWND hwnd) {
 }
 
 static LRESULT CALLBACK tray_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_DROPFILES) {
+        torlink_drop_push_hdrop((void *)(uintptr_t)wp);
+        return 0;
+    }
     if (msg == TRAY_CALLBACK_MSG) {
         UINT ev = LOWORD(lp);
         if (ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP) {

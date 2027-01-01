@@ -22,6 +22,7 @@ pub extern service WebPlayer {
     fn available() -> i32 = "torlink_wv_available"
     fn open(url: [u8]) -> i32 = "torlink_wv_open"
     fn open_html(html: [u8], folder: [u8]) -> i32 = "torlink_wv_open_html"
+    fn add_sub(label: [u8], lang: [u8], data_url: [u8]) -> i32 = "torlink_wv_add_sub"
     fn close() -> () = "torlink_wv_close"
     fn set_bounds(left: i32, top: i32, right: i32, bottom: i32) -> () = "torlink_wv_set_bounds"
     fn set_fullscreen(on: i32) -> () = "torlink_wv_set_fullscreen"

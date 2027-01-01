@@ -36,6 +36,8 @@
 #define WV_FS_MODE_MAX 0
 #define WV_POLL_WM (WM_APP + 0x51u)
 
+extern void torlink_drop_push_hdrop(void *hdrop_ptr);
+
 static HWND g_main = NULL;
 static HWND g_view = NULL;
 static ICoreWebView2Environment *g_env = NULL;
@@ -233,6 +235,9 @@ static void apply_bounds(void);
 
 static LRESULT CALLBACK wv_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_DROPFILES:
+        torlink_drop_push_hdrop((void *)(uintptr_t)wp);
+        return 0;
     case WM_SIZE: {
         int w = LOWORD(lp), h = HIWORD(lp);
         if (g_ctl != NULL && w > 0 && h > 0) {
@@ -292,6 +297,7 @@ static int ensure_view_window(void) {
     g_view = CreateWindowExW(WS_EX_TOOLWINDOW, L"TorlinkWV2Host", L"", WS_POPUP,
                              0, 0, 16, 16, g_main, NULL, GetModuleHandleW(NULL), NULL);
     if (g_view == NULL) return 0;
+    DragAcceptFiles(g_view, TRUE);
     ShowWindow(g_view, SW_HIDE);
     SetTimer(g_view, 1, 16, NULL);
     return 1;
@@ -546,6 +552,11 @@ static HRESULT STDMETHODCALLTYPE on_ctl_done(ICoreWebView2CreateCoreWebView2Cont
         COREWEBVIEW2_COLOR bg = { 255, 12, 10, 20 };
         ICoreWebView2Controller2_put_DefaultBackgroundColor(ctl2, bg);
         ICoreWebView2Controller2_Release(ctl2);
+    }
+    ICoreWebView2Controller4 *ctl4 = NULL;
+    if (SUCCEEDED(ICoreWebView2Controller_QueryInterface(ctl, &IID_ICoreWebView2Controller4, (void **)&ctl4)) && ctl4 != NULL) {
+        ICoreWebView2Controller4_put_AllowExternalDrop(ctl4, FALSE);
+        ICoreWebView2Controller4_Release(ctl4);
     }
     if (g_wv != NULL) configure_webview(g_wv);
     g_have_last_rect = 0;
@@ -1126,6 +1137,72 @@ __declspec(dllexport) void torlink_wv_set_fullscreen(int32_t on) {
 
 __declspec(dllexport) void torlink_wv_clear_exit_fullscreen(void) {
     InterlockedExchange(&g_v_exit_fs, 0);
+}
+
+static int wv_js_sq_append(char *out, size_t cap, size_t *len, const uint8_t *s, size_t slen) {
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char c = s[i];
+        if (c == '\0') return 0;
+        if (c == '\\' || c == '\'') {
+            if (*len + 2 >= cap) return 0;
+            out[(*len)++] = '\\';
+            out[(*len)++] = (char)c;
+        } else if (c == '\n') {
+            if (*len + 2 >= cap) return 0;
+            out[(*len)++] = '\\'; out[(*len)++] = 'n';
+        } else if (c == '\r') {
+            if (*len + 2 >= cap) return 0;
+            out[(*len)++] = '\\'; out[(*len)++] = 'r';
+        } else {
+            if (*len + 1 >= cap) return 0;
+            out[(*len)++] = (char)c;
+        }
+    }
+    return 1;
+}
+
+static int wv_js_raw_append(char *out, size_t cap, size_t *len, const char *s) {
+    size_t n = strlen(s);
+    if (*len + n >= cap) return 0;
+    memcpy(out + *len, s, n);
+    *len += n;
+    return 1;
+}
+
+__declspec(dllexport) int32_t torlink_wv_add_sub(const uint8_t *label, size_t label_len,
+                                                 const uint8_t *lang, size_t lang_len,
+                                                 const uint8_t *data_url, size_t data_url_len) {
+    if (g_wv == NULL || data_url == NULL || data_url_len == 0) return 0;
+    size_t cap = label_len * 6u + lang_len * 6u + data_url_len * 2u + 2048u;
+    char *js = (char *)malloc(cap);
+    if (js == NULL) return 0;
+    size_t len = 0;
+    int ok = 1;
+    ok = ok && wv_js_raw_append(js, cap, &len,
+        "(function(){var v=document.getElementById('torlink_local_video');if(!v&&window.__torlinkBestVideo)v=window.__torlinkBestVideo();if(!v)return;var t=document.createElement('track');t.kind='subtitles';t.label='");
+    if (ok) ok = wv_js_sq_append(js, cap, &len, label ? label : (const uint8_t *)"", label ? label_len : 0u);
+    if (ok) ok = wv_js_raw_append(js, cap, &len, "';t.srclang='");
+    if (ok) ok = wv_js_sq_append(js, cap, &len, lang ? lang : (const uint8_t *)"", lang ? lang_len : 0u);
+    if (ok) ok = wv_js_raw_append(js, cap, &len, "';t.src='");
+    if (ok) ok = wv_js_sq_append(js, cap, &len, data_url, data_url_len);
+    if (ok) ok = wv_js_raw_append(js, cap, &len,
+        "';t.default=true;v.appendChild(t);if(t.track){t.track.mode='showing';var ts=v.textTracks;for(var i=0;i<ts.length;i++){if(ts[i]!==t.track)ts[i].mode='disabled';}}})()");
+    int result = 0;
+    if (ok && len > 0) {
+        int wn = MultiByteToWideChar(CP_UTF8, 0, js, (int)len, NULL, 0);
+        if (wn > 0) {
+            wchar_t *wjs = (wchar_t *)malloc(((size_t)wn + 1u) * sizeof(wchar_t));
+            if (wjs != NULL) {
+                MultiByteToWideChar(CP_UTF8, 0, js, (int)len, wjs, wn);
+                wjs[wn] = L'\0';
+                execute_js(wjs);
+                free(wjs);
+                result = 1;
+            }
+        }
+    }
+    free(js);
+    return result;
 }
 
 __declspec(dllexport) void torlink_wv_command(const char *cmd, size_t len) {

@@ -47,7 +47,7 @@
 #define LIB_COLLECTIONS_ID "10000000000000000000000000000003"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
-#define TSERVER_API_VERSION 10
+#define TSERVER_API_VERSION 11
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -2086,6 +2086,36 @@ static int is_sub_ext(const char *ext) {
     return streqi(ext, "srt") || streqi(ext, "vtt") || streqi(ext, "ass") || streqi(ext, "ssa");
 }
 
+/* Normalize common 2-letter sidecar language suffixes to Jellyfin's 3-letter
+   ISO 639-2/T form so Streamyfin's preferred-language matcher and Jellyfin
+   clients recognize tracks such as movie.en.srt as "eng". */
+static void sub_lang_normalize(char *lang, size_t cap) {
+    static const char *map[][2] = {
+        {"en","eng"},{"fr","fra"},{"de","deu"},{"es","spa"},{"it","ita"},
+        {"pt","por"},{"ru","rus"},{"ja","jpn"},{"ko","kor"},{"zh","zho"},
+        {"ar","ara"},{"hi","hin"},{"pl","pol"},{"tr","tur"},{"nl","nld"},
+        {"sv","swe"},{"no","nor"},{"nb","nor"},{"nn","nor"},{"da","dan"},
+        {"fi","fin"},{"cs","ces"},{"el","ell"},{"he","heb"},{"iw","heb"},
+        {"th","tha"},{"vi","vie"},{"uk","ukr"},{"ro","ron"},{"hu","hun"},
+        {"bg","bul"},{"hr","hrv"},{"sr","srp"},{"sl","slv"},{"sk","slk"},
+        {"lt","lit"},{"lv","lav"},{"et","est"},{"fa","fas"},{"id","ind"},
+        {"ms","msa"},{"bn","ben"},{"ta","tam"},{"te","tel"},{"ur","urd"},
+        {"ml","mal"},{"kn","kan"},{"mr","mar"},{"gu","guj"},{"pa","pan"},
+        {"sq","sqi"},{"hy","hye"},{"az","aze"},{"eu","eus"},{"be","bel"},
+        {"bs","bos"},{"my","mya"},{"ca","cat"},{"tl","tgl"},{"ka","kat"},
+        {"is","isl"},{"kk","kaz"},{"km","khm"},{"lo","lao"},{"la","lat"},
+        {"mk","mkd"},{"mt","mlt"},{"mn","mon"},{"ne","nep"},{"si","sin"},
+        {"sw","swa"},{"uz","uzb"},{"cy","cym"},{"yi","yid"},{"zu","zul"},
+    };
+    if (lang == NULL || cap == 0) return;
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        if (streqi(lang, map[i][0])) {
+            copy_str(lang, cap, map[i][1]);
+            return;
+        }
+    }
+}
+
 static void subs_add_locked(const char *item_id, const char *path, const char *lang, const char *codec, const char *title) {
     if (g_sub_count >= 2048) return;
     if (g_sub_count >= g_sub_cap) {
@@ -2140,18 +2170,25 @@ static void collect_sidecars_locked(const char *video_path, const char *item_id)
         char filename[512];
         wide_to_utf8(fd.cFileName, filename, sizeof(filename));
         char lang[8] = "und";
-        const char *r = filename + strlen(stem) + 1;
-        const char *rdot = strchr(r, '.');
-        size_t rl = rdot ? (size_t)(rdot - r) : strlen(r);
+        /* filename = <video stem><suffix>.<ext>; suffix is ".srt", ".en.srt",
+           ".en.forced.srt" etc. Only the leading suffix token can be a
+           language code; a bare ".srt" sidecar stays "und" (not "srt"). */
+        const char *rest2 = filename + strlen(stem);
+        if (*rest2 == '.') rest2++;
+        const char *lastdot = strrchr(rest2, '.');
+        size_t mid_len = lastdot ? (size_t)(lastdot - rest2) : 0;
+        const char *r = rest2;
+        const char *rdot = mid_len > 0 ? (const char *)memchr(rest2, '.', mid_len) : NULL;
+        size_t rl = rdot ? (size_t)(rdot - rest2) : mid_len;
         if (rl >= 2 && rl <= 3) {
             int ok = 1;
             for (size_t i = 0; i < rl; i++) if (!isalpha((unsigned char)r[i])) ok = 0;
             if (ok) {
                 for (size_t i = 0; i < rl; i++) lang[i] = (char)tolower((unsigned char)r[i]);
                 lang[rl] = 0;
+                if (streqi(lang, "sdh") || streqi(lang, "hi")) copy_str(lang, sizeof(lang), "und");
+                else sub_lang_normalize(lang, sizeof(lang));
             }
-        } else if (rl == 0) {
-            copy_str(lang, sizeof(lang), "und");
         }
         char full[2048];
         snprintf(full, sizeof(full), "%s\\%s", dir, filename);
@@ -2458,7 +2495,7 @@ __declspec(dllexport) int32_t torlink_organize_library(const uint8_t *media, siz
                                     if (_strnicmp(fname, stem, strlen(stem)) != 0) continue;
                                     const char *rest = fname + strlen(stem);
                                     if (*rest != '.') continue;
-                                    const char *sdot = strrchr(rest + 1, '.');
+                                    const char *sdot = strrchr(rest, '.');
                                     if (!sdot) continue;
                                     char sext[16];
                                     copy_str(sext, sizeof(sext), sdot + 1);
@@ -2471,7 +2508,9 @@ __declspec(dllexport) int32_t torlink_organize_library(const uint8_t *media, siz
                                     if (utf8_to_wide_alloc(ssrc, &ws) && utf8_to_wide_alloc(sdest, &wd)) {
                                         if (GetFileAttributesW(wd) == INVALID_FILE_ATTRIBUTES) {
                                             create_dirs_for_w(wd);
-                                            CreateHardLinkW(wd, ws, NULL);
+                                            if (!CreateHardLinkW(wd, ws, NULL)) {
+                                                CopyFileW(ws, wd, TRUE);
+                                            }
                                         }
                                         free(wd);
                                     }
@@ -3251,8 +3290,36 @@ static void sb_genres(SB *b, const char *genres) {
     sb_ch(b, ']');
 }
 
-static void append_subtitle_streams(SB *b, const char *item_id) {
+static int sub_entry_forced(const char *path) {
+    const char *base = base_name_of(path);
+    return name_has_token(base, "forced") || name_has_token(base, "foreign");
+}
+
+static int sub_entry_hi(const char *path) {
+    const char *base = base_name_of(path);
+    return name_has_token(base, "sdh") || name_has_token(base, "hi");
+}
+
+static int append_subtitle_streams(SB *b, const char *item_id) {
     EnterCriticalSection(&g_lock);
+    int count = 0, first_any = -1, first_nonforced = -1, eng_any = -1, eng_nonforced = -1;
+    for (int i = 0; i < g_sub_count; i++) {
+        if (strcmp(g_subs[i].item_id, item_id) != 0) continue;
+        int forced = sub_entry_forced(g_subs[i].path);
+        int is_en = streqi(g_subs[i].lang, "eng") || streqi(g_subs[i].lang, "en");
+        if (first_any < 0) first_any = count;
+        if (!forced && first_nonforced < 0) first_nonforced = count;
+        if (is_en) {
+            if (eng_any < 0) eng_any = count;
+            if (!forced && eng_nonforced < 0) eng_nonforced = count;
+        }
+        count++;
+    }
+    int default_local = -1;
+    if (eng_nonforced >= 0) default_local = eng_nonforced;
+    else if (first_nonforced >= 0) default_local = first_nonforced;
+    else if (eng_any >= 0) default_local = eng_any;
+    else default_local = first_any;
     int local = 0;
     for (int i = 0; i < g_sub_count; i++) {
         if (strcmp(g_subs[i].item_id, item_id) != 0) continue;
@@ -3260,6 +3327,9 @@ static void append_subtitle_streams(SB *b, const char *item_id) {
         char url[256];
         snprintf(url, sizeof(url), "/Videos/%s/%s/Subtitles/%d/0/Stream.%s",
                  item_id, item_id, index, g_subs[i].codec);
+        int is_default = (local == default_local);
+        int forced = sub_entry_forced(g_subs[i].path);
+        int hi = sub_entry_hi(g_subs[i].path);
         sb_ch(b, ',');
         sb_ch(b, '{');
         sb_kv_ll(b, "Index", index, 0);
@@ -3269,9 +3339,9 @@ static void append_subtitle_streams(SB *b, const char *item_id) {
         sb_kv_str(b, "Title", g_subs[i].title, 1);
         sb_kv_str(b, "DisplayTitle", g_subs[i].title, 1);
         sb_kv_bool(b, "IsInterlaced", 0, 1);
-        sb_kv_bool(b, "IsDefault", 0, 1);
-        sb_kv_bool(b, "IsForced", 0, 1);
-        sb_kv_bool(b, "IsHearingImpaired", 0, 1);
+        sb_kv_bool(b, "IsDefault", is_default ? 1 : 0, 1);
+        sb_kv_bool(b, "IsForced", forced ? 1 : 0, 1);
+        sb_kv_bool(b, "IsHearingImpaired", hi ? 1 : 0, 1);
         sb_kv_bool(b, "IsExternal", 1, 1);
         sb_kv_str(b, "DeliveryMethod", "External", 1);
         sb_kv_str(b, "DeliveryUrl", url, 1);
@@ -3282,6 +3352,7 @@ static void append_subtitle_streams(SB *b, const char *item_id) {
         local++;
     }
     LeaveCriticalSection(&g_lock);
+    return default_local >= 0 ? 2 + default_local : -1;
 }
 
 static int person_list_has(const char *people, const char *pid) {
@@ -3440,10 +3511,10 @@ static void append_media_source_info(SB *b, const Item *it, const char *disp_nam
     sb_add(b, ",\"MediaStreams\":[");
     sb_add(b, "{\"Index\":0,\"Type\":\"Video\",\"Codec\":\"h264\",\"VideoRange\":\"SDR\",\"DisplayTitle\":\"Video\",\"IsInterlaced\":false,\"IsDefault\":true,\"IsForced\":false,\"IsHearingImpaired\":false,\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false,\"SupportsExternalStream\":false},");
     sb_add(b, "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"aac\",\"Channels\":2,\"DisplayTitle\":\"Audio\",\"IsInterlaced\":false,\"IsDefault\":true,\"IsForced\":false,\"IsHearingImpaired\":false,\"IsExternal\":false,\"DeliveryMethod\":\"Embed\",\"IsTextSubtitleStream\":false,\"SupportsExternalStream\":false}");
-    append_subtitle_streams(b, it->id);
+    int default_sub_index = append_subtitle_streams(b, it->id);
     sb_add(b, "],");
     sb_kv_ll(b, "DefaultAudioStreamIndex", 1, 0);
-    sb_kv_ll(b, "DefaultSubtitleStreamIndex", -1, 1);
+    sb_kv_ll(b, "DefaultSubtitleStreamIndex", default_sub_index, 1);
     sb_kv_str(b, "ETag", it->id, 1);
     sb_ch(b, '}');
 }
@@ -7471,7 +7542,9 @@ static void serve_subtitle_response(Req *r, const char *item_id, int index) {
         respond_json_err(r->sock, 404, "Subtitle file missing");
         return;
     }
-    const char *ctype = streqi(sub.codec, "vtt") ? "text/vtt; charset=utf-8" : "text/plain; charset=utf-8";
+    const char *ctype = streqi(sub.codec, "vtt") ? "text/vtt; charset=utf-8"
+        : streqi(sub.codec, "ass") || streqi(sub.codec, "ssa") ? "text/x-ssa; charset=utf-8"
+        : "application/x-subrip; charset=utf-8";
     int head_only = streqi(r->method, "HEAD");
     send_response_raw(r->sock, 200, ctype, NULL, bytes, blen, head_only, 0);
     free(bytes);

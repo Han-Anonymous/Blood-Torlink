@@ -406,14 +406,14 @@ fn local_srt_to_vtt(text: str) -> str {
     out
 }
 
-fn local_sub_data_url(path: str, codec: str) -> str needs { std.sys.Fs } {
+pub fn local_sub_data_url(path: str, codec: str) -> str needs { std.sys.Fs } {
     let text = match local_read_text(path) { .Some(t) => t, .None => return "".clone() }
     if text.is_empty() { return "".clone() }
     let vtt = if codec == "vtt" { text } else if codec == "srt" { local_srt_to_vtt(text) } else { return "".clone() }
     "data:text/vtt;charset=utf-8,${url_encode(vtt)}".clone()
 }
 
-fn local_lang_match(a: str, b: str) -> bool {
+pub fn local_lang_match(a: str, b: str) -> bool {
     let x = std.text.ascii_lower_str(a.trim().clone())
     let y = std.text.ascii_lower_str(b.trim().clone())
     if x.is_empty() || y.is_empty() { return false }
@@ -422,6 +422,113 @@ fn local_lang_match(a: str, b: str) -> bool {
         if x.starts_with(y.clone()) || y.starts_with(x.clone()) { return true }
     }
     false
+}
+
+pub fn local_path_ext_lower(path: str) -> str {
+    let sep = 0u64
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '\\' || c == '/' { sep = i }
+    }
+    let dot = path.len()
+    for i in 0..path.len() {
+        if i > sep && path.byte(i) == '.' { dot = i }
+    }
+    if dot >= path.len() || dot + 1u64 >= path.len() { return "".clone() }
+    std.text.ascii_lower_str(path[dot + 1u64..path.len()].clone())
+}
+
+pub fn local_sub_kind_from_path(path: str) -> str {
+    let ext = local_path_ext_lower(path.clone())
+    if ext == "srt" || ext == "vtt" || ext == "ass" || ext == "ssa" { ext } else { "".clone() }
+}
+
+pub fn local_subtitle_lang_from_path(path: str) -> str {
+    let (_, file) = local_split_path(path)
+    let dot = file.len()
+    for i in 0..file.len() {
+        if file.byte(i) == '.' { dot = i }
+    }
+    if dot == 0u64 || dot >= file.len() { return "".clone() }
+    let stem = file[0u64..dot].clone()
+    let parts = stem.split(".")
+    if parts.len() < 2u64 { return "".clone() }
+    let idx = parts.len() - 1u64
+    let tries = 0u64
+    while tries < 2u64 && idx > 0u64 {
+        let tok = std.text.ascii_lower_str(parts[idx].clone())
+        if tok == "forced" || tok == "foreign" || tok == "sdh" || tok == "hi" {
+            idx -= 1u64
+            tries += 1u64
+            continue
+        }
+        if tok.len() >= 2u64 && tok.len() <= 3u64 {
+            let ok = true
+            for i in 0..tok.len() {
+                let b = tok.byte(i)
+                if !(b >= 97u8 && b <= 122u8) { ok = false }
+            }
+            if ok { return tok }
+        }
+        break
+    }
+    "".clone()
+}
+
+pub fn local_import_subtitle_target(video_path: str, src_path: str) -> str {
+    let ext = local_sub_kind_from_path(src_path.clone())
+    if ext.is_empty() { return "".clone() }
+    let sep = 0u64
+    for i in 0..video_path.len() {
+        let c = video_path.byte(i)
+        if c == '\\' || c == '/' { sep = i }
+    }
+    let cut = video_path.len()
+    for i in 0..video_path.len() {
+        if i > sep && video_path.byte(i) == '.' { cut = i }
+    }
+    let stem = video_path[0u64..cut].clone()
+    let lang = local_subtitle_lang_from_path(src_path)
+    if lang.is_empty() { "${stem}.${ext}".clone() } else { "${stem}.${lang}.${ext}".clone() }
+}
+
+pub fn local_subs_ordered(it: LocalItem, preferred_lang: str) -> Vec<LocalSub> {
+    let out: Vec<LocalSub> = []
+    for pass in 0..3u64 {
+        for sub in it.subs.clone() {
+            if sub.path.is_empty() { continue }
+            let dup = false
+            for existing in out.clone() {
+                if existing.path == sub.path { dup = true }
+            }
+            if dup { continue }
+            let hit = if pass == 0u64 {
+                !preferred_lang.is_empty() && local_lang_match(sub.lang.clone(), preferred_lang.clone())
+            } else if pass == 1u64 {
+                sub.lang == "en" || sub.lang == "eng" || sub.lang == "english"
+            } else {
+                true
+            }
+            if hit { out.push(sub.clone()) }
+        }
+    }
+    out
+}
+
+pub fn local_subs_args(subs: Vec<LocalSub>) -> str {
+    let out = ""
+    for sub in subs {
+        if sub.path.is_empty() { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(sub.path.clone())
+    }
+    out
+}
+
+pub fn local_sub_display_label(sub: LocalSub) -> str {
+    if !sub.title.is_empty() { return sub.title.clone() }
+    let (_, file) = local_split_path(sub.path.clone())
+    file
 }
 
 pub fn local_probe_audio_langs(path: str) -> str needs { AppSys } {
@@ -441,14 +548,13 @@ pub fn local_player_html(it: LocalItem, folder: str, video_file: str, start_ms: 
     let url = "https://torlink.media/${url_encode(video_file)}"
     let tracks = ""
     let default_set = false
-    for sub in it.subs {
+    for sub in local_subs_ordered(it, preferred_lang) {
         if sub.codec != "srt" && sub.codec != "vtt" { continue }
         let data = local_sub_data_url(sub.path.clone(), sub.codec.clone())
         if data.is_empty() { continue }
         let lang = if sub.lang.len() >= 2u64 { sub.lang.clone() } else { "en".clone() }
         let label = if sub.title.is_empty() { sub.lang.clone() } else { sub.title.clone() }
-        let want = if preferred_lang.is_empty() { lang == "en" } else { local_lang_match(sub.lang.clone(), preferred_lang.clone()) }
-        let def_attr = if want && !default_set {
+        let def_attr = if !default_set {
             default_set = true
             " default"
         } else {
@@ -1006,6 +1112,35 @@ test "local SRT to VTT conversion and path split" {
     let (folder, file) = local_split_path("C:\\Movies\\Test (2020).mp4".clone())
     assert folder == "C:\\Movies" && file == "Test (2020).mp4"
     assert local_ext_playable("mp4".clone()) && !local_ext_playable("mkv".clone())
+}
+
+test "subtitle sidecar target and ordering helpers" {
+    let target = local_import_subtitle_target("C:\\lib\\Movies\\Movie (2024)\\Movie (2024).mkv".clone(), "D:\\subs\\Movie.en.srt".clone())
+    assert target == "C:\\lib\\Movies\\Movie (2024)\\Movie (2024).en.srt"
+    assert local_import_subtitle_target("C:\\lib\\Movies\\Movie (2024)\\Movie (2024).mkv".clone(), "D:\\subs\\anything.SRT".clone()) == "C:\\lib\\Movies\\Movie (2024)\\Movie (2024).srt"
+    assert local_sub_kind_from_path("x.ASS".clone()) == "ass"
+    assert local_sub_kind_from_path("x.mp4".clone()).is_empty()
+    assert local_subtitle_lang_from_path("D:\\subs\\Movie.en.srt".clone()) == "en"
+    assert local_subtitle_lang_from_path("D:\\subs\\Movie.srt".clone()).is_empty()
+    assert local_subtitle_lang_from_path("D:\\subs\\Movie.1080p.srt".clone()).is_empty()
+    let it = LocalItem {
+        id: "id".clone(),
+        kind: "movie".clone(),
+        path: "C:\\lib\\Movie.mkv".clone(),
+        subs: [
+            LocalSub { lang: "rus".clone(), codec: "srt".clone(), title: "rus subtitle".clone(), path: "C:\\lib\\Movie.ru.srt".clone() },
+            LocalSub { lang: "eng".clone(), codec: "srt".clone(), title: "eng subtitle".clone(), path: "C:\\lib\\Movie.en.srt".clone() },
+            LocalSub { lang: "fra".clone(), codec: "srt".clone(), title: "fra subtitle".clone(), path: "C:\\lib\\Movie.fr.srt".clone() },
+        ],
+    }
+    let ord = local_subs_ordered(it.clone(), "rus".clone())
+    assert ord.len() == 3u64
+    assert ord[0u64].lang == "rus" && ord[1u64].lang == "eng" && ord[2u64].lang == "fra"
+    let args = local_subs_args(ord.clone())
+    assert args == "C:\\lib\\Movie.ru.srt\nC:\\lib\\Movie.en.srt\nC:\\lib\\Movie.fr.srt"
+    let ord2 = local_subs_ordered(it.clone(), "".clone())
+    assert ord2[0u64].lang == "eng"
+    assert local_sub_display_label(ord2[0u64].clone()) == "eng subtitle"
 }
 
 test "local library relevance search covers cast, genre and overview" {

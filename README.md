@@ -131,6 +131,7 @@ The executable is linked as a Windows GUI-subsystem app (`/SUBSYSTEM:WINDOWS`) a
 - **Seamless updates:** the updater ignores Setup/installer assets when choosing its standalone exe, reuses updates already pre-staged by the background service, verifies SHA-256, and swaps the installed user-profile exe atomically on exit or via **Restart & install now**.
 
 **Settings & persistence**
+- **Settings has its own left sidebar navigation**, grouped into General (Updates, App & system), Integrations (Streamyfin server, Search & Marlin, Streaming & TMDB), Library & AI (Local Library, AI Assistant), Torrents (Downloads & engine, Search sources) and About. Selecting a category shows only that focused panel instead of one long page, with status badges on the rail (update available, server Live/Off, Marlin token, API-key setup, AI On/Off, library/source counts). The header search still searches across every section at once and shows matched categories; clearing search or clicking a category returns to browsing.
 - Download folder with text input, native Windows folder picker, and Save; extra announce URLs for magnets; update status and check button; **Installed app, background service & cache** card (installed/portable mode, metered network status, prefetch toggle, cache stats/actions); **Streamyfin server** card (enable/stop background server, run at sign-in, Tailscale status and URL, editable/generated login credentials and port, library counts, and live Streamyfin client list); source/engine status; clear history; open data folder.
 - Config is compatible with torlink’s `config.json` at `%LOCALAPPDATA%\torlink\config\config.json` (`downloadDir`, `trackers`, and hand-written `indexers` RSS feeds with `{query}` placeholders and optional `categories`).
 - Queue and history live at `%LOCALAPPDATA%\torlink\data\downloads.json` and `history.json`; Stream state at `stream.json`; caches under `cache\`; staged updates under `data\updates\`.
@@ -217,7 +218,7 @@ Apps on the previous release (v0.2.1+) download the new exe in the background an
 | File | Role |
 | --- | --- |
 | `main.blood` | Entry point, worker threads, runner loop, message handling, settings/clipboard/folder actions |
-| `ui.blood` | All `pkg/ui` drawing: sidebar, search/results/detail, downloads, seeding, settings, footer |
+| `ui.blood` | All `pkg/ui` drawing: sidebar, search/results/detail, downloads, seeding, settings with grouped sidebar navigation and focused panels, footer |
 | `app.blood` | App state, event application, net worker (concurrent source fetches), local config helpers |
 | `engine.blood` | aria2 process supervision, JSON-RPC client, transfer polling, seed/download actions |
 | `sources.blood` | HTTP fetching, JSON/RSS parsing and per-source logic for all built-in indexers + custom feeds |

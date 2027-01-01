@@ -2441,7 +2441,7 @@ fn draw_search_settings_card(s: AppState, mut v: ui.View<Msg>) {
     let alias_path = "%LOCALAPPDATA%\\torlink\\data\\search-aliases.tsv".clone()
     let token_set = !s.marlin_token_input.trim().is_empty()
     v.col("card_search", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
-        card_header(mut v, "cs_head", "magnifyingglass", "Search, aliases & Marlin API", "Diacritic folding, typo tolerance, genre/year/studio filters, synonyms, saved searches, search analytics and an optional Marlin API token.")
+        card_header(mut v, "csm_head", "magnifyingglass", "Search, aliases & Marlin API", "Diacritic folding, typo tolerance, genre/year/studio filters, synonyms, saved searches, search analytics and an optional Marlin API token.")
         v.row("cs_status_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             icon_pill(mut v, "cs_fold_pill", "checkmark.circle.fill", "Accent + typo tolerant", c_good(), 10.0)
             icon_pill(mut v, "cs_alias_pill", "magnifyingglass", "${s.search_aliases.len()} aliases active", c_accent2(), 10.0)
@@ -2496,164 +2496,403 @@ fn draw_search_settings_card(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn settings_section_symbol(sec: u64) -> str {
+    match sec {
+        SETTINGS_SEC_UPDATES => "arrow.down.circle".clone(),
+        SETTINGS_SEC_APP => "tray".clone(),
+        SETTINGS_SEC_STREAMYFIN => "play.circle".clone(),
+        SETTINGS_SEC_SEARCH => "magnifyingglass".clone(),
+        SETTINGS_SEC_STREAMING => "tv".clone(),
+        SETTINGS_SEC_LIBRARY => "folder".clone(),
+        SETTINGS_SEC_AI => "sparkles".clone(),
+        SETTINGS_SEC_DOWNLOADS => "bolt.fill".clone(),
+        SETTINGS_SEC_SOURCES => "globe".clone(),
+        _ => "info.circle".clone(),
+    }
+}
+
+fn settings_section_title(sec: u64) -> str {
+    match sec {
+        SETTINGS_SEC_UPDATES => "Updates".clone(),
+        SETTINGS_SEC_APP => "App & system".clone(),
+        SETTINGS_SEC_STREAMYFIN => "Streamyfin & integrations".clone(),
+        SETTINGS_SEC_SEARCH => "Search & Marlin API".clone(),
+        SETTINGS_SEC_STREAMING => "Streaming & TMDB".clone(),
+        SETTINGS_SEC_LIBRARY => "Local Library".clone(),
+        SETTINGS_SEC_AI => "AI Assistant".clone(),
+        SETTINGS_SEC_DOWNLOADS => "Downloads & engine".clone(),
+        SETTINGS_SEC_SOURCES => "Search sources".clone(),
+        SETTINGS_SEC_ABOUT => "About Torlink Desktop".clone(),
+        _ => "Settings".clone(),
+    }
+}
+
+fn settings_section_subtitle(sec: u64) -> str {
+    match sec {
+        SETTINGS_SEC_UPDATES => "Check for new Torlink releases, background download staging and restart prompts.".clone(),
+        SETTINGS_SEC_APP => "Installed edition, tray and startup behavior, background prefetch service and caches.".clone(),
+        SETTINGS_SEC_STREAMYFIN => "Jellyfin-compatible server, Tailscale QR pairing, Streamystats, Seerr and Marlin integration setup.".clone(),
+        SETTINGS_SEC_SEARCH => "Aliases, inline filters, saved searches, search analytics, Marlin token protection and admin index endpoints.".clone(),
+        SETTINGS_SEC_STREAMING => "TMDB API key, metadata language, stream provider, embedded player and WebView behavior.".clone(),
+        SETTINGS_SEC_LIBRARY => "Organizer, FFmpeg fallback, bundled mpv theater, subtitle sidecars and OpenSubtitles.".clone(),
+        SETTINGS_SEC_AI => "Subscription provider, model, daily AI picks, memory tools and AI automation status.".clone(),
+        SETTINGS_SEC_DOWNLOADS => "Download folder, extra announce trackers, aria2 engine status and sequential/seeding preferences.".clone(),
+        SETTINGS_SEC_SOURCES => "Built-in torrent indexers and custom RSS feeds checked by every search.".clone(),
+        SETTINGS_SEC_ABOUT => "Version, credits, license information and the active config.json path.".clone(),
+        _ => "Configure Torlink Desktop.".clone(),
+    }
+}
+
+fn settings_section_tone(sec: u64) -> ui.Color {
+    match sec {
+        SETTINGS_SEC_UPDATES => c_warn(),
+        SETTINGS_SEC_APP => c_cyan(),
+        SETTINGS_SEC_STREAMYFIN => c_accent2(),
+        SETTINGS_SEC_SEARCH => c_purple(),
+        SETTINGS_SEC_STREAMING => ui.Color.srgb(244u8, 114u8, 182u8, 1.0),
+        SETTINGS_SEC_LIBRARY => c_good(),
+        SETTINGS_SEC_AI => ui.Color.srgb(251u8, 191u8, 36u8, 1.0),
+        SETTINGS_SEC_DOWNLOADS => c_blue(),
+        SETTINGS_SEC_SOURCES => c_accent(),
+        _ => c_muted(),
+    }
+}
+
+fn settings_nav_group(mut v: ui.View<Msg>, key: str, label: str) {
+    v.row(key, ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+        v.text("lbl", label, ts(mut v, 9.5, ui.FACE_SEMIBOLD, c_faint()))
+    }
+}
+
+fn settings_nav_item(mut v: ui.View<Msg>, key: str, symbol: str, label: str, sec: u64, selected: bool, tone: ui.Color, badge: str, badge_tone: ui.Color) {
+    let st = if selected {
+        v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(c_sidebar(), tone, 0.20)),
+            hover_bg: .Some(ui.Color.over_srgb(c_sidebar(), tone, 0.26)),
+            pressed_bg: .Some(ui.Color.over_srgb(c_sidebar(), tone, 0.32)),
+            border_w: 1.0,
+            border: .Some(tone.scale_alpha(0.45)),
+            hover_border: .Some(tone.scale_alpha(0.68)),
+            radius: 10.0,
+            pad: ui.Insets.xy(8.0, 5.0),
+            animate: true,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .None,
+            hover_bg: .Some(c_card()),
+            pressed_bg: .Some(c_card_hover()),
+            border_w: 1.0,
+            border: .Some(c_border().scale_alpha(0.0)),
+            hover_border: .Some(c_border()),
+            radius: 10.0,
+            pad: ui.Insets.xy(8.0, 5.0),
+            animate: true,
+        })
+    }
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(Msg.PickSettingsSection(sec))
+        icon_tile(mut v, "ic", symbol, if selected { tone.scale_alpha(0.20) } else { c_card() }, if selected { tone } else { c_muted() }, 26.0, 8.0)
+        v.text("lbl", label, ts(mut v, 12.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if selected { c_text() } else { c_muted() }))
+        v.space()
+        if !badge.is_empty() {
+            v.text("bdg", badge, ts(mut v, 9.5, ui.FACE_SEMIBOLD, badge_tone))
+        }
+    }
+}
+
+fn draw_download_folder_card(s: AppState, mut v: ui.View<Msg>) {
+    v.col("card_folder", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
+        card_header(mut v, "cf_head", "folder", "Download folder", "New downloads are saved here. Subfolders are created automatically for multi-file torrents.")
+        v.row("cf_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let f_st = field_style(mut v)
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
+            v.field("set_dir", "C:\\Users\\you\\Downloads\\torlink", s.settings_dir.clone(), spec, |move text| Msg.SettingsDirChanged(text))
+            action_button(mut v, "cf_browse", "folder", "Browse...", .Hug, 38.0, 1u64, .SettingsBrowseDir)
+            action_button(mut v, "cf_save", "checkmark", "Save folder", .Hug, 38.0, 0u64, .SettingsSaveDir)
+        }
+        v.row("cf_currow", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            v.system_symbol("cf_cur_ic", "folder", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+            let cur = "Current: ${s.config.download_dir}".clone()
+            v.text("cf_cur", cur, ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+fn draw_trackers_card(s: AppState, mut v: ui.View<Msg>) {
+    v.col("card_trackers", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
+        card_header(mut v, "ct_head", "link", "Extra trackers", "Additional announce URLs appended to every magnet before it is sent to the engine. Separate with commas or new lines.")
+        v.row("ct_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let f_st = field_style(mut v)
+            let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
+            v.field("set_trackers", "udp://tracker.example.org:1337/announce, ...", s.settings_trackers.clone(), spec, |move text| Msg.SettingsTrackersChanged(text))
+            action_button(mut v, "ct_save", "checkmark", "Save trackers", .Hug, 38.0, 0u64, .SettingsSaveTrackers)
+        }
+        let cnt = s.config.trackers.len()
+        let info = if cnt == 0u64 { "No extra trackers configured; built-in public trackers are still used.".clone() } else { "${cnt} extra trackers saved.".clone() }
+        v.row("ct_currow", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            v.system_symbol("ct_cur_ic", "info.circle", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+            v.text("ct_cur", info, ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+fn draw_sources_card(s: AppState, mut v: ui.View<Msg>) {
+    v.col("card_sources", ui.Box { h: .Hug, gap: 9.0, style: card_style(mut v) }) { mut v =>
+        card_header(mut v, "cs_head", "globe", "Search sources", "One search checks every source at once. Results stream in as each answers; an offline source never blocks the rest.")
+        for idx in 0..s.sources.len() {
+            let src = s.sources[idx].clone()
+            let st_idx: u64 = if idx < s.progress.len() { s.progress[idx].state } else { 0u64 }
+            let msg: str = if idx < s.progress.len() { s.progress[idx].message.clone() } else { "".clone() }
+            let state_txt = if st_idx == 2u64 { "${s.progress[idx].count} results".clone() } else if st_idx == 3u64 { if msg.is_empty() { "offline".clone() } else { msg.clone() } } else if st_idx == 1u64 { "searching...".clone() } else { "idle".clone() }
+            let state_c = if st_idx == 2u64 { c_good() } else if st_idx == 3u64 { c_bad() } else if st_idx == 1u64 { c_warn() } else { c_faint() }
+            v.row("src_row_${idx}", ui.Box { h: .Hug, align: .Center, gap: 9.0, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
+                source_tile(mut v, "src_tile", src.id.clone(), 26.0)
+                v.text("nm", src.label.clone(), ts(mut v, 12.5, ui.FACE_MEDIUM, c_text()))
+                v.text("grp", groups_label(src.groups), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+                v.space()
+                v.system_symbol("st_ic", src_state_icon(st_idx), 15.0, 12.0, 1u8, ui.IconTint.Color { color: state_c })
+                v.text("state", truncate(state_txt, 42u64), ts(mut v, 11.0, ui.FACE_REGULAR, state_c))
+            }
+        }
+        if !s.custom.is_empty() {
+            v.rect("cs_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_border()) }) })
+            let custom_lbl = "Custom RSS indexers (${s.custom.len()})".clone()
+            v.text("cs_custom_lbl", custom_lbl, ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_accent2()))
+            for k in 0..s.custom.len() {
+                let ix = s.custom[k].clone()
+                let idx = s.sources.len() + k
+                let st_idx: u64 = if idx < s.progress.len() { s.progress[idx].state } else { 0u64 }
+                let state_txt = if st_idx == 2u64 { "${s.progress[idx].count} results".clone() } else if st_idx == 3u64 { "offline".clone() } else { "idle".clone() }
+                v.row("cus_row_${k}", ui.Box { h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                    icon_tile(mut v, "cus_ic", "globe", c_accent().scale_alpha(0.13), c_accent2(), 26.0, 8.0)
+                    v.text("nm", ix.name.clone(), ts(mut v, 12.5, ui.FACE_MEDIUM, c_text()))
+                    v.text("grp", groups_label(ix.groups), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+                    v.space()
+                    v.text("state", state_txt, ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+                }
+            }
+        }
+    }
+}
+
+fn draw_engine_card(s: AppState, mut v: ui.View<Msg>) {
+    let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
+    v.col("card_engine", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
+        card_header(mut v, "ce_head", "bolt.fill", "Download engine", "Transfers and seeding run through a supervised local engine.")
+        let eng_c = if s.engine_ready { c_good() } else { c_warn() }
+        let eng_lbl = if s.engine_ready { "aria2c is running and accepting local RPC calls".clone() } else if s.engine_message.is_empty() { "Engine not started".clone() } else { s.engine_message.clone() }
+        icon_pill(mut v, "ce_status", if s.engine_ready { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, eng_lbl, eng_c, 11.5)
+        v.text("ce_desc", "Torrent transfers and seeding are handled by a bundled aria2c process supervised by a native Blood worker thread. RPC is bound to 127.0.0.1:${RPC_PORT} with a local secret; nothing is exposed to the network.", desc_st)
+        v.row("ce_seq_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            if s.config.sequential_download {
+                icon_pill(mut v, "ce_seq_pill", "checkmark.circle.fill", "Sequential / head+tail priority on", c_good(), 10.0)
+            } else {
+                icon_pill(mut v, "ce_seq_pill", "info.circle", "Sequential priority off", c_faint(), 10.0)
+            }
+            action_button(mut v, "ce_seq_btn", if s.config.sequential_download { "checkmark" } else { "arrow.triangle.2.circlepath" }, if s.config.sequential_download { "Disable sequential" } else { "Enable sequential" }, .Hug, 32.0, 1u64, .ToggleSequentialDownload)
+            v.text("ce_seq_hint", "Streaming-friendly piece order (aria2 bt-prioritize-piece head,tail).".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        }
+        v.row("ce_btns", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            action_button(mut v, "ce_open_dl", "folder", "Open download folder", .Hug, 34.0, 1u64, .OpenSettingsFolder)
+            action_button(mut v, "ce_open_data", "tray", "Open data folder", .Hug, 34.0, 1u64, .OpenDataFolder)
+            action_button(mut v, "ce_clear_hist", "trash", "Clear history", .Hug, 34.0, 2u64, .ClearHistory)
+        }
+    }
+}
+
+fn draw_about_card(s: AppState, mut v: ui.View<Msg>) {
+    let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
+    v.col("card_about", ui.Box { h: .Hug, gap: 9.0, style: card_style(mut v) }) { mut v =>
+        card_header(mut v, "ca_head", "info.circle", "About Torlink Desktop", "A native Blood port of torlink - the zero-setup torrent finder.")
+        v.text("ca1", "Rebuilt as a desktop app with pkg/ui (Direct3D 12 + DirectWrite), pure-Blood HTTP/TLS clients and a worker-based download engine.", desc_st)
+        v.text("ca2", "Credits: original torlink by bairon (MIT). BitTorrent engine: aria2 1.37.0 (GPLv2, bundled in tools/). Built with Blood 0.0.27.", ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        v.row("ca_cfgrow", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            v.system_symbol("ca_cfg_ic", "link", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+            let cfgp = "Config: ${s.cfg_path}".clone()
+            v.text("ca3", cfgp, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
 fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let title_st = ts(mut v, 22.0, ui.FACE_SEMIBOLD, c_text())
     let sub_st = ts(mut v, 12.5, ui.FACE_REGULAR, c_muted())
-    let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
     let screen_st = screen_style(mut v)
     let f = s.settings_filter.trim().clone()
-    let show_updates = f.is_empty() || local_contains_ci("updates update version auto install restart release".clone(), f.clone())
-    let show_app = f.is_empty() || local_contains_ci("app system tray close notifications single instance background prefetch cache data folder".clone(), f.clone())
-    let show_serve = f.is_empty() || local_contains_ci("streamyfin server jellyfin tailscale qr pair client lan password port access".clone(), f.clone())
-    let show_search = f.is_empty() || local_contains_ci("search marlin aliases synonyms saved token filters analytics trending index".clone(), f.clone())
-    let show_stream = f.is_empty() || local_contains_ci("streaming tmdb api key metadata language source webview player".clone(), f.clone())
-    let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles opensubtitles organize organizer rescan theater player".clone(), f.clone())
+    let searching = !f.is_empty()
+    let selected = if s.settings_section > SETTINGS_SEC_ABOUT { SETTINGS_SEC_ABOUT } else { s.settings_section }
+    let show_updates = f.is_empty() || local_contains_ci("updates update version auto install restart release changelog".clone(), f.clone())
+    let show_app = f.is_empty() || local_contains_ci("app system tray close notifications single instance background prefetch cache data folder installed portable".clone(), f.clone())
+    let show_serve = f.is_empty() || local_contains_ci("streamyfin server jellyfin tailscale qr pair client lan password port access streamystats seerr marlin integrations".clone(), f.clone())
+    let show_search = f.is_empty() || local_contains_ci("search marlin aliases synonyms saved token filters analytics trending index bookmarks history".clone(), f.clone())
+    let show_stream = f.is_empty() || local_contains_ci("streaming tmdb api key metadata language source webview player theater".clone(), f.clone())
+    let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles opensubtitles organize organizer rescan theater player mpv".clone(), f.clone())
     let show_ai = f.is_empty() || local_contains_ci("ai assistant subscription opencode hermes openai chatgpt model metadata organize suggestions daily automations".clone(), f.clone())
-    let show_folder = f.is_empty() || local_contains_ci("download folder path directory browse save".clone(), f.clone())
-    let show_trackers = f.is_empty() || local_contains_ci("trackers announce magnet".clone(), f.clone())
-    let show_sources = f.is_empty() || local_contains_ci("search sources indexers custom rss".clone(), f.clone())
-    let show_engine = f.is_empty() || local_contains_ci("engine aria2 seeding rpc data cache sequential priority".clone(), f.clone())
-    let show_about = f.is_empty() || local_contains_ci("about version credits info".clone(), f.clone())
-    let any_card = show_updates || show_app || show_serve || show_search || show_stream || show_local || show_ai || show_folder || show_trackers || show_sources || show_engine || show_about
+    let show_folder = f.is_empty() || local_contains_ci("download folder path directory browse save destination".clone(), f.clone())
+    let show_trackers = f.is_empty() || local_contains_ci("trackers announce magnet udp".clone(), f.clone())
+    let show_sources = f.is_empty() || local_contains_ci("search sources indexers custom rss feeds providers".clone(), f.clone())
+    let show_engine = f.is_empty() || local_contains_ci("engine aria2 seeding rpc data cache sequential priority clear history".clone(), f.clone())
+    let show_about = f.is_empty() || local_contains_ci("about version credits info license config path".clone(), f.clone())
+    let matched = 0u64
+    if show_updates { matched += 1u64 }
+    if show_app { matched += 1u64 }
+    if show_serve { matched += 1u64 }
+    if show_search { matched += 1u64 }
+    if show_stream { matched += 1u64 }
+    if show_ai { matched += 1u64 }
+    if show_local { matched += 1u64 }
+    if show_folder || show_trackers || show_engine { matched += 1u64 }
+    if show_sources { matched += 1u64 }
+    if show_about { matched += 1u64 }
+
+    let u_badge = if searching { if show_updates { "match".clone() } else { "".clone() } } else if s.update_available { "New".clone() } else { "".clone() }
+    let a_badge = if searching { if show_app { "match".clone() } else { "".clone() } } else if !s.installed_app { "Portable".clone() } else { "".clone() }
+    let sy_badge = if searching { if show_serve { "match".clone() } else { "".clone() } } else if s.serve_status.running { "Live".clone() } else if s.serve_cfg.enabled { "Starting".clone() } else { "Off".clone() }
+    let se_badge = if searching { if show_search { "match".clone() } else { "".clone() } } else if !s.marlin_token_input.trim().is_empty() { "Token".clone() } else { "".clone() }
+    let st_badge = if searching { if show_stream { "match".clone() } else { "".clone() } } else if s.stream_data.api_key.is_empty() { "Setup".clone() } else { "".clone() }
+    let li_badge = if searching { if show_local { "match".clone() } else { "".clone() } } else { "${s.local_items.len()}".clone() }
+    let ai_badge = if searching { if show_ai { "match".clone() } else { "".clone() } } else if !s.config.ai_provider.trim().is_empty() { "On".clone() } else { "Off".clone() }
+    let dl_badge = if searching { if show_folder || show_trackers || show_engine { "match".clone() } else { "".clone() } } else if s.engine_ready { "Live".clone() } else { "".clone() }
+    let so_badge = if searching { if show_sources { "match".clone() } else { "".clone() } } else { "${s.sources.len() + s.custom.len()}".clone() }
+    let ab_badge = if searching { if show_about { "match".clone() } else { "".clone() } } else { "".clone() }
+    let badge_tone = if searching { c_accent2() } else { c_faint() }
+
+    let active_sym = if searching { "magnifyingglass".clone() } else { settings_section_symbol(selected) }
+    let active_tone = if searching { c_accent2() } else { settings_section_tone(selected) }
+    let active_title = if searching {
+        if matched > 0u64 { "Search results".clone() } else { "No matching settings".clone() }
+    } else {
+        settings_section_title(selected)
+    }
+    let active_sub = if searching {
+        if matched > 0u64 {
+            "\"${truncate(f.clone(), 46u64)}\" matched ${matched} section(s) - pick a category on the left to browse".clone()
+        } else {
+            "No settings match this search. Clear the search or choose a category on the left.".clone()
+        }
+    } else {
+        settings_section_subtitle(selected)
+    }
+
+    let rail_st = v.style(ui.Style { bg: .Some(c_sidebar()), pad: ui.Insets.xy(10.0, 10.0) })
+    let line_st = v.style(ui.Style { bg: .Some(c_border()) })
     v.col("settings_screen", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
         v.row("set_head", ui.Box { h: .Hug, align: .Center, gap: 11.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
             icon_tile(mut v, "set_head_ic", "gearshape", c_accent().scale_alpha(0.13), c_accent2(), 40.0, 11.0)
             v.col("set_titles", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
                 v.text("set_h", "Settings", title_st)
-                v.text("set_sub", "Download folder, trackers, updates and engine — saved to config.json in your Torlink data directory.", sub_st)
+                v.text("set_sub", "Choose a category on the left. Changes save to config.json in your Torlink data directory.", sub_st)
             }
             v.space()
             let f_st = field_style(mut v)
-            let spec = ui.FieldSpec { w: .Fixed { pt: 280.0 }, h: .Fixed { pt: 38.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
-            v.field("set_filter", "Search settings...", s.settings_filter.clone(), spec, |move text| Msg.SettingsFilterChanged(text))
+            let spec = ui.FieldSpec { w: .Fixed { pt: 300.0 }, h: .Fixed { pt: 38.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
+            v.field("set_filter", "Search all settings...", s.settings_filter.clone(), spec, |move text| Msg.SettingsFilterChanged(text))
             if !s.settings_filter.is_empty() {
                 action_button(mut v, "set_filter_clear", "xmark", "Clear", .Hug, 38.0, 3u64, .SettingsFilterChanged("".clone()))
             }
             action_button(mut v, "set_quick_local", "folder", "Local Library", .Hug, 38.0, 1u64, .PickStreamView(STREAM_VIEW_LOCAL))
         }
-        v.scroll("set_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
-            if !any_card {
-                v.col("set_no_match", ui.Box { h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 28.0), style: card_style(mut v) }) { mut v =>
-                    icon_tile(mut v, "set_no_match_ic", "magnifyingglass", c_accent().scale_alpha(0.13), c_accent2(), 44.0, 12.0)
-                    v.text("set_no_match_t", "No settings match this search", ts(mut v, 16.0, ui.FACE_SEMIBOLD, c_text()))
-                    action_button(mut v, "set_no_match_btn", "xmark", "Clear filter", .Hug, 34.0, 1u64, .SettingsFilterChanged("".clone()))
-                }
-            }
-            if show_updates { draw_update_card(s, mut v) }
-            if show_app { draw_app_system_card(s, mut v) }
-            if show_serve { draw_streamyfin_card(s, mut v) }
-            if show_search { draw_search_settings_card(s, mut v) }
-            if show_stream { draw_stream_settings_card(s, mut v) }
-            if show_ai { draw_ai_settings_card(s, mut v) }
-            if show_local { draw_local_settings_card(s, mut v) }
-            if show_folder {
-                v.col("card_folder", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
-                    card_header(mut v, "cf_head", "folder", "Download folder", "New downloads are saved here. Subfolders are created automatically for multi-file torrents.")
-                    v.row("cf_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        let f_st = field_style(mut v)
-                        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
-                        v.field("set_dir", "C:\\Users\\you\\Downloads\\torlink", s.settings_dir.clone(), spec, |move text| Msg.SettingsDirChanged(text))
-                        action_button(mut v, "cf_browse", "folder", "Browse...", .Hug, 38.0, 1u64, .SettingsBrowseDir)
-                        action_button(mut v, "cf_save", "checkmark", "Save folder", .Hug, 38.0, 0u64, .SettingsSaveDir)
-                    }
-                    v.row("cf_currow", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                        v.system_symbol("cf_cur_ic", "folder", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
-                        let cur = "Current: ${s.config.download_dir}".clone()
-                        v.text("cf_cur", cur, ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
+        v.rect("set_head_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+        v.row("settings_body", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+            v.col("set_rail", ui.Box { w: .Fixed { pt: 232.0 }, h: .Fill, gap: 4.0, style: rail_st }) { mut v =>
+                v.row("set_rail_head", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+                    v.system_symbol("ic", "gearshape", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
+                    v.text("t", "SETTINGS".clone(), ts(mut v, 9.5, ui.FACE_SEMIBOLD, c_faint()))
+                    v.space()
+                    if searching {
+                        icon_pill(mut v, "set_rail_search_pill", "magnifyingglass", "${matched} found".clone(), c_accent2(), 9.0)
                     }
                 }
-            }
-            if show_trackers {
-                v.col("card_trackers", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
-                    card_header(mut v, "ct_head", "link", "Extra trackers", "Additional announce URLs appended to every magnet before it is sent to the engine. Separate with commas or new lines.")
-                    v.row("ct_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        let f_st = field_style(mut v)
-                        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
-                        v.field("set_trackers", "udp://tracker.example.org:1337/announce, ...", s.settings_trackers.clone(), spec, |move text| Msg.SettingsTrackersChanged(text))
-                        action_button(mut v, "ct_save", "checkmark", "Save trackers", .Hug, 38.0, 0u64, .SettingsSaveTrackers)
-                    }
-                    let cnt = s.config.trackers.len()
-                    let info = if cnt == 0u64 { "No extra trackers configured; built-in public trackers are still used.".clone() } else { "${cnt} extra trackers saved.".clone() }
-                    v.row("ct_currow", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                        v.system_symbol("ct_cur_ic", "info.circle", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
-                        v.text("ct_cur", info, ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
-                    }
+                v.scroll("set_rail_scroll", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+                    settings_nav_group(mut v, "sg_general", "GENERAL".clone())
+                    settings_nav_item(mut v, "set_nav_updates", "arrow.down.circle", "Updates", SETTINGS_SEC_UPDATES, !searching && selected == SETTINGS_SEC_UPDATES, settings_section_tone(SETTINGS_SEC_UPDATES), u_badge.clone(), badge_tone)
+                    settings_nav_item(mut v, "set_nav_app", "tray", "App & system", SETTINGS_SEC_APP, !searching && selected == SETTINGS_SEC_APP, settings_section_tone(SETTINGS_SEC_APP), a_badge.clone(), badge_tone)
+                    v.spacer("set_nav_gap1", .Fill, .Fixed { pt: 2.0 })
+                    settings_nav_group(mut v, "sg_integrations", "INTEGRATIONS".clone())
+                    settings_nav_item(mut v, "set_nav_streamyfin", "play.circle", "Streamyfin server", SETTINGS_SEC_STREAMYFIN, !searching && selected == SETTINGS_SEC_STREAMYFIN, settings_section_tone(SETTINGS_SEC_STREAMYFIN), sy_badge.clone(), if s.serve_status.running { c_good() } else if s.serve_cfg.enabled { c_warn() } else { c_faint() })
+                    settings_nav_item(mut v, "set_nav_search", "magnifyingglass", "Search & Marlin", SETTINGS_SEC_SEARCH, !searching && selected == SETTINGS_SEC_SEARCH, settings_section_tone(SETTINGS_SEC_SEARCH), se_badge.clone(), if !s.marlin_token_input.trim().is_empty() { c_good() } else { c_faint() })
+                    settings_nav_item(mut v, "set_nav_streaming", "tv", "Streaming & TMDB", SETTINGS_SEC_STREAMING, !searching && selected == SETTINGS_SEC_STREAMING, settings_section_tone(SETTINGS_SEC_STREAMING), st_badge.clone(), if s.stream_data.api_key.is_empty() { c_warn() } else { c_good() })
+                    v.spacer("set_nav_gap2", .Fill, .Fixed { pt: 2.0 })
+                    settings_nav_group(mut v, "sg_library", "LIBRARY & AI".clone())
+                    settings_nav_item(mut v, "set_nav_library", "folder", "Local Library", SETTINGS_SEC_LIBRARY, !searching && selected == SETTINGS_SEC_LIBRARY, settings_section_tone(SETTINGS_SEC_LIBRARY), li_badge.clone(), badge_tone)
+                    settings_nav_item(mut v, "set_nav_ai", "sparkles", "AI Assistant", SETTINGS_SEC_AI, !searching && selected == SETTINGS_SEC_AI, settings_section_tone(SETTINGS_SEC_AI), ai_badge.clone(), if !s.config.ai_provider.trim().is_empty() { c_good() } else { c_faint() })
+                    v.spacer("set_nav_gap3", .Fill, .Fixed { pt: 2.0 })
+                    settings_nav_group(mut v, "sg_torrents", "TORRENTS".clone())
+                    settings_nav_item(mut v, "set_nav_downloads", "bolt.fill", "Downloads & engine", SETTINGS_SEC_DOWNLOADS, !searching && selected == SETTINGS_SEC_DOWNLOADS, settings_section_tone(SETTINGS_SEC_DOWNLOADS), dl_badge.clone(), if s.engine_ready { c_good() } else { c_faint() })
+                    settings_nav_item(mut v, "set_nav_sources", "globe", "Search sources", SETTINGS_SEC_SOURCES, !searching && selected == SETTINGS_SEC_SOURCES, settings_section_tone(SETTINGS_SEC_SOURCES), so_badge.clone(), badge_tone)
+                    v.spacer("set_nav_gap4", .Fill, .Fixed { pt: 2.0 })
+                    settings_nav_group(mut v, "sg_about", "ABOUT".clone())
+                    settings_nav_item(mut v, "set_nav_about", "info.circle", "About Torlink", SETTINGS_SEC_ABOUT, !searching && selected == SETTINGS_SEC_ABOUT, settings_section_tone(SETTINGS_SEC_ABOUT), ab_badge.clone(), badge_tone)
                 }
+                v.rect("set_rail_foot_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+                v.text("set_rail_ver", "Torlink v${APP_VERSION} - local settings".clone(), ts(mut v, 9.5, ui.FACE_REGULAR, c_faint()))
             }
-            if show_sources {
-                v.col("card_sources", ui.Box { h: .Hug, gap: 9.0, style: card_style(mut v) }) { mut v =>
-                    card_header(mut v, "cs_head", "globe", "Search sources", "One search checks every source at once. Results stream in as each answers; an offline source never blocks the rest.")
-                    for idx in 0..s.sources.len() {
-                        let src = s.sources[idx].clone()
-                        let st_idx: u64 = if idx < s.progress.len() { s.progress[idx].state } else { 0u64 }
-                        let msg: str = if idx < s.progress.len() { s.progress[idx].message.clone() } else { "".clone() }
-                        let state_txt = if st_idx == 2u64 { "${s.progress[idx].count} results".clone() } else if st_idx == 3u64 { if msg.is_empty() { "offline".clone() } else { msg.clone() } } else if st_idx == 1u64 { "searching...".clone() } else { "idle".clone() }
-                        let state_c = if st_idx == 2u64 { c_good() } else if st_idx == 3u64 { c_bad() } else if st_idx == 1u64 { c_warn() } else { c_faint() }
-                        v.row("src_row_${idx}", ui.Box { h: .Hug, align: .Center, gap: 9.0, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
-                            source_tile(mut v, "src_tile", src.id.clone(), 26.0)
-                            v.text("nm", src.label.clone(), ts(mut v, 12.5, ui.FACE_MEDIUM, c_text()))
-                            v.text("grp", groups_label(src.groups), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
-                            v.space()
-                            v.system_symbol("st_ic", src_state_icon(st_idx), 15.0, 12.0, 1u8, ui.IconTint.Color { color: state_c })
-                            v.text("state", truncate(state_txt, 42u64), ts(mut v, 11.0, ui.FACE_REGULAR, state_c))
+            v.rect("set_rail_line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line_st })
+            v.col("set_content", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                v.row("set_content_head", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                    icon_tile(mut v, "set_content_ic", active_sym, active_tone.scale_alpha(0.13), active_tone, 34.0, 9.0)
+                    v.col("set_content_titles", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("t", active_title, ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
+                        v.text("s", truncate(active_sub, 112u64), ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
+                    }
+                    v.space()
+                    if searching {
+                        if matched > 0u64 {
+                            icon_pill(mut v, "set_content_matches", "checkmark.circle.fill", "${matched} match(es)".clone(), c_accent2(), 10.0)
                         }
+                        action_button(mut v, "set_content_clear", "xmark", "Clear search", .Hug, 32.0, 1u64, .SettingsFilterChanged("".clone()))
                     }
-                    if !s.custom.is_empty() {
-                        v.rect("cs_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_border()) }) })
-                        let custom_lbl = "Custom RSS indexers (${s.custom.len()})".clone()
-                        v.text("cs_custom_lbl", custom_lbl, ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_accent2()))
-                        for k in 0..s.custom.len() {
-                            let ix = s.custom[k].clone()
-                            let idx = s.sources.len() + k
-                            let st_idx: u64 = if idx < s.progress.len() { s.progress[idx].state } else { 0u64 }
-                            let state_txt = if st_idx == 2u64 { "${s.progress[idx].count} results".clone() } else if st_idx == 3u64 { "offline".clone() } else { "idle".clone() }
-                            v.row("cus_row_${k}", ui.Box { h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
-                                icon_tile(mut v, "cus_ic", "globe", c_accent().scale_alpha(0.13), c_accent2(), 26.0, 8.0)
-                                v.text("nm", ix.name.clone(), ts(mut v, 12.5, ui.FACE_MEDIUM, c_text()))
-                                v.text("grp", groups_label(ix.groups), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
-                                v.space()
-                                v.text("state", state_txt, ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+                }
+                v.rect("set_content_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+                let scroll_key = if searching { "set_scroll_search".clone() } else { "set_scroll_s${selected}".clone() }
+                v.scroll(scroll_key, ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+                    if searching {
+                        if matched == 0u64 {
+                            v.col("set_no_match", ui.Box { h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 28.0), style: card_style(mut v) }) { mut v =>
+                                icon_tile(mut v, "set_no_match_ic", "magnifyingglass", c_accent().scale_alpha(0.13), c_accent2(), 44.0, 12.0)
+                                v.text("set_no_match_t", "No settings match this search", ts(mut v, 16.0, ui.FACE_SEMIBOLD, c_text()))
+                                action_button(mut v, "set_no_match_btn", "xmark", "Clear filter", .Hug, 34.0, 1u64, .SettingsFilterChanged("".clone()))
                             }
                         }
+                        if show_updates { draw_update_card(s, mut v) }
+                        if show_app { draw_app_system_card(s, mut v) }
+                        if show_serve { draw_streamyfin_card(s, mut v) }
+                        if show_search { draw_search_settings_card(s, mut v) }
+                        if show_stream { draw_stream_settings_card(s, mut v) }
+                        if show_ai { draw_ai_settings_card(s, mut v) }
+                        if show_local { draw_local_settings_card(s, mut v) }
+                        if show_folder { draw_download_folder_card(s, mut v) }
+                        if show_trackers { draw_trackers_card(s, mut v) }
+                        if show_sources { draw_sources_card(s, mut v) }
+                        if show_engine { draw_engine_card(s, mut v) }
+                        if show_about { draw_about_card(s, mut v) }
+                    } else if selected == SETTINGS_SEC_UPDATES {
+                        draw_update_card(s, mut v)
+                    } else if selected == SETTINGS_SEC_APP {
+                        draw_app_system_card(s, mut v)
+                    } else if selected == SETTINGS_SEC_STREAMYFIN {
+                        draw_streamyfin_card(s, mut v)
+                    } else if selected == SETTINGS_SEC_SEARCH {
+                        draw_search_settings_card(s, mut v)
+                    } else if selected == SETTINGS_SEC_STREAMING {
+                        draw_stream_settings_card(s, mut v)
+                    } else if selected == SETTINGS_SEC_LIBRARY {
+                        draw_local_settings_card(s, mut v)
+                    } else if selected == SETTINGS_SEC_AI {
+                        draw_ai_settings_card(s, mut v)
+                    } else if selected == SETTINGS_SEC_DOWNLOADS {
+                        draw_download_folder_card(s, mut v)
+                        draw_trackers_card(s, mut v)
+                        draw_engine_card(s, mut v)
+                    } else if selected == SETTINGS_SEC_SOURCES {
+                        draw_sources_card(s, mut v)
+                    } else {
+                        draw_about_card(s, mut v)
                     }
+                    v.spacer("set_bottom", .Fill, .Fixed { pt: 12.0 })
                 }
             }
-            if show_engine {
-                v.col("card_engine", ui.Box { h: .Hug, gap: 10.0, style: card_style(mut v) }) { mut v =>
-                    card_header(mut v, "ce_head", "bolt.fill", "Download engine", "Transfers and seeding run through a supervised local engine.")
-                    let eng_c = if s.engine_ready { c_good() } else { c_warn() }
-                    let eng_lbl = if s.engine_ready { "aria2c is running and accepting local RPC calls".clone() } else if s.engine_message.is_empty() { "Engine not started".clone() } else { s.engine_message.clone() }
-                    icon_pill(mut v, "ce_status", if s.engine_ready { "checkmark.circle.fill" } else { "exclamationmark.triangle.fill" }, eng_lbl, eng_c, 11.5)
-                    v.text("ce_desc", "Torrent transfers and seeding are handled by a bundled aria2c process supervised by a native Blood worker thread. RPC is bound to 127.0.0.1:${RPC_PORT} with a local secret; nothing is exposed to the network.", desc_st)
-                    v.row("ce_seq_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        if s.config.sequential_download {
-                            icon_pill(mut v, "ce_seq_pill", "checkmark.circle.fill", "Sequential / head+tail priority on", c_good(), 10.0)
-                        } else {
-                            icon_pill(mut v, "ce_seq_pill", "info.circle", "Sequential priority off", c_faint(), 10.0)
-                        }
-                        action_button(mut v, "ce_seq_btn", if s.config.sequential_download { "checkmark" } else { "arrow.triangle.2.circlepath" }, if s.config.sequential_download { "Disable sequential" } else { "Enable sequential" }, .Hug, 32.0, 1u64, .ToggleSequentialDownload)
-                        v.text("ce_seq_hint", "Streaming-friendly piece order (aria2 bt-prioritize-piece head,tail).".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
-                    }
-                    v.row("ce_btns", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                        action_button(mut v, "ce_open_dl", "folder", "Open download folder", .Hug, 34.0, 1u64, .OpenSettingsFolder)
-                        action_button(mut v, "ce_open_data", "tray", "Open data folder", .Hug, 34.0, 1u64, .OpenDataFolder)
-                        action_button(mut v, "ce_clear_hist", "trash", "Clear history", .Hug, 34.0, 2u64, .ClearHistory)
-                    }
-                }
-            }
-            if show_about {
-                v.col("card_about", ui.Box { h: .Hug, gap: 9.0, style: card_style(mut v) }) { mut v =>
-                    card_header(mut v, "ca_head", "info.circle", "About Torlink Desktop", "A native Blood port of torlink — the zero-setup torrent finder.")
-                    v.text("ca1", "Rebuilt as a desktop app with pkg/ui (Direct3D 12 + DirectWrite), pure-Blood HTTP/TLS clients and a worker-based download engine.", desc_st)
-                    v.text("ca2", "Credits: original torlink by bairon (MIT). BitTorrent engine: aria2 1.37.0 (GPLv2, bundled in tools/). Built with Blood 0.0.27.", ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
-                    v.row("ca_cfgrow", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                        v.system_symbol("ca_cfg_ic", "link", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
-                        let cfgp = "Config: ${s.cfg_path}".clone()
-                        v.text("ca3", cfgp, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
-                    }
-                }
-            }
-            v.spacer("set_bottom", .Fill, .Fixed { pt: 12.0 })
         }
     }
 }

@@ -376,3 +376,17 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Blood tests added for search folding/typos/aliases/filters/analytics and local search filters/aliases/taglines; server verified in isolated profile: API 7, accent/typo/alias/filter/inline+URL queries, metadata `Studios`/`Taglines` DTOs, token 403/200 + hot reload, admin endpoints auth/methods, history logging + dedupe, and Person/BoxSet filtering behavior.
 - Verification baseline: `blood check`, `blood test` (37/37), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.16**.
+
+---
+
+# v0.12.17 - Organized Settings with sidebar navigation
+
+- [x] Rebuilt the Settings screen into a two-pane layout: a grouped left settings rail (232 px) and a focused scrollable content panel, keeping the existing header search and Local Library shortcut.
+- [x] Settings categories with icons, section titles/subtitles and live status badges: General (Updates, App & system), Integrations (Streamyfin server, Search & Marlin, Streaming & TMDB), Library & AI (Local Library, AI Assistant), Torrents (Downloads & engine, Search sources) and About.
+- [x] Selecting a category shows only its panel(s) (Downloads & engine groups Download folder, Extra trackers and Download engine cards); scroll position resets per category via section-specific scroll keys.
+- [x] Header search still searches across all settings sections at once, shows matched-section count/results in the content header and rail pill, marks matching categories with "match" badges, and returns to the selected category when cleared.
+- [x] Added `settings_section` state, `Msg.PickSettingsSection(u64)` and section constants; `Open AI settings` now jumps directly to the AI Assistant category instead of setting a text filter. Rail badges show update available, portable/app, Streamyfin Live/Starting/Off, Marlin token, Streaming setup, local item count, AI On/Off, engine status and source count.
+- [x] Extracted inline Download folder, Extra trackers, Search sources, Download engine and About cards into reusable draw functions; renamed Search settings card header key to avoid collision with Search sources under mixed search results.
+- [x] Updated README Settings section and source map; version bumped to 0.12.17 (server API remains 7).
+- Verification baseline: `blood check`, `blood test` (37/37), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.17**.

@@ -3253,7 +3253,8 @@ fn handle_msg(
             s.stream_ctx_open = false
             s.local_ctx_open = false
             s.ai_models_open = false
-            s.settings_filter = "AI Assistant".clone()
+            s.settings_filter = "".clone()
+            s.settings_section = SETTINGS_SEC_AI
             s.screen = CAT_SETTINGS
             s.workspace = 1u64
         }
@@ -3465,6 +3466,10 @@ fn handle_msg(
         }
         Msg.SettingsFilterChanged(text) => {
             s.settings_filter = text
+        }
+        Msg.PickSettingsSection(sec) => {
+            s.settings_section = if sec > SETTINGS_SEC_ABOUT { SETTINGS_SEC_ABOUT } else { sec }
+            s.settings_filter = "".clone()
         }
         Msg.PaletteOpen => {
             s.palette_open = true

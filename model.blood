@@ -12,6 +12,17 @@ pub const CAT_SETTINGS: u64 = 7u64
 pub const CAT_STREAM: u64 = 8u64
 pub const CAT_STATS: u64 = 9u64
 
+pub const SETTINGS_SEC_UPDATES: u64 = 0u64
+pub const SETTINGS_SEC_APP: u64 = 1u64
+pub const SETTINGS_SEC_STREAMYFIN: u64 = 2u64
+pub const SETTINGS_SEC_SEARCH: u64 = 3u64
+pub const SETTINGS_SEC_STREAMING: u64 = 4u64
+pub const SETTINGS_SEC_LIBRARY: u64 = 5u64
+pub const SETTINGS_SEC_AI: u64 = 6u64
+pub const SETTINGS_SEC_DOWNLOADS: u64 = 7u64
+pub const SETTINGS_SEC_SOURCES: u64 = 8u64
+pub const SETTINGS_SEC_ABOUT: u64 = 9u64
+
 pub const GROUP_GAMES: u64 = 1u64
 pub const GROUP_MOVIES: u64 = 2u64
 pub const GROUP_TV: u64 = 4u64

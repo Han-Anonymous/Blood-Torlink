@@ -47,16 +47,16 @@ pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sy
     let backdrops: Vec<str> = []
     match fetch_stream_home(key.clone(), lang.clone(), recent, meta_dir.clone()) {
         .Ok(home) => {
-            prefetch_collect_backdrops(mut backdrops, home.trending_movies.clone(), 8u64)
-            prefetch_collect_posters(mut posters, home.trending_movies.clone(), 20u64)
+            prefetch_collect_backdrops(mut backdrops, stream_filter_not_interested(data.clone(), home.trending_movies.clone()), 8u64)
+            prefetch_collect_posters(mut posters, stream_filter_not_interested(data.clone(), home.trending_movies.clone()), 20u64)
             prefetch_collect_posters(mut posters, home.trending_tv.clone(), 20u64)
-            prefetch_collect_posters(mut posters, home.top_rated.clone(), 28u64)
-            prefetch_collect_posters(mut posters, home.recommended.clone(), 24u64)
+            prefetch_collect_posters(mut posters, stream_filter_not_interested(data.clone(), home.top_rated.clone()), 28u64)
+            prefetch_collect_posters(mut posters, stream_filter_not_interested(data.clone(), home.recommended.clone()), 24u64)
         }
         .Err(_) => (),
     }
     match fetch_stream_browse(key.clone(), lang.clone(), STREAM_VIEW_MOVIES, meta_dir.clone()) {
-        .Ok(list) => prefetch_collect_posters(mut posters, list, 40u64),
+        .Ok(list) => prefetch_collect_posters(mut posters, stream_filter_not_interested(data.clone(), list), 40u64),
         .Err(_) => (),
     }
     match fetch_stream_browse(key.clone(), lang.clone(), STREAM_VIEW_TV, meta_dir.clone()) {
@@ -67,11 +67,13 @@ pub fn prefetch_mode(force: bool) -> u8 needs { http.Client, std.sys.Env, std.sy
         .Ok(list) => prefetch_collect_posters(mut posters, list, 40u64),
         .Err(_) => (),
     }
-    let ai_sugs = ai_all_suggestions_from(ai_load_suggestions(), ai_load_collections())
+    let ai_all = ai_all_suggestions_from(ai_load_suggestions(), ai_load_collections())
+    let ai_sugs = stream_filter_not_interested_suggestions(data.clone(), [], ai_all)
     if !ai_sugs.is_empty() {
         let ai_items = resolve_ai_media(key.clone(), lang.clone(), ai_sugs, meta_dir.clone())
         for r in ai_items {
-            if r.found && !r.media.poster_path.is_empty() {
+            if r.found && !r.media.poster_path.is_empty()
+                && !stream_not_interested_blocks_media(data.clone(), r.media.clone()) {
                 prefetch_add_unique(mut posters, r.media.poster_path.clone())
             }
         }

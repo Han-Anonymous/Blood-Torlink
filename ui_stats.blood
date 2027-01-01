@@ -215,13 +215,16 @@ fn stats_ui_live_sessions(s: AppState, mut v: ui.View<Msg>) {
 
 fn stats_ui_recommend_card(s: AppState, mut v: ui.View<Msg>) {
     let card = stats_ui_card(mut v)
+    let local_pool = stream_filter_not_interested_local(s.stream_data.clone(), s.local_items.clone())
+    let tonight_blocked = !s.stats_tonight.item.id.is_empty()
+        && stream_not_interested_blocks_local(s.stream_data.clone(), s.stats_tonight.item.clone())
     v.col("st_rec_card", ui.Box { h: .Hug, gap: 8.0, style: card }) { mut v =>
         v.row("st_rec_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             stats_ui_section(mut v, "st_rec_title", "sparkles", "What should I watch tonight?".clone(), "Runtime-aware pick under 120 minutes using your watch history".clone())
             v.space()
             action_button(mut v, "st_tonight_btn", "sparkles", "Pick", .Hug, 30.0, 1u64, .StatsTonight)
         }
-        if !s.stats_tonight.item.id.is_empty() {
+        if !s.stats_tonight.item.id.is_empty() && !tonight_blocked {
             let it = s.stats_tonight.item.clone()
             let nm = if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
             let mins = it.runtime_ticks / 600_000_000u64
@@ -239,7 +242,7 @@ fn stats_ui_recommend_card(s: AppState, mut v: ui.View<Msg>) {
         } else {
             v.text("st_tonight_hint", "Press Pick and Torlink will choose an unwatched movie or episode under 120 minutes based on your watch history and genres.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_faint()))
         }
-        let rows = stats_because_rows(s.stats_events.clone(), s.local_items.clone(), 2u64, 4u64)
+        let rows = stats_because_rows(s.stats_events.clone(), local_pool, 2u64, 4u64)
         for ri in 0..rows.len() {
             let r = rows[ri].clone()
             if r.items.len() == 0u64 { continue }
@@ -525,7 +528,8 @@ fn stats_ui_rec_to_items(list: Vec<RecommendItem>) -> Vec<LocalItem> {
 pub fn draw_local_recs(s: AppState, mut v: ui.View<Msg>) {
     if s.local_items.len() == 0u64 { return }
     let events = if s.stats_loaded { s.stats_events.clone() } else { [] }
-    let rows = stats_because_rows(events, s.local_items.clone(), 2u64, 4u64)
+    let local_pool = stream_filter_not_interested_local(s.stream_data.clone(), s.local_items.clone())
+    let rows = stats_because_rows(events, local_pool, 2u64, 4u64)
     for ri in 0..rows.len() {
         let r = rows[ri].clone()
         let its = stats_ui_rec_to_items(r.items.clone())

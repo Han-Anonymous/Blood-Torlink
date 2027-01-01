@@ -223,6 +223,15 @@ pub struct StreamHistory {
 }
 
 @derive(std.Json)
+pub struct NotInterestedMovie {
+    pub id: u64 = 0u64,
+    pub title: str = "",
+    pub year: u64 = 0u64,
+    pub media_type: str = "movie",
+    pub added_at: u64 = 0u64,
+}
+
+@derive(std.Json)
 pub struct StreamData {
     pub api_key: str = "",
     pub api_key_protected: str = "",
@@ -235,6 +244,7 @@ pub struct StreamData {
     pub history: Vec<StreamHistory> = [],
     pub watched: Vec<str> = [],
     pub recent_searches: Vec<str> = [],
+    pub not_interested_movies: Vec<NotInterestedMovie> = [],
 }
 
 // ---------------- media helpers ----------------
@@ -545,6 +555,181 @@ pub fn stream_recent_add(mut data: StreamData, query: str) {
         if next.len() < 8u64 { next.push(old.clone()) }
     }
     data.recent_searches = next
+}
+
+// ---------------- not interested (movies) ----------------
+
+fn not_interested_norm_title(title: str) -> str {
+    search_norm_text(title.trim().clone())
+}
+
+fn not_interested_year_matches(a: u64, b: u64) -> bool {
+    a == 0u64 || b == 0u64 || a == b
+}
+
+fn not_interested_entry_matches(entry: NotInterestedMovie, media_type: str, id: u64, title: str, year: u64) -> bool {
+    if media_type != "movie" || entry.media_type != "movie" { return false }
+    if entry.id > 0u64 && id > 0u64 {
+        return entry.id == id
+    }
+    let a = not_interested_norm_title(entry.title.clone())
+    let b = not_interested_norm_title(title)
+    if a.is_empty() || b.is_empty() || a != b { return false }
+    not_interested_year_matches(entry.year, year)
+}
+
+pub fn stream_not_interested_index(entry_list: Vec<NotInterestedMovie>, media_type: str, id: u64, title: str, year: u64) -> Option<u64> {
+    for i in 0..entry_list.len() {
+        if not_interested_entry_matches(entry_list[i].clone(), media_type.clone(), id, title.clone(), year) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn stream_not_interested_index_for_media(data: StreamData, media: StreamMedia) -> Option<u64> {
+    stream_not_interested_index(
+        data.not_interested_movies.clone(),
+        media.media_type.clone(),
+        media.id,
+        media_title(media.clone()),
+        parse_u64_loose(media_year(media)),
+    )
+}
+
+pub fn stream_not_interested_blocks_media(data: StreamData, media: StreamMedia) -> bool {
+    stream_not_interested_index_for_media(data, media) is .Some(_)
+}
+
+pub fn stream_not_interested_index_for_text(data: StreamData, title: str, year: u64) -> Option<u64> {
+    stream_not_interested_index(data.not_interested_movies.clone(), "movie".clone(), 0u64, title, year)
+}
+
+pub fn stream_not_interested_from_media(media: StreamMedia, now: u64) -> NotInterestedMovie {
+    let mt = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+    NotInterestedMovie {
+        id: media.id,
+        title: media_title(media.clone()),
+        year: parse_u64_loose(media_year(media)),
+        media_type: mt,
+        added_at: now,
+    }
+}
+
+pub fn stream_not_interested_from_suggestion(title: str, year: u64, now: u64) -> NotInterestedMovie {
+    NotInterestedMovie {
+        id: 0u64,
+        title: title.trim().clone(),
+        year,
+        media_type: "movie".clone(),
+        added_at: now,
+    }
+}
+
+pub fn stream_not_interested_add(mut data: StreamData, entry: NotInterestedMovie) -> bool {
+    if entry.media_type != "movie" { return false }
+    if entry.id == 0u64 && entry.title.trim().is_empty() { return false }
+    if stream_not_interested_index(data.not_interested_movies.clone(), entry.media_type.clone(), entry.id, entry.title.clone(), entry.year) is .Some(_) {
+        return false
+    }
+    let clean = NotInterestedMovie {
+        id: entry.id,
+        title: entry.title.trim().clone(),
+        year: entry.year,
+        media_type: "movie".clone(),
+        added_at: entry.added_at,
+    }
+    let next: Vec<NotInterestedMovie> = [clean]
+    for old in data.not_interested_movies { next.push(old.clone()) }
+    data.not_interested_movies = next
+    true
+}
+
+pub fn stream_not_interested_remove_at(mut data: StreamData, at: u64) -> bool {
+    if at >= data.not_interested_movies.len() { return false }
+    let kept: Vec<NotInterestedMovie> = []
+    for i in 0..data.not_interested_movies.len() {
+        if i != at { kept.push(data.not_interested_movies[i].clone()) }
+    }
+    data.not_interested_movies = kept
+    true
+}
+
+pub fn stream_not_interested_clear(mut data: StreamData) -> u64 {
+    let n = data.not_interested_movies.len()
+    data.not_interested_movies = []
+    n
+}
+
+pub fn stream_filter_not_interested(data: StreamData, list: Vec<StreamMedia>) -> Vec<StreamMedia> {
+    let out: Vec<StreamMedia> = []
+    for m in list {
+        if !stream_not_interested_blocks_media(data.clone(), m.clone()) {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+pub fn stream_not_interested_blocks_suggestion(data: StreamData, resolved: Vec<AiResolved>, sug: AiSuggestion) -> bool {
+    if sug.media_type != "movie" { return false }
+    let rkey = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
+    let rmedia = StreamMedia {}
+    let has_rmedia = false
+    for r in resolved {
+        if r.key == rkey && r.found && r.media.id > 0u64 {
+            rmedia = r.media.clone()
+            has_rmedia = true
+            break
+        }
+    }
+    for e in data.not_interested_movies {
+        if not_interested_entry_matches(e.clone(), "movie".clone(), 0u64, sug.title.clone(), sug.year) {
+            return true
+        }
+        if has_rmedia && not_interested_entry_matches(
+            e.clone(),
+            rmedia.media_type.clone(),
+            rmedia.id,
+            media_title(rmedia.clone()),
+            parse_u64_loose(media_year(rmedia.clone())),
+        ) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn stream_filter_not_interested_suggestions(data: StreamData, resolved: Vec<AiResolved>, list: Vec<AiSuggestion>) -> Vec<AiSuggestion> {
+    let out: Vec<AiSuggestion> = []
+    for sug in list {
+        if !stream_not_interested_blocks_suggestion(data.clone(), resolved.clone(), sug.clone()) {
+            out.push(sug.clone())
+        }
+    }
+    out
+}
+
+pub fn stream_not_interested_blocks_local(data: StreamData, it: LocalItem) -> bool {
+    if it.kind != "movie" { return false }
+    let title = if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+    let tid = parse_u64_loose(it.tmdb_id.clone())
+    for e in data.not_interested_movies {
+        if not_interested_entry_matches(e.clone(), "movie".clone(), tid, title.clone(), it.year) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn stream_filter_not_interested_local(data: StreamData, items: Vec<LocalItem>) -> Vec<LocalItem> {
+    let out: Vec<LocalItem> = []
+    for it in items {
+        if !stream_not_interested_blocks_local(data.clone(), it.clone()) {
+            out.push(it.clone())
+        }
+    }
+    out
 }
 
 pub fn stream_store_path() -> str needs { std.sys.Env } {
@@ -1542,4 +1727,50 @@ test "stream media metadata parsing" {
     assert watch_key("tv".clone(), 1396u64, 1u64, 2u64) == "tv_1396_s1e2"
     assert stream_hero_count(20u64) == 8u64 && stream_hero_count(3u64) == 3u64
     assert media_genres_text(m.clone()) == "Drama  /  Thriller"
+}
+
+test "not interested movies match, dedupe, filter and roundtrip" {
+    let data = StreamData {}
+    let movie = StreamMedia { id: 550u64, media_type: "movie".clone(), title: "Fight Club".clone(), release_date: "1999-10-15".clone() }
+    let tv = StreamMedia { id: 1396u64, media_type: "tv".clone(), name: "Breaking Bad".clone(), first_air_date: "2008-01-20".clone() }
+    assert !stream_not_interested_blocks_media(data.clone(), movie.clone())
+    assert stream_not_interested_add(mut data, stream_not_interested_from_media(movie.clone(), 100u64))
+    assert !stream_not_interested_add(mut data, stream_not_interested_from_media(movie.clone(), 101u64))
+    assert !stream_not_interested_add(mut data, stream_not_interested_from_media(tv.clone(), 102u64))
+    assert data.not_interested_movies.len() == 1u64
+    assert stream_not_interested_blocks_media(data.clone(), movie.clone())
+    assert !stream_not_interested_blocks_media(data.clone(), tv.clone())
+    let filtered = stream_filter_not_interested(data.clone(), [movie.clone(), tv.clone()])
+    assert filtered.len() == 1u64 && filtered[0u64].media_type == "tv"
+    let sug = AiSuggestion { title: "Fight Club".clone(), year: 1999u64, media_type: "movie".clone(), reason: "test".clone() }
+    assert stream_not_interested_blocks_suggestion(data.clone(), [], sug.clone())
+    let wrong_year = AiSuggestion { title: "Fight Club".clone(), year: 2020u64, media_type: "movie".clone(), reason: "test".clone() }
+    assert !stream_not_interested_blocks_suggestion(data.clone(), [], wrong_year.clone())
+    let remake = StreamMedia { id: 999u64, media_type: "movie".clone(), title: "Fight Club".clone(), release_date: "2020-01-01".clone() }
+    assert !stream_not_interested_blocks_media(data.clone(), remake.clone())
+    let local = LocalItem { kind: "movie".clone(), title: "Fight Club".clone(), year: 1999u64, tmdb_id: "550".clone() }
+    let local_other = LocalItem { kind: "movie".clone(), title: "Fight Club".clone(), year: 2020u64, tmdb_id: "999".clone() }
+    assert stream_not_interested_blocks_local(data.clone(), local.clone())
+    assert !stream_not_interested_blocks_local(data.clone(), local_other.clone())
+    let local_filtered = stream_filter_not_interested_local(data.clone(), [local.clone(), local_other.clone()])
+    assert local_filtered.len() == 1u64 && local_filtered[0u64].tmdb_id == "999"
+    assert stream_not_interested_remove_at(mut data, 0u64)
+    assert !stream_not_interested_blocks_media(data.clone(), movie.clone())
+    assert !stream_not_interested_remove_at(mut data, 0u64)
+    let unresolved = StreamData {}
+    assert stream_not_interested_add(mut unresolved, stream_not_interested_from_suggestion("The Northman".clone(), 2022u64, 42u64))
+    let northman = StreamMedia { id: 0u64, media_type: "movie".clone(), title: "The Northman".clone(), release_date: "2022-04-22".clone() }
+    assert stream_not_interested_blocks_media(unresolved.clone(), northman.clone())
+    let other_year = StreamMedia { id: 0u64, media_type: "movie".clone(), title: "The Northman".clone(), release_date: "1999-01-01".clone() }
+    assert !stream_not_interested_blocks_media(unresolved.clone(), other_year.clone())
+    assert stream_not_interested_clear(mut unresolved) == 1u64
+    assert unresolved.not_interested_movies.len() == 0u64
+    let old: StreamData = std.json.decode<StreamData>("{\"lang\":\"en-US\"}") ?? StreamData {}
+    assert old.not_interested_movies.len() == 0u64
+    let saved = StreamData {}
+    assert stream_not_interested_add(mut saved, stream_not_interested_from_suggestion("The Northman".clone(), 2022u64, 42u64))
+    let enc = std.json.encode<StreamData>(saved.clone())
+    let dec: StreamData = std.json.decode<StreamData>(enc) ?? StreamData {}
+    assert dec.not_interested_movies.len() == 1u64
+    assert dec.not_interested_movies[0u64].title == "The Northman" && dec.not_interested_movies[0u64].year == 2022u64
 }

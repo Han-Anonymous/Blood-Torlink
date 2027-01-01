@@ -842,6 +842,32 @@ fn reload_ai_media_from_cache(mut s: AppState) needs { std.sys.Env, std.sys.Fs, 
     seed_ai_media_from_cache(mut s)
 }
 
+fn stream_visible_hero_count(s: AppState) -> u64 {
+    let vis = stream_filter_not_interested(s.stream_data.clone(), s.stream_trending_movies.clone())
+    stream_hero_count(vis.len())
+}
+
+fn stream_clamp_hero(mut s: AppState) {
+    let n = stream_visible_hero_count(s.clone())
+    if n == 0u64 {
+        s.stream_hero_idx = 0u64
+    } else {
+        s.stream_hero_idx = s.stream_hero_idx % n
+    }
+    s.stream_hero_next_tick = s.ticks + 60u64
+}
+
+fn stream_clear_blocked_local_picks(mut s: AppState) {
+    if !s.local_tonight.item.id.is_empty()
+        && stream_not_interested_blocks_local(s.stream_data.clone(), s.local_tonight.item.clone()) {
+        s.local_tonight = RecommendItem {}
+    }
+    if !s.stats_tonight.item.id.is_empty()
+        && stream_not_interested_blocks_local(s.stream_data.clone(), s.stats_tonight.item.clone()) {
+        s.stats_tonight = RecommendItem {}
+    }
+}
+
 fn maybe_request_ai_media(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
     if s.stream_data.api_key.is_empty() {
         if !s.ai_media.is_empty() { s.ai_media = [] }
@@ -871,7 +897,8 @@ fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) 
     if s.workspace == 1u64 && s.screen == CAT_STREAM
         && (s.stream_view == STREAM_VIEW_HOME || s.stream_view == STREAM_VIEW_LOCAL) {
         for r in s.ai_media {
-            if r.found && !r.media.poster_path.is_empty() {
+            if r.found && !r.media.poster_path.is_empty()
+                && !stream_not_interested_blocks_media(s.stream_data.clone(), r.media.clone()) {
                 need_stream_poster(mut s, thumb_sink, r.media.poster_path.clone())
             }
         }
@@ -882,16 +909,20 @@ fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) 
     }
     if s.workspace != 1u64 || s.screen != CAT_STREAM || s.stream_data.api_key.is_empty() { return }
     if s.stream_view == STREAM_VIEW_HOME {
-        let hero_n = if s.stream_trending_movies.len() < 8u64 { s.stream_trending_movies.len() } else { 8u64 }
+        let vis_movies = stream_filter_not_interested(s.stream_data.clone(), s.stream_trending_movies.clone())
+        let vis_top = stream_filter_not_interested(s.stream_data.clone(), s.stream_top_rated.clone())
+        let vis_rec = stream_filter_not_interested(s.stream_data.clone(), s.stream_recommended.clone())
+        let hero_n = if vis_movies.len() < 8u64 { vis_movies.len() } else { 8u64 }
         for i in 0..hero_n {
-            need_stream_backdrop(mut s, thumb_sink, s.stream_trending_movies[i].backdrop_path.clone())
+            need_stream_backdrop(mut s, thumb_sink, vis_movies[i].backdrop_path.clone())
         }
-        need_list_posters(mut s, thumb_sink, s.stream_trending_movies.clone(), 20u64)
+        need_list_posters(mut s, thumb_sink, vis_movies, 20u64)
         need_list_posters(mut s, thumb_sink, s.stream_trending_tv.clone(), 20u64)
-        need_list_posters(mut s, thumb_sink, s.stream_top_rated.clone(), 28u64)
-        need_list_posters(mut s, thumb_sink, s.stream_recommended.clone(), 24u64)
+        need_list_posters(mut s, thumb_sink, vis_top, 28u64)
+        need_list_posters(mut s, thumb_sink, vis_rec, 24u64)
     } else if s.stream_view == STREAM_VIEW_MOVIES || s.stream_view == STREAM_VIEW_TV || s.stream_view == STREAM_VIEW_ANIME {
-        need_list_posters(mut s, thumb_sink, s.stream_browse.clone(), 40u64)
+        let vis_browse = stream_filter_not_interested(s.stream_data.clone(), s.stream_browse.clone())
+        need_list_posters(mut s, thumb_sink, vis_browse, 40u64)
     } else if s.stream_view == STREAM_VIEW_SEARCH {
         need_list_posters(mut s, thumb_sink, s.stream_results.clone(), 40u64)
     } else if s.stream_view == STREAM_VIEW_LIBRARY {
@@ -911,9 +942,9 @@ fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) 
             for i in 0..cast_n {
                 need_stream_profile(mut s, thumb_sink, s.stream_details.credits.cast[i].profile_path.clone())
             }
-            need_list_posters(mut s, thumb_sink, s.stream_details.collection_items.clone(), 20u64)
-            need_list_posters(mut s, thumb_sink, s.stream_details.recommendations.results.clone(), 20u64)
-            need_list_posters(mut s, thumb_sink, s.stream_details.similar.results.clone(), 20u64)
+            need_list_posters(mut s, thumb_sink, stream_filter_not_interested(s.stream_data.clone(), s.stream_details.collection_items.clone()), 20u64)
+            need_list_posters(mut s, thumb_sink, stream_filter_not_interested(s.stream_data.clone(), s.stream_details.recommendations.results.clone()), 20u64)
+            need_list_posters(mut s, thumb_sink, stream_filter_not_interested(s.stream_data.clone(), s.stream_details.similar.results.clone()), 20u64)
         }
     }
 }
@@ -975,6 +1006,7 @@ fn begin_stream_browse(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, k
 fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, raw: str) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, SecretSys, ServeSys } {
     stop_stream_player(mut s)
     s.stream_ctx_open = false
+    s.ai_sug_ctx_open = false
     let q = raw.trim().clone()
     if q.is_empty() {
         set_notice(mut s, "Type a movie, TV show or anime to search.", 0u64)
@@ -1874,12 +1906,14 @@ fn handle_msg(
             }
             // Discover hero carousel auto-advances every 6 seconds while visible.
             if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_HOME
-                && !s.player_active && !s.stream_ctx_open && s.stream_trending_movies.len() > 1u64 {
-                let hero_n = stream_hero_count(s.stream_trending_movies.len())
-                if s.stream_hero_next_tick == 0u64 { s.stream_hero_next_tick = s.ticks + 60u64 }
-                if s.ticks >= s.stream_hero_next_tick {
-                    s.stream_hero_idx = (s.stream_hero_idx + 1u64) % hero_n
-                    s.stream_hero_next_tick = s.ticks + 60u64
+                && !s.player_active && !s.stream_ctx_open && !s.ai_sug_ctx_open {
+                let hero_n = stream_visible_hero_count(s.clone())
+                if hero_n > 1u64 {
+                    if s.stream_hero_next_tick == 0u64 { s.stream_hero_next_tick = s.ticks + 60u64 }
+                    if s.ticks >= s.stream_hero_next_tick {
+                        s.stream_hero_idx = (s.stream_hero_idx + 1u64) % hero_n
+                        s.stream_hero_next_tick = s.ticks + 60u64
+                    }
                 }
             }
             if s.stream_view == STREAM_VIEW_PLAYER && s.player_active && s.player_embedded {
@@ -2003,6 +2037,7 @@ fn handle_msg(
         Msg.PickNav(nav) => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
             s.palette_open = false
             if nav <= CAT_ANIME {
                 s.cat = nav
@@ -2309,6 +2344,7 @@ fn handle_msg(
         Msg.SetWorkspace(w) => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
             s.local_ctx_open = false
             s.palette_open = false
             reset_stream_images(mut s)
@@ -2332,6 +2368,7 @@ fn handle_msg(
         Msg.PickStreamView(view) => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
             s.local_ctx_open = false
             s.palette_open = false
             s.workspace = 1u64
@@ -2360,6 +2397,7 @@ fn handle_msg(
         }
         Msg.StreamRefreshHome => {
             s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
             if !s.stream_data.api_key.is_empty() {
                 let _ = AppSys.clear_tmdb_cache()
                 s.workspace = 1u64
@@ -2394,6 +2432,7 @@ fn handle_msg(
         Msg.StreamOpenDetails(media) => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
             s.workspace = 1u64
             s.screen = CAT_STREAM
             if s.stream_view != STREAM_VIEW_DETAILS { s.stream_return_view = s.stream_view }
@@ -2405,6 +2444,7 @@ fn handle_msg(
         Msg.StreamBack => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
             s.stream_view = s.stream_return_view
             s.stream_details_ok = false
             s.stream_details_loading = false
@@ -2732,27 +2772,28 @@ fn handle_msg(
             }
         }
         Msg.StreamHeroPrev => {
-            let n = stream_hero_count(s.stream_trending_movies.len())
+            let n = stream_visible_hero_count(s.clone())
             if n > 0u64 {
                 s.stream_hero_idx = if s.stream_hero_idx == 0u64 { n - 1u64 } else { s.stream_hero_idx - 1u64 }
                 s.stream_hero_next_tick = s.ticks + 60u64
             }
         }
         Msg.StreamHeroNext => {
-            let n = stream_hero_count(s.stream_trending_movies.len())
+            let n = stream_visible_hero_count(s.clone())
             if n > 0u64 {
                 s.stream_hero_idx = (s.stream_hero_idx + 1u64) % n
                 s.stream_hero_next_tick = s.ticks + 60u64
             }
         }
         Msg.StreamHeroGo(idx) => {
-            let n = stream_hero_count(s.stream_trending_movies.len())
+            let n = stream_visible_hero_count(s.clone())
             if n > 0u64 {
                 s.stream_hero_idx = idx % n
                 s.stream_hero_next_tick = s.ticks + 60u64
             }
         }
         Msg.StreamCardMenu { media, x, y } => {
+            s.ai_sug_ctx_open = false
             s.stream_ctx_open = true
             s.stream_ctx_media = media
             s.stream_ctx_x = x
@@ -2816,6 +2857,79 @@ fn handle_msg(
                 s.stream_qr_title = media_title(media.clone())
                 s.stream_qr_modal = true
                 set_notice(mut s, "Scan the QR code with your phone camera to open the embedded player.", 2u64)
+            }
+        }
+        Msg.StreamNotInterested(media) => {
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            if media_is_tv(media.clone()) { return }
+            let mark = media.clone()
+            if mark.media_type.is_empty() { mark.media_type = "movie".clone() }
+            if mark.media_type != "movie" { return }
+            if mark.id == 0u64 { return }
+            if mark.title.is_empty() && mark.name.is_empty()
+                && mark.id == s.stream_selected.id && s.stream_details_ok {
+                mark = stream_media_from_details(s.stream_details.clone())
+            }
+            let title = media_title(mark.clone())
+            let entry = stream_not_interested_from_media(mark.clone(), s.now_secs)
+            let added = stream_not_interested_add(mut s.stream_data, entry)
+            let _ = save_stream_data(s.stream_data.clone())
+            if added {
+                stream_clear_blocked_local_picks(mut s)
+                stream_clamp_hero(mut s)
+                set_notice(mut s, "Not interested: ${truncate(title, 44u64)} - hidden from recommendations and AI picks.", 0u64)
+            } else {
+                set_notice(mut s, "Already marked Not interested: ${truncate(title, 44u64)}", 0u64)
+            }
+        }
+        Msg.StreamNotInterestedSuggestion { title, year } => {
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            let clean = title.trim().clone()
+            if clean.is_empty() { return }
+            let entry = stream_not_interested_from_suggestion(clean.clone(), year, s.now_secs)
+            let added = stream_not_interested_add(mut s.stream_data, entry)
+            let _ = save_stream_data(s.stream_data.clone())
+            let label = if year > 0u64 { "${clean} (${year})" } else { clean.clone() }
+            if added {
+                stream_clear_blocked_local_picks(mut s)
+                stream_clamp_hero(mut s)
+                set_notice(mut s, "Not interested: ${truncate(label, 44u64)} - hidden from recommendations and AI picks.", 0u64)
+            } else {
+                set_notice(mut s, "Already marked Not interested: ${truncate(label, 44u64)}", 0u64)
+            }
+        }
+        Msg.StreamNotInterestedRestore(idx) => {
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            if idx < s.stream_data.not_interested_movies.len() {
+                let entry = s.stream_data.not_interested_movies[idx].clone()
+                let label = if !entry.title.is_empty() {
+                    if entry.year > 0u64 { "${entry.title} (${entry.year})" } else { entry.title.clone() }
+                } else if entry.id > 0u64 {
+                    "Movie #${entry.id}".clone()
+                } else {
+                    "Untitled movie".clone()
+                }
+                if stream_not_interested_remove_at(mut s.stream_data, idx) {
+                    let _ = save_stream_data(s.stream_data.clone())
+                    stream_clamp_hero(mut s)
+                    set_notice(mut s, "Interested again: ${truncate(label, 48u64)} - recommendations restored.", 1u64)
+                }
+            }
+        }
+        Msg.StreamNotInterestedClear => {
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            let count = s.stream_data.not_interested_movies.len()
+            if count > 0u64 {
+                let _ = stream_not_interested_clear(mut s.stream_data)
+                let _ = save_stream_data(s.stream_data.clone())
+                stream_clamp_hero(mut s)
+                set_notice(mut s, "Restored ${count} movie(s) from Not interested.", 1u64)
+            } else {
+                set_notice(mut s, "No movies are marked Not interested.", 0u64)
             }
         }
         Msg.StreamCloseQr => {
@@ -3254,6 +3368,7 @@ fn handle_msg(
             s.ai_overlay_open = true
             s.palette_open = false
             s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
             s.local_ctx_open = false
             s.ai_models_open = false
         }
@@ -3271,6 +3386,7 @@ fn handle_msg(
             s.ai_overlay_open = false
             s.palette_open = false
             s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
             s.local_ctx_open = false
             s.ai_models_open = false
             s.settings_filter = "".clone()
@@ -3283,6 +3399,7 @@ fn handle_msg(
             if query.is_empty() { return }
             stop_stream_player(mut s)
             s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
             s.palette_open = false
             s.workspace = 0u64
             s.screen = CAT_ALL
@@ -3393,6 +3510,7 @@ fn handle_msg(
                 let q = if sug.year > 0u64 { "${sug.title} ${sug.year}".clone() } else { sug.title.clone() }
                 stop_stream_player(mut s)
                 s.stream_ctx_open = false
+                s.ai_sug_ctx_open = false
                 s.workspace = 0u64
                 s.screen = CAT_ALL
                 s.cat = CAT_ALL
@@ -3401,6 +3519,16 @@ fn handle_msg(
                 start_search(mut s, net_sink, q.clone())
                 set_notice(mut s, "AI pick search: ${truncate(q, 46u64)}", 2u64)
             }
+        }
+        Msg.AiSuggestionMenu { suggestion, x, y } => {
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_sug = suggestion
+            s.ai_sug_ctx_x = x
+            s.ai_sug_ctx_y = y
+            s.ai_sug_ctx_open = true
+        }
+        Msg.AiSuggestionContextClose => {
+            s.ai_sug_ctx_open = false
         }
         Msg.LocalRefresh => {
             s.palette_open = false
@@ -3494,6 +3622,9 @@ fn handle_msg(
         Msg.PaletteOpen => {
             s.palette_open = true
             s.palette_query = "".clone()
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            s.local_ctx_open = false
         }
         Msg.PaletteClose => {
             s.palette_open = false
@@ -3610,7 +3741,8 @@ fn handle_msg(
             }
         }
         Msg.StatsTonight => {
-            let items = if s.local_loaded { s.local_items.clone() } else { load_local_library() }
+            let raw_items = if s.local_loaded { s.local_items.clone() } else { load_local_library() }
+            let items = stream_filter_not_interested_local(s.stream_data.clone(), raw_items)
             let evs = if s.stats_loaded { s.stats_events.clone() } else { watch_history_load() }
             match stats_tonight_pick(evs, items, s.now_secs / 60u64 + s.ticks, 120u64) {
                 .Some(p) => {
@@ -3662,7 +3794,8 @@ fn handle_msg(
         }
         Msg.LocalTonight => {
             let evs = if s.stats_loaded { s.stats_events.clone() } else { watch_history_load() }
-            match stats_tonight_pick(evs, s.local_items.clone(), s.ticks + s.local_shuffle, 120u64) {
+            let items = stream_filter_not_interested_local(s.stream_data.clone(), s.local_items.clone())
+            match stats_tonight_pick(evs, items, s.ticks + s.local_shuffle, 120u64) {
                 .Some(p) => {
                     s.local_tonight = p.clone()
                     let nm = if !p.item.title.is_empty() { p.item.title.clone() } else { p.item.base_name.clone() }

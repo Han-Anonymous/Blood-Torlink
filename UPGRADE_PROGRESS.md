@@ -436,3 +436,16 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Added test for `AiResolved` JSON roundtrip and AI suggestion dedupe. Verified on an isolated profile with dummy TMDB key + handcrafted cached match and cached poster image: Local Library displayed the Fight Club AI pick card with cached poster art, rating 8.4, year 1999 and Drama/Thriller genres even while TMDB rejected the key.
 - Verification baseline: `blood check`, `blood test` (40/40), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.21**.
+
+---
+
+# v0.12.22 - Not interested for movies
+
+- [x] Added persisted `NotInterestedMovie` entries to `StreamData` (`not_interested_movies` in `stream.json`, old files default to empty). Matching prefers TMDB id when both sides are resolved and falls back to normalized title + compatible year for unresolved AI picks/local movies; TV entries are never matched.
+- [x] Added pure helpers for add/dedupe, restore-by-index, clear, filtering stream media/AI suggestions, matching AI suggestions against both resolved media and raw title/year, and filtering Local Library movie recommendations. Unit test covers id vs title fallback, remake/year mismatches, TV passthrough, local filtering, restore/clear, old JSON default and roundtrip.
+- [x] Added **Not interested / Interested again** to the movie card right-click menu, details page toggle, and a dedicated unresolved AI pick right-click menu (**Not interested** + **Find torrent**). Marking closes menus and shows a notice; details stays open with the restore toggle.
+- [x] Passive discovery now filters movies at render/tick time without deleting caches: Discover hero/list counts, auto-advance and prev/next/go, Discover rows, Browse, details collection/recommendations/similar, AI picks/mood collections, Local Library "Because you watched" rows and Tonight/Stats Tonight picks, and poster scheduling/prefetch. Explicit TMDB search keeps blocked movies visible with a **Not interested** poster badge and restore action; owned Local Library grid, downloads, history, Watch Later and Playlist stay intact.
+- [x] Added My Library **Not interested** section (title/year, per-title **Interested again**, **Restore all**) and Settings > Streaming count + **Restore all** row. AI daily prompt context now includes the Not interested movie list and instructs the model to avoid those titles.
+- [x] Verified on an isolated profile: right-click resolved AI pick menu -> mark -> pick disappears; unresolved AI pick menu -> mark -> pick disappears; entries persisted in `stream.json` as `{id,title,year,media_type,added_at}`; restart filtered cached Fight Club again; My Library listed both entries and restored The Northman while retaining Fight Club.
+- Verification baseline: `blood check`, `blood test` (41/41), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.22**.

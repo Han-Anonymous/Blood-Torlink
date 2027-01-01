@@ -373,7 +373,7 @@ pub fn ai_daily_due() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     ai_now_secs() >= last + 86_400u64
 }
 
-fn ai_library_context() -> str needs { std.sys.Env, std.sys.Fs } {
+fn ai_library_context() -> str needs { std.sys.Env, std.sys.Fs, SecretSys } {
     let lines = ""
     let items = load_local_library()
     let n = if items.len() < 40u64 { items.len() } else { 40u64 }
@@ -393,6 +393,21 @@ fn ai_library_context() -> str needs { std.sys.Env, std.sys.Fs } {
         lines.push("Recently downloaded:\n")
         for i in 0..hn {
             lines.push("- ${ai_clean_field(history[i].name.clone())}\n")
+        }
+    }
+    let sdata = load_stream_data()
+    let avoid = sdata.not_interested_movies.clone()
+    if avoid.len() > 0u64 {
+        lines.push("\nMovies the user marked Not interested (do not suggest these movies):\n")
+        let an = if avoid.len() < 50u64 { avoid.len() } else { 50u64 }
+        for i in 0..an {
+            let ni = avoid[i].clone()
+            if ni.title.is_empty() { continue }
+            if ni.year > 0u64 {
+                lines.push("- ${ai_clean_field(ni.title.clone())} (${ni.year})\n")
+            } else {
+                lines.push("- ${ai_clean_field(ni.title.clone())}\n")
+            }
         }
     }
     lines
@@ -470,7 +485,7 @@ fn ai_extract_json_object(text: str) -> str {
 
 fn ai_task_daily_core(cfg: Config, ctx: str, suggestions_path: str, state_path: str, collections_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, AiSys } {
     if cfg.ai_provider.trim().is_empty() { return .Err("Choose an AI subscription provider first.".clone()) }
-    let prompt = "You are Torlink Desktop's media assistant. Based on this user's local library and download history, suggest 5 movies or TV shows to download or watch next, plus 2-3 mood collections (for example Movie Night, Family, Short Films, Anime) with 3 titles each. Do not call tools and do not modify files. Reply ONLY with a JSON object with keys suggestions (array of objects with title string, year number, mediaType 'movie' or 'tv', reason short string) and collections (array of objects with name string and items array using the same item shape). No markdown fences.\n\nLibrary and history:\n${ctx}"
+    let prompt = "You are Torlink Desktop's media assistant. Based on this user's local library and download history, suggest 5 movies or TV shows to download or watch next, plus 2-3 mood collections (for example Movie Night, Family, Short Films, Anime) with 3 titles each. Do not call tools and do not modify files. Respect the user's preferences: do not suggest any movies listed under 'Movies the user marked Not interested'. Reply ONLY with a JSON object with keys suggestions (array of objects with title string, year number, mediaType 'movie' or 'tv', reason short string) and collections (array of objects with name string and items array using the same item shape). No markdown fences.\n\nLibrary and history:\n${ctx}"
     let reply = ai_bridge_call(cfg.clone(), prompt, 120000i32)?
     let suggestions: Vec<AiSuggestion> = []
     let collections: Vec<AiCollection> = []
@@ -533,7 +548,7 @@ fn ai_task_daily_core(cfg: Config, ctx: str, suggestions_path: str, state_path: 
     .Ok(out)
 }
 
-pub fn ai_task_daily() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AiSys } {
+pub fn ai_task_daily() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, SecretSys, AiSys } {
     let cfg = load_config()
     ai_task_daily_core(cfg, ai_library_context(), ai_suggestions_path(), ai_daily_state_path(), ai_collections_path())
 }
@@ -1216,7 +1231,7 @@ pub fn ai_default_openai_model() -> str needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-pub fn ai_suggestions_result(refresh: bool) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AiSys } {
+pub fn ai_suggestions_result(refresh: bool) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, SecretSys, AiSys } {
     if refresh { return ai_task_daily() }
     let list = ai_load_suggestions()
     let cols = ai_load_collections()
@@ -1258,7 +1273,7 @@ pub fn ai_make_models_req(provider: str, hermes_provider: str) -> AiReq needs { 
     AiReq.Models { provider: provider.clone(), hermes_provider: hermes_provider.clone(), hermes_cache_path: cache }
 }
 
-pub fn ai_make_daily_req() -> AiReq needs { std.sys.Env, std.sys.Fs } {
+pub fn ai_make_daily_req() -> AiReq needs { std.sys.Env, std.sys.Fs, SecretSys } {
     AiReq.Daily { cfg: load_config(), context: ai_library_context(), suggestions_path: ai_suggestions_path(), state_path: ai_daily_state_path(), collections_path: ai_collections_path() }
 }
 

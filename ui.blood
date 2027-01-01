@@ -3056,6 +3056,9 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         if s.local_ctx_open {
             draw_local_overlay(s, mut v)
         }
+        if s.ai_sug_ctx_open {
+            draw_ai_sug_overlay(s, mut v)
+        }
         if s.palette_open {
             draw_palette_overlay(s, mut v)
         }

@@ -3747,7 +3747,146 @@ fn handle_msg(
             s.search_tick = s.ticks
             set_notice(mut s, "Search history cleared.", 0u64)
         }
+        Msg.ScrollWheel { x, y, dy, precise } => {
+            s.pending_wheels.push(WheelScroll { x, y, dy, precise })
+        }
+        Msg.ScrollSet { key, offset } => {
+            s.pending_scroll_sets.push(ScrollSet { key, offset })
+        }
+        Msg.ScrollBarDown { key, pointer_y, track_y, track_h, thumb_h, thumb_rel, most } => {
+            let grab = scroll_drag_grab(pointer_y, track_y, thumb_rel, thumb_h)
+            s.scroll_drag = Option.Some(ScrollDrag {
+                key,
+                origin_y: track_y,
+                track_h,
+                thumb_h,
+                grab,
+                most,
+            })
+            let off = scroll_offset_for_pointer(track_y, track_h, thumb_h, most, grab, pointer_y)
+            s.pending_scroll_sets.push(ScrollSet { key, offset: off })
+        }
+        Msg.ScrollBarMove { pointer_y } => {
+            if s.scroll_drag is .Some(d) {
+                let off = scroll_offset_for_pointer(d.origin_y, d.track_h, d.thumb_h, d.most, d.grab, pointer_y)
+                s.pending_scroll_sets.push(ScrollSet { key: d.key, offset: off })
+            }
+        }
+        Msg.ScrollBarUp => {
+            s.scroll_drag = Option.None
+        }
+        Msg.ScrollFrame => ()
     }
+}
+
+fn run_ui_turn(
+    mut state: AppState,
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    net_sink: std.sync.Sink<NetReq>,
+    eng_sink: std.sync.Sink<EngineReq>,
+    thumb_sink: std.sync.Sink<ThumbReq>,
+    upd_sink: std.sync.Sink<UpdateReq>,
+    stream_sink: std.sync.Sink<StreamReq>,
+    ai_sink: std.sync.Sink<AiReq>,
+    evt_ch: std.sync.Channel<AppEvent>,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, AppSys, ServeSys, SecretSys, AiSys, CliSys } {
+    if r.should_exit() { return false }
+    let clean = false
+    defer { if !clean { r.abort_turn() } }
+
+    let shell_retries: u8 = 0u8
+    let shell_mode: u8 = 1u8
+    let probe_slot: u64 = 0u64
+    let probe_info = ui.WindowInfo {}
+    let pump = ui.app.TurnPump<Msg>.Done
+    loop {
+        if shell_mode != 0u8 {
+            let mode = shell_mode
+            shell_mode = 0u8
+            if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else { r.sh.clear() }
+            r.sh.window_with(ui.app.MAIN, "Torlink - Native Torrent Finder", ui.app.WindowSpec {
+                kind: .Standard {
+                    initial_size: ui.Size { w: 1080.0, h: 600.0 },
+                    initial_origin: .Some(ui.app.Point { x: 40.0, y: 24.0 }),
+                },
+            })
+            r.sh.every("tick", std.time.millis(100i64), .Tick)
+            if state.scroll_animating {
+                r.sh.every("scrollclock", std.time.millis(10i64), .ScrollFrame)
+            }
+            if mode == 1u8 {
+                r.reconcile_windows()
+                pump = r.begin_pre_shell()
+            } else if mode == 3u8 {
+                pump = r.finish_shell_change(probe_slot, probe_info)
+            }
+        }
+        match move pump {
+            .Done => {
+                if r.is_post_route() { break }
+                if r.should_exit() { clean = true; return false }
+                if r.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        shell_mode = 1u8
+                        pump = .Done
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    let sp = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if r.check_quit_after_step() { clean = true; return false }
+                if r.open_count() == 0u64 { r.sample_clock() }
+                let qp = r.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                r.reconcile_wakes()
+                r.begin_post_route()
+                pump = r.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    scroll_apply_wheels(mut state, mut lw.session.scene)
+                    scroll_apply_sets(mut state, mut lw.session.scene)
+                    let busy = ui.engine.Ephemera.scroll_busy(lw.session.scene.eph, lw.session.scene.now_ns)
+                    state.scroll_bars = scroll_collect_bars(lw.session.scene)
+                    let any_active = false
+                    for i in 0..state.scroll_bars.len() {
+                        if state.scroll_bars[i].active {
+                            any_active = true
+                            break
+                        }
+                    }
+                    state.scroll_animating = busy || any_active
+                    draw_app(state, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+            }
+            .On { slot, msg } => {
+                let sink = r.begin_on_any(slot)
+                handle_msg(mut state, move msg, mut sink, net_sink, eng_sink, thumb_sink, upd_sink, stream_sink, ai_sink, evt_ch)
+                pump = r.end_on_any(slot, move sink)
+            }
+            .ShellChange { slot, info } => {
+                probe_slot = slot
+                probe_info = info
+                shell_mode = 3u8
+                pump = .Done
+            }
+        }
+    }
+    clean = true
+    !r.should_exit()
 }
 
 pub fn main() -> u8 {
@@ -3922,22 +4061,7 @@ pub fn main() -> u8 {
             defer r.close()
             let alive = true
             while alive {
-                alive = r.next(
-                    mut state,
-                    |_s, mut sh| {
-                        sh.window_with(ui.app.MAIN, "Torlink - Native Torrent Finder", ui.app.WindowSpec {
-                            kind: .Standard {
-                                initial_size: ui.Size { w: 1080.0, h: 600.0 },
-                                initial_origin: .Some(ui.app.Point { x: 40.0, y: 24.0 }),
-                            },
-                        })
-                        sh.every("tick", std.time.millis(100i64), .Tick)
-                    },
-                    |_wid, s, mut v| { draw_app(s, mut v) },
-                    |mut s, move msg, mut cmds| {
-                        handle_msg(mut s, move msg, mut cmds, net_sink, eng_sink, thumb_sink, upd_sink, str_sink, ai_sink, evt_ch)
-                    },
-                )
+                alive = run_ui_turn(mut state, mut r, net_sink, eng_sink, thumb_sink, upd_sink, str_sink, ai_sink, evt_ch)
                 flush_thumb_work(mut state, mut r)
             }
             if state.player_active {

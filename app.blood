@@ -198,6 +198,12 @@ pub enum Msg {
     MarlinTokenClear,
     SearchHistoryRefresh,
     SearchHistoryClear,
+    ScrollWheel { x: f32, y: f32, dy: f32, precise: bool },
+    ScrollSet { key: u64, offset: f32 },
+    ScrollBarDown { key: u64, pointer_y: f32, track_y: f32, track_h: f32, thumb_h: f32, thumb_rel: f32, most: f32 },
+    ScrollBarMove { pointer_y: f32 },
+    ScrollBarUp,
+    ScrollFrame,
 }
 
 pub struct ThumbEntry {
@@ -479,6 +485,11 @@ pub struct AppState {
     pub search_tick: u64 = 0u64,
     pub marlin_token_input: str = "",
     pub marlin_token_loaded: bool = false,
+    pub pending_wheels: Vec<WheelScroll> = [],
+    pub pending_scroll_sets: Vec<ScrollSet> = [],
+    pub scroll_bars: Vec<AppScrollBar> = [],
+    pub scroll_animating: bool = false,
+    pub scroll_drag: Option<ScrollDrag> = Option.None,
 }
 
 pub fn find_stream_img_index(s: AppState, key: str) -> Option<u64> {

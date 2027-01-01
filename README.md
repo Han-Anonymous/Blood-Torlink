@@ -33,6 +33,7 @@ The executable is linked as a Windows GUI-subsystem app (`/SUBSYSTEM:WINDOWS`) a
 - **Movie & show artwork:** result rows, the detail pane, active downloads, recently downloaded rows and seeding cards display poster thumbnails when available. YTS cover art is used directly from the indexer; other movie and TV results resolve posters through Wikipedia and TVmaze in a dedicated background worker, decoded and resized off the UI thread with the pure-Blood `image` package. Source-coloured icon tiles remain as automatic fallbacks.
 - Animated `pkg/ui` interactions: spring-hover/press button and card styling (`Style.animate`), fade-in screen transitions (`fade_enter`), animated hero carousel crossfades with spring-sized dots, fading hover preview cards, animated search spinners in the header, footer and loading state, and a softly pulsing live-engine indicator.
 - Consistent dark violet theme: selected-row accent bars, tinted source tiles per indexer, capsule status badges, HUD-style source status chips and icon-led settings cards.
+- **Smooth scrolling + vertical scrollbars:** mouse-wheel and precision-trackpad scrolling glides on a fast critically-damped spring with 1.65x wheel gain instead of jumping linearly, and every overflowing page/panel/overlay gets a visible vertical scrollbar (track + draggable/clickable thumb) that hides when content fits and dims behind modal overlays.
 
 **Search**
 - One query checks eight built-in sources at once: FitGirl, YTS, EZTV, Nyaa, SubsPlease, The Pirate Bay (Movies + TV) and BitTorrented.
@@ -218,7 +219,8 @@ Apps on the previous release (v0.2.1+) download the new exe in the background an
 | File | Role |
 | --- | --- |
 | `main.blood` | Entry point, worker threads, runner loop, message handling, settings/clipboard/folder actions |
-| `ui.blood` | All `pkg/ui` drawing: sidebar, search/results/detail, downloads, seeding, settings with grouped sidebar navigation and focused panels, footer |
+| `ui.blood` | All `pkg/ui` drawing: sidebar, search/results/detail, downloads, seeding, settings with grouped sidebar navigation and focused panels, footer, scrollbar overlay |
+| `scroll.blood` | Smooth wheel/trackpad scroll spring, scrollbar geometry/drag mapping, overlay collection and scrollbar state tests |
 | `app.blood` | App state, event application, net worker (concurrent source fetches), local config helpers |
 | `engine.blood` | aria2 process supervision, JSON-RPC client, transfer polling, seed/download actions |
 | `sources.blood` | HTTP fetching, JSON/RSS parsing and per-source logic for all built-in indexers + custom feeds |

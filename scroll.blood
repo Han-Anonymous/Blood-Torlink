@@ -1,0 +1,266 @@
+/// Smooth mouse-wheel scrolling and vertical scrollbar geometry for the
+/// native UI. Wheel events are captured at the app root and applied to the
+/// scroll container under the pointer with a fast critically-damped spring;
+/// scrollbar geometry is derived from the committed scene each frame.
+namespace torlink
+
+const SCROLLBAR_W: f32 = 6.0
+const SCROLLBAR_HIT_W: f32 = 12.0
+const SCROLLBAR_VISUAL_INSET: f32 = 3.0
+const SCROLLBAR_RIGHT_MARGIN: f32 = 12.0
+const SCROLLBAR_PAD_V: f32 = 4.0
+const SCROLLBAR_MIN_THUMB: f32 = 28.0
+const SCROLL_SPRING_DURATION: f32 = 0.22
+const SCROLL_WHEEL_GAIN: f32 = 1.65
+const SCROLL_TRACKPAD_GAIN: f32 = 1.05
+
+@derive(Copy)
+pub struct WheelScroll {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub dy: f32 = 0.0,
+    pub precise: bool = false,
+}
+
+@derive(Copy)
+pub struct ScrollSet {
+    pub key: u64 = 0u64,
+    pub offset: f32 = 0.0,
+}
+
+@derive(Copy)
+pub struct ScrollDrag {
+    pub key: u64 = 0u64,
+    pub origin_y: f32 = 0.0,
+    pub track_h: f32 = 0.0,
+    pub thumb_h: f32 = 0.0,
+    pub grab: f32 = 0.0,
+    pub most: f32 = 0.0,
+}
+
+@derive(Copy)
+pub struct AppScrollBar {
+    pub id: u64 = 0u64,
+    pub hit_x: f32 = 0.0,
+    pub track_x: f32 = 0.0,
+    pub track_y: f32 = 0.0,
+    pub track_w: f32 = 0.0,
+    pub track_h: f32 = 0.0,
+    pub thumb_y: f32 = 0.0,
+    pub thumb_h: f32 = 0.0,
+    pub offset: f32 = 0.0,
+    pub target: f32 = 0.0,
+    pub most: f32 = 0.0,
+    pub height: f32 = 0.0,
+    pub active: bool = false,
+}
+
+fn scroll_clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Scale raw wheel points: discrete mouse notches travel faster than before,
+/// while precision-trackpad deltas stay close to 1:1.
+pub fn scroll_wheel_delta(dy: f32, precise: bool) -> f32 {
+    if !std.f32.is_finite(dy) { return 0.0 }
+    if precise { return dy * SCROLL_TRACKPAD_GAIN }
+    dy * SCROLL_WHEEL_GAIN
+}
+
+/// Critically-damped spring used to glide wheel targets. Faster and tighter
+/// than the default pan spring, with no overshoot.
+pub fn scroll_wheel_spring() -> motion.Spring {
+    motion.Spring { duration: SCROLL_SPRING_DURATION, bounce: 0.0 }
+}
+
+/// Compute vertical scrollbar geometry for one scroll container inside the
+/// window viewport. Returns `.None` when the container cannot scroll or the
+/// visible area is too small.
+pub fn scroll_bar_geom(id: u64, rect: ui.Rect, height: f32, most: f32, shown: f32, target: f32, vp: ui.Size) -> Option<AppScrollBar> {
+    if !std.f32.is_finite(rect.x) || !std.f32.is_finite(rect.y) || !std.f32.is_finite(rect.w) || !std.f32.is_finite(rect.h) { return Option<AppScrollBar>.None }
+    if !std.f32.is_finite(height) || !std.f32.is_finite(most) || !std.f32.is_finite(shown) || !std.f32.is_finite(target) { return Option<AppScrollBar>.None }
+    if !std.f32.is_finite(vp.w) || !std.f32.is_finite(vp.h) { return Option<AppScrollBar>.None }
+    if !(most > 0.5) || !(height > 8.0) || !(rect.w > 4.0) || !(rect.h > 8.0) { return Option<AppScrollBar>.None }
+    if rect.y + rect.h <= 0.0 || rect.y >= vp.h || rect.x + rect.w <= 0.0 || rect.x >= vp.w { return Option<AppScrollBar>.None }
+    let top = if rect.y < 0.0 { 0.0 } else { rect.y }
+    let bot = if rect.y + rect.h > vp.h { vp.h } else { rect.y + rect.h }
+    let track_h = bot - top - 2.0 * SCROLLBAR_PAD_V
+    if !(track_h >= 20.0) { return Option<AppScrollBar>.None }
+    let right = if rect.x + rect.w > vp.w { vp.w } else { rect.x + rect.w }
+    let hit_x = right - SCROLLBAR_RIGHT_MARGIN
+    let track_x = hit_x + (SCROLLBAR_HIT_W - SCROLLBAR_W) * 0.5
+    if hit_x < 0.0 || track_x < 0.0 { return Option<AppScrollBar>.None }
+    let off = scroll_clampf(shown, 0.0, most)
+    let content_total = height + most
+    let ratio = if content_total > 0.0 { height / content_total } else { 1.0 }
+    let min_thumb = if track_h < SCROLLBAR_MIN_THUMB { track_h } else { SCROLLBAR_MIN_THUMB }
+    let thumb_h = scroll_clampf(track_h * ratio, min_thumb, track_h)
+    let max_off = track_h - thumb_h
+    let frac = scroll_clampf(off / most, 0.0, 1.0)
+    let thumb_y = top + SCROLLBAR_PAD_V + frac * max_off
+    let active = std.f32.abs(shown - target) > 0.2
+    .Some(AppScrollBar {
+        id,
+        hit_x,
+        track_x,
+        track_y: top + SCROLLBAR_PAD_V,
+        track_w: SCROLLBAR_W,
+        track_h,
+        thumb_y,
+        thumb_h,
+        offset: off,
+        target,
+        most,
+        height,
+        active,
+    })
+}
+
+/// Grab offset inside the thumb for a track press. Clicking the track outside
+/// the thumb grabs its center, jumping the thumb to the pointer.
+pub fn scroll_drag_grab(pointer_y: f32, origin_y: f32, thumb_rel: f32, thumb_h: f32) -> f32 {
+    if !std.f32.is_finite(pointer_y) || !std.f32.is_finite(origin_y) || !std.f32.is_finite(thumb_rel) || !std.f32.is_finite(thumb_h) {
+        return 0.0
+    }
+    let y = pointer_y - origin_y
+    if thumb_h > 0.0 && y >= thumb_rel && y <= thumb_rel + thumb_h {
+        scroll_clampf(y - thumb_rel, 0.0, thumb_h)
+    } else if thumb_h > 0.0 {
+        thumb_h * 0.5
+    } else {
+        0.0
+    }
+}
+
+/// Map a window-space pointer position to a scroll offset while dragging the
+/// scrollbar thumb within its track.
+pub fn scroll_offset_for_pointer(origin_y: f32, track_h: f32, thumb_h: f32, most: f32, grab: f32, pointer_y: f32) -> f32 {
+    if !std.f32.is_finite(origin_y) || !std.f32.is_finite(track_h) || !std.f32.is_finite(thumb_h) || !std.f32.is_finite(most) || !std.f32.is_finite(grab) || !std.f32.is_finite(pointer_y) {
+        return 0.0
+    }
+    let max_off = track_h - thumb_h
+    if !(max_off > 0.0) || !(most > 0.0) { return 0.0 }
+    let thumb_top = scroll_clampf(pointer_y - grab, origin_y, origin_y + max_off)
+    let frac = scroll_clampf((thumb_top - origin_y) / max_off, 0.0, 1.0)
+    scroll_clampf(frac * most, 0.0, most)
+}
+
+/// Drains pending root wheel events and animates the scroll container under
+/// each pointer position with a fast, critically-damped spring.
+pub fn scroll_apply_wheels(mut state: AppState, mut scene: ui.Scene<Msg>) {
+    if state.pending_wheels.len() == 0u64 { return }
+    let reqs = std.mem.replace<Vec<WheelScroll>>(mut state.pending_wheels, [])
+    let now = scene.now_ns
+    let spring = scroll_wheel_spring()
+    for req in reqs {
+        if !std.f32.is_finite(req.x) || !std.f32.is_finite(req.y) { continue }
+        let delta = scroll_wheel_delta(req.dy, req.precise)
+        if delta == 0.0 { continue }
+        let range = match ui.Scene.scroll_range(scene, req.x, req.y) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        if !(range.most > 0.0) || !(range.height > 0.0) { continue }
+        let id = ui.Id { bits: range.key }
+        let shown = ui.engine.Ephemera.scroll_at(scene.eph, id, now).x
+        let target = ui.engine.Ephemera.scroll_of(scene.eph, id)
+        let want = scroll_clampf(target + delta, 0.0, range.most)
+        let step = want - shown
+        if std.f32.abs(step) > 0.001 {
+            let _ = ui.engine.Ephemera.pan(mut scene.eph, id, step, range.most, range.height, now, Option<motion.Spring>.Some(spring))
+        }
+    }
+}
+
+/// Applies absolute scrollbar-drag offsets immediately so the thumb stays
+/// locked to the pointer.
+pub fn scroll_apply_sets(mut state: AppState, mut scene: ui.Scene<Msg>) {
+    if state.pending_scroll_sets.len() == 0u64 { return }
+    let reqs = std.mem.replace<Vec<ScrollSet>>(mut state.pending_scroll_sets, [])
+    let now = scene.now_ns
+    for req in reqs {
+        if req.key == 0u64 || !std.f32.is_finite(req.offset) { continue }
+        let id = ui.Id { bits: req.key }
+        let range = match ui.Scene.scroll_range_of(scene, id) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        if !(range.most > 0.0) || !(range.height > 0.0) { continue }
+        let shown = ui.engine.Ephemera.scroll_at(scene.eph, id, now).x
+        let want = scroll_clampf(req.offset, 0.0, range.most)
+        let step = want - shown
+        if std.f32.abs(step) > 0.001 {
+            let _ = ui.engine.Ephemera.pan(mut scene.eph, id, step, range.most, range.height, now, Option<motion.Spring>.None)
+        }
+    }
+}
+
+/// Collect visible, overflowing vertical scroll containers from the committed
+/// scene as scrollbar overlay descriptors.
+pub fn scroll_collect_bars(scene: ui.Scene<Msg>) -> Vec<AppScrollBar> {
+    let out: Vec<AppScrollBar> = []
+    let vp = ui.Scene.vp(scene)
+    let now = scene.now_ns
+    for range in scene.routing.displayed.scrolls {
+        if !(range.most > 0.5) || !(range.height > 8.0) { continue }
+        let id = ui.Id { bits: range.key }
+        if scene.routing.displayed.is_occluded(id) { continue }
+        let live = ui.Scene.scroll_range_of(scene, id) is .Some(_)
+        if !live { continue }
+        let rect = match ui.Scene.rect_of(scene, id) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        // Hide bars for scroll containers covered by a modal backdrop or
+        // another topmost scroll: sample the visible center through the same
+        // pointer route table that wheel scrolling uses.
+        let vis_top = if rect.y < 0.0 { 0.0 } else { rect.y }
+        let vis_bot = if rect.y + rect.h > vp.h { vp.h } else { rect.y + rect.h }
+        let probe_x = scroll_clampf(rect.x + rect.w * 0.5, 1.0, if vp.w > 1.0 { vp.w - 1.0 } else { 0.0 })
+        let probe_y = scroll_clampf((vis_top + vis_bot) * 0.5, 1.0, if vp.h > 1.0 { vp.h - 1.0 } else { 0.0 })
+        let top_key = match ui.Scene.scroll_range(scene, probe_x, probe_y) {
+            .Some(r) => r.key,
+            .None => 0u64,
+        }
+        if top_key != range.key { continue }
+        let target = ui.engine.Ephemera.scroll_of(scene.eph, id)
+        let shown = ui.engine.Ephemera.scroll_at(scene.eph, id, now).x
+        match scroll_bar_geom(range.key, rect, range.height, range.most, shown, target, vp) {
+            .Some(bar) => out.push(bar),
+            .None => (),
+        }
+    }
+    out
+}
+
+test "smooth scroll wheel scaling and scrollbar geometry" {
+    assert std.f32.abs(scroll_wheel_delta(24.0, false) - 24.0 * 1.65) < 0.001
+    assert std.f32.abs(scroll_wheel_delta(10.0, true) - 10.0 * 1.05) < 0.001
+    assert scroll_wheel_delta(0.0, false) == 0.0
+    assert scroll_wheel_delta(1.0e30, true) > 0.0
+    let vp = ui.Size { w: 800.0, h: 600.0 }
+    let rect = ui.Rect { x: 100.0, y: 50.0, w: 300.0, h: 400.0 }
+    let top = scroll_bar_geom(1u64, rect, 400.0, 400.0, 0.0, 0.0, vp)
+    assert top is .Some(_)
+    let bar = match top { .Some(v) => v, .None => AppScrollBar {} }
+    assert bar.track_h == 392.0
+    assert bar.thumb_h == 196.0
+    assert bar.thumb_y == 54.0
+    assert bar.hit_x == 388.0
+    assert bar.track_x == 391.0
+    let bottom = match scroll_bar_geom(1u64, rect, 400.0, 400.0, 400.0, 400.0, vp) { .Some(v) => v, .None => AppScrollBar {} }
+    assert bottom.thumb_y > bar.thumb_y
+    assert scroll_bar_geom(1u64, rect, 400.0, 0.0, 0.0, 0.0, vp) is .None
+}
+
+test "scrollbar drag maps pointer positions onto offsets" {
+    assert scroll_drag_grab(64.0, 54.0, 5.0, 40.0) == 5.0
+    assert scroll_drag_grab(200.0, 54.0, 5.0, 40.0) == 20.0
+    let geometry = scroll_drag_grab(64.0, 54.0, 5.0, 40.0)
+    assert std.f32.abs(geometry - 5.0) < 0.001
+    assert std.f32.abs(scroll_offset_for_pointer(54.0, 196.0, 98.0, 400.0, geometry, 108.0) - 200.0) < 0.01
+    assert scroll_offset_for_pointer(54.0, 196.0, 98.0, 400.0, 49.0, 54.0) == 0.0
+    assert scroll_offset_for_pointer(54.0, 196.0, 98.0, 400.0, 49.0, 300.0) == 400.0
+    assert scroll_offset_for_pointer(54.0, 10.0, 10.0, 400.0, 5.0, 100.0) == 0.0
+}

@@ -390,3 +390,16 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Updated README Settings section and source map; version bumped to 0.12.17 (server API remains 7).
 - Verification baseline: `blood check`, `blood test` (37/37), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.17**.
+
+---
+
+# v0.12.18 - Smooth scrolling + vertical scrollbars
+
+- [x] Global root wheel interception (`View.on_input_masked(.Wheel)`) sends `Msg.ScrollWheel` instead of pkg/ui's instant linear `scroll_by`; `scroll.blood` applies deltas to the scroll container under the pointer with a fast critically-damped `motion.Spring` (0.22s, no bounce) and 1.65x discrete wheel / 1.05x precision-trackpad scaling.
+- [x] Added a vertical scrollbar overlay for every overflowing scroll container (Search results, Downloads, Seeding, Stream pages, Stats, Settings rail and content, AI/palette overlays): 6 px lavender thumb + subtle track at the container's right edge, active/hover brightening, minimum thumb length, hides automatically when content fits.
+- [x] Scrollbar thumbs are interactive: click the track to jump, drag the thumb for 1:1 pointer-locked scrolling; raw pointer capture is attached to the track hitbox and wired through `Msg.ScrollBarDown/Move/Up`.
+- [x] Scrollbar geometry is derived each frame from committed scene scroll ranges/rects (`scroll_collect_bars`), skipping bars occluded by modal overlays or covered by another topmost scroll; a conditional 10 ms `scrollclock` shell timer redraws the bars only while a scroll spring is settling, so idle CPU stays idle.
+- [x] Added unit tests for wheel delta scaling, scrollbar geometry/clamping, and drag-to-offset mapping; verified visually on an isolated profile with Settings rail/content scrolling, palette overlay occlusion and content scrollbar dragging.
+- [x] Updated README and source map; version bumped to 0.12.18 (server API remains 7).
+- Verification baseline: `blood check`, `blood test` (39/39), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.18**.

@@ -2918,6 +2918,108 @@ fn draw_footer(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_scrollbars(s: AppState, mut v: ui.View<Msg>) {
+    if s.scroll_bars.len() == 0u64 { return }
+    let drag_key: u64 = match s.scroll_drag {
+        .Some(d) => d.key,
+        .None => 0u64,
+    }
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("scrollbar_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        for i in 0..s.scroll_bars.len() {
+            let sb = s.scroll_bars[i]
+            if !(sb.track_h > 0.0) || !(sb.thumb_h > 0.0) { continue }
+            let dragging = drag_key != 0u64 && drag_key == sb.id
+            let active = sb.active || dragging
+            let track_a: f32 = if active { 0.11 } else { 0.065 }
+            let thumb_a: f32 = if active { 0.84 } else { 0.58 }
+            let hover_a: f32 = if active { 0.90 } else { 0.74 }
+            let track_st = v.style(ui.Style { bg: .Some(c_text().scale_alpha(track_a)), radius: 3.0 })
+            let thumb_st = v.style(ui.Style {
+                bg: .Some(c_accent2().scale_alpha(thumb_a)),
+                hover_bg: .Some(c_accent2().scale_alpha(hover_a)),
+                inherit_hover: true,
+                radius: 3.0,
+            })
+            let rel_y = if sb.thumb_y > sb.track_y { sb.thumb_y - sb.track_y } else { 0.0 }
+            let vis_left = if sb.track_x > sb.hit_x { sb.track_x - sb.hit_x } else { 0.0 }
+            let hit_w = sb.track_w + 2.0 * vis_left
+            let bkey = sb.id
+            let btrack_y = sb.track_y
+            let btrack_h = sb.track_h
+            let bthumb_h = sb.thumb_h
+            let bthumb_rel = rel_y
+            let bmost = sb.most
+            let bdragging = dragging
+            v.col("sb_col_${sb.id}", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.spacer("top", .Fill, .Fixed { pt: sb.track_y })
+                v.row("row", ui.Box { w: .Fill, h: .Fixed { pt: sb.track_h } }) { mut v =>
+                    v.spacer("left", .Fixed { pt: sb.hit_x }, .Fill)
+                    v.stack("sb_hit_${sb.id}", ui.Box { w: .Fixed { pt: hit_w }, h: .Fill }) { mut v =>
+                        v.row("track_row", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            if vis_left > 0.0 {
+                                v.spacer("l", .Fixed { pt: vis_left }, .Fill)
+                            }
+                            v.rect("bg", ui.Box { w: .Fixed { pt: sb.track_w }, h: .Fill, style: track_st })
+                        }
+                        v.col("thumb_layer", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            if rel_y > 0.0 {
+                                v.spacer("t", .Fill, .Fixed { pt: rel_y })
+                            }
+                            v.row("thumb_row", ui.Box { w: .Fill, h: .Fixed { pt: sb.thumb_h } }) { mut v =>
+                                if vis_left > 0.0 {
+                                    v.spacer("l", .Fixed { pt: vis_left }, .Fill)
+                                }
+                                v.rect("thumb", ui.Box { w: .Fixed { pt: sb.track_w }, h: .Fill, style: thumb_st })
+                            }
+                        }
+                    }
+                    // Raw input attaches to the just-closed track hitbox so the
+                    // thumb can be dragged and the track clicked to jump.
+                    v.on_input_masked(
+                        ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel),
+                        |move ev| -> ui.Reply<Msg> {
+                            match ev.kind {
+                                .Down { button: ui.Button.Left, .. } => .Send(Msg.ScrollBarDown {
+                                    key: bkey,
+                                    pointer_y: ev.rect.y + ev.y,
+                                    track_y: btrack_y,
+                                    track_h: btrack_h,
+                                    thumb_h: bthumb_h,
+                                    thumb_rel: bthumb_rel,
+                                    most: bmost,
+                                }),
+                                .Move => {
+                                    if bdragging && std.f32.is_finite(ev.y) {
+                                        .Send(Msg.ScrollBarMove { pointer_y: ev.rect.y + ev.y })
+                                    } else {
+                                        .Pass
+                                    }
+                                },
+                                .Up { .. } => {
+                                    if bdragging {
+                                        .Send(Msg.ScrollBarUp)
+                                    } else {
+                                        .Pass
+                                    }
+                                },
+                                .Cancel => {
+                                    if bdragging {
+                                        .Send(Msg.ScrollBarUp)
+                                    } else {
+                                        .Pass
+                                    }
+                                },
+                                _ => .Pass,
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(c_bg()) })
     v.stack("app_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -2960,6 +3062,24 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         if s.ai_overlay_open {
             draw_ai_overlay(s, mut v)
         }
+        draw_scrollbars(s, mut v)
         v.on_key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, Msg.PaletteOpen)
     }
+    // Root wheel interception attaches after app_root closes: intercept mouse
+    // wheel / precision-trackpad input globally so scrolling glides on the
+    // smooth spring in scroll.blood instead of jumping linearly.
+    v.on_input_masked(ui.InputMask.of(.Wheel), |move e| -> ui.Reply<Msg> {
+        let ex = e.rect.x + e.x
+        let ey = e.rect.y + e.y
+        match e.kind {
+            .Wheel { dy, precise, .. } => {
+                if dy == 0.0 || !std.f32.is_finite(dy) {
+                    .Pass
+                } else {
+                    .Send(Msg.ScrollWheel { x: ex, y: ey, dy, precise })
+                }
+            }
+            _ => .Pass,
+        }
+    })
 }

@@ -46,7 +46,7 @@
 #define LIB_COLLECTIONS_ID "10000000000000000000000000000003"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
-#define TSERVER_API_VERSION 5
+#define TSERVER_API_VERSION 6
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -3703,8 +3703,32 @@ static int collect_items_locked(const ItemQuery *q, const Item **sorted, int *co
             if (!match) continue;
         }
         if (q->has_search && q->search[0]) {
-            if (!contains_i(it->name, q->search) && !contains_i(it->series_name, q->search) &&
-                !contains_i(it->overview, q->search)) continue;
+            if (!contains_i(it->name, q->search) &&
+                !contains_i(it->meta_title, q->search) &&
+                !contains_i(it->series_name, q->search) &&
+                !contains_i(it->overview, q->search) &&
+                !contains_i(it->meta_overview, q->search) &&
+                !contains_i(it->meta_genres, q->search) &&
+                !person_list_has(it->meta_people, q->search)) {
+                int person_match = 0;
+                const char *pp = it->meta_people;
+                while (pp && *pp && !person_match) {
+                    const char *end = strchr(pp, '^');
+                    size_t elen = end ? (size_t)(end - pp) : strlen(pp);
+                    char entry[1024];
+                    if (elen >= sizeof(entry)) elen = sizeof(entry) - 1;
+                    memcpy(entry, pp, elen);
+                    entry[elen] = 0;
+                    char *f[5] = {0};
+                    int nf = parse_person_entry(entry, f);
+                    if (nf >= 4 && (contains_i(f[1], q->search) || contains_i(f[2], q->search))) {
+                        person_match = 1;
+                    }
+                    if (!end) break;
+                    pp = end + 1;
+                }
+                if (!person_match) continue;
+            }
         }
         list[n++] = it;
     }
@@ -6823,6 +6847,7 @@ static void serve_subtitle_response(Req *r, const char *item_id, int index) {
 
 #include "torlink_seerr_tmdb.inc"
 #include "torlink_seerr.inc"
+#include "torlink_marlin.inc"
 
 static void route_request(Req *r) {
     if (streqi(r->method, "OPTIONS")) {
@@ -6851,8 +6876,18 @@ static void route_request(Req *r) {
         return;
     }
 
+    if (nseg == 1 && streqi(segs[0], "up")) {
+        handle_marlin_up(r);
+        return;
+    }
+
+    if (nseg == 1 && streqi(segs[0], "search")) {
+        handle_marlin_search(r);
+        return;
+    }
+
     if (nseg == 0) {
-        const char *hello = "Torlink Streamyfin server (Jellyfin-compatible API + Streamystats)\n";
+        const char *hello = "Torlink Streamyfin server (Jellyfin-compatible API + Streamystats + Seerr + Marlin)\n";
         send_response_raw(r->sock, 200, "text/plain; charset=utf-8", NULL,
                           hello, strlen(hello), 0, 0);
         return;

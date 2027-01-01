@@ -1005,11 +1005,11 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
         v.row("ll_tools", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
             let f_st = field_style(mut v)
             let spec = ui.FieldSpec { w: .Fixed { pt: 300.0 }, h: .Fixed { pt: 36.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
-            v.field("local_filter", "Filter movies, shows, genres, year...", s.local_filter.clone(), spec, |move text| Msg.LocalFilterChanged(text))
+            v.field("local_filter", "Search title, series, cast, genre, overview, year...", s.local_filter.clone(), spec, |move text| Msg.LocalFilterChanged(text))
             if !s.local_filter.is_empty() {
                 action_button(mut v, "ll_clear_filter", "xmark", "Clear", .Hug, 32.0, 3u64, .LocalFilterChanged("".clone()))
             }
-            v.text("ll_ctx_hint", "Right-click a card: external player / folder".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+            v.text("ll_ctx_hint", "Ranked search over title, cast, genre and overview - right-click a card: external player / folder".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             v.space()
             if s.local_mpv {
                 icon_pill(mut v, "ll_ff_pill", "checkmark.circle.fill", "Native player ready (instant codecs)", c_good(), 10.0)

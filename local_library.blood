@@ -494,11 +494,107 @@ fn local_contains_ci(hay: str, needle: str) -> bool {
     false
 }
 
+struct LocalSearchHit {
+    item: LocalItem = LocalItem {},
+    score: u64 = 0u64,
+}
+
+fn local_search_tokens(qlow: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in qlow.split_whitespace() {
+        let t = tok.trim().clone()
+        if !t.is_empty() && !out.contains(t.clone()) { out.push(t) }
+    }
+    out
+}
+
+fn local_search_people_text(people: str) -> str {
+    let out = ""
+    for entry in people.split("^") {
+        let f = entry.split("|")
+        if f.len() >= 3u64 {
+            out.push(std.text.ascii_lower_str(f[1u64].clone()))
+            out.push(" ")
+            out.push(std.text.ascii_lower_str(f[2u64].clone()))
+            out.push(" ")
+        }
+    }
+    out
+}
+
+fn local_search_score(it: LocalItem, tokens: Vec<str>, qlow: str) -> u64 {
+    if tokens.is_empty() { return 0u64 }
+    let title = std.text.ascii_lower_str(it.title.clone())
+    let alt = std.text.ascii_lower_str("${it.base_name} ${it.name}".clone())
+    let series = std.text.ascii_lower_str(it.series_name.clone())
+    let genres = std.text.ascii_lower_str(it.genres.replace("|", " "))
+    let people = local_search_people_text(it.people.clone())
+    let overview = std.text.ascii_lower_str(it.overview.clone())
+    let year = if it.year > 0u64 { "${it.year}".clone() } else { "".clone() }
+    let score = 10u64
+    for t in tokens.clone() {
+        let hit = false
+        if title.contains(t.clone()) {
+            hit = true
+            score += 120u64
+            if title.starts_with(t.clone()) { score += 40u64 }
+        }
+        if alt.contains(t.clone()) {
+            hit = true
+            score += 80u64
+        }
+        if !series.is_empty() && series.contains(t.clone()) {
+            hit = true
+            score += 55u64
+        }
+        if !people.is_empty() && people.contains(t.clone()) {
+            hit = true
+            score += 65u64
+        }
+        if !genres.is_empty() && genres.contains(t.clone()) {
+            hit = true
+            score += 30u64
+        }
+        if !overview.is_empty() && overview.contains(t.clone()) {
+            hit = true
+            score += 12u64
+        }
+        if !year.is_empty() && year.contains(t.clone()) {
+            hit = true
+            score += 35u64
+        }
+        if !hit { return 0u64 }
+    }
+    if !qlow.is_empty() {
+        if title == qlow {
+            score += 1000u64
+        } else if title.starts_with(qlow.clone()) {
+            score += 450u64
+        } else if title.contains(qlow.clone()) {
+            score += 260u64
+        }
+        if !series.is_empty() {
+            if series == qlow { score += 180u64 }
+            else if series.contains(qlow.clone()) { score += 120u64 }
+        }
+        if !people.is_empty() && people.contains(qlow.clone()) { score += 170u64 }
+        if !genres.is_empty() && genres.contains(qlow.clone()) { score += 55u64 }
+        if !overview.is_empty() && overview.contains(qlow.clone()) { score += 15u64 }
+    }
+    score
+}
+
+fn local_search_prepare(q: str) -> (str, Vec<str>) {
+    let qlow = std.text.ascii_lower_str(q.trim().clone())
+    let tokens = local_search_tokens(qlow.clone())
+    (qlow.clone(), tokens)
+}
+
 pub fn local_matches(it: LocalItem, q: str) -> bool {
     let needle = q.trim()
     if needle.is_empty() { return true }
-    let hay = "${it.title} ${it.base_name} ${it.series_name} ${it.genres} ${it.year}"
-    local_contains_ci(hay.clone(), needle.clone())
+    let (qlow, tokens) = local_search_prepare(needle.clone())
+    local_search_score(it.clone(), tokens, qlow) > 0u64
 }
 
 pub fn local_matches_count(items: Vec<LocalItem>, q: str) -> u64 {
@@ -510,10 +606,30 @@ pub fn local_matches_count(items: Vec<LocalItem>, q: str) -> u64 {
 }
 
 pub fn local_filter_items(items: Vec<LocalItem>, q: str) -> Vec<LocalItem> {
-    let out: Vec<LocalItem> = []
-    for it in items {
-        if local_matches(it.clone(), q.clone()) { out.push(it.clone()) }
+    let needle = q.trim()
+    if needle.is_empty() { return items.clone() }
+    let (qlow, tokens) = local_search_prepare(needle.clone())
+    let hits: Vec<LocalSearchHit> = []
+    for it in items.clone() {
+        let score = local_search_score(it.clone(), tokens.clone(), qlow.clone())
+        if score > 0u64 { hits.push(LocalSearchHit { item: it.clone(), score }) }
     }
+    let n = hits.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key = hits[i].clone()
+            let j = i
+            while j > 0u64 && hits[j - 1u64].score < key.score {
+                hits[j] = hits[j - 1u64].clone()
+                j -= 1u64
+            }
+            hits[j] = key.clone()
+            i += 1u64
+        }
+    }
+    let out: Vec<LocalItem> = []
+    for h in hits { out.push(h.item.clone()) }
     out
 }
 
@@ -888,6 +1004,39 @@ test "local SRT to VTT conversion and path split" {
     let (folder, file) = local_split_path("C:\\Movies\\Test (2020).mp4".clone())
     assert folder == "C:\\Movies" && file == "Test (2020).mp4"
     assert local_ext_playable("mp4".clone()) && !local_ext_playable("mkv".clone())
+}
+
+test "local library relevance search covers cast, genre and overview" {
+    let a = LocalItem {
+        id: "a".clone(),
+        kind: "movie".clone(),
+        title: "The Northman".clone(),
+        name: "The Northman".clone(),
+        base_name: "The Northman 2022".clone(),
+        year: 2022u64,
+        genres: "Action|Adventure".clone(),
+        overview: "A Viking prince seeks to avenge his father".clone(),
+        people: "p1|Alexander Skarsgard|Amleth|Actor|0^p2|Nicole Kidman|Queen Gudrun|Actor|0".clone(),
+    }
+    let b = LocalItem {
+        id: "b".clone(),
+        kind: "movie".clone(),
+        title: "The Northman Behind the Scenes".clone(),
+        name: "The Northman Behind the Scenes".clone(),
+        base_name: "The Northman Behind the Scenes 2022".clone(),
+        year: 2022u64,
+        genres: "Documentary".clone(),
+        overview: "A making-of feature".clone(),
+    }
+    assert local_matches(a.clone(), "Alexander Skarsgard".clone())
+    assert local_matches(a.clone(), "viking".clone())
+    assert local_matches(a.clone(), "Action".clone())
+    assert local_matches(a.clone(), "2022".clone())
+    let hits = local_filter_items([b.clone(), a.clone()], "the northman".clone())
+    assert hits.len() == 2u64
+    assert hits[0u64].id == "a" && hits[1u64].id == "b"
+    assert local_filter_items([a.clone()], "not in any field".clone()).len() == 0u64
+    assert local_matches_count([a, b], "".clone()) == 2u64
 }
 
 test "local duplicate detection and series gaps" {

@@ -1357,6 +1357,11 @@ static void handle_streamyfin_plugin_config(Req *r, int legacy) {
     sb_add(&b, ",\"locked\":true},\"seerrApiKey\":{\"value\":");
     json_escape(&b, key);
     sb_add(&b, ",\"locked\":true}");
+    sb_add(&b, ",\"marlinServerUrl\":{\"value\":");
+    json_escape(&b, url);
+    sb_add(&b, ",\"locked\":false},\"streamyStatsServerUrl\":{\"value\":");
+    json_escape(&b, url);
+    sb_add(&b, ",\"locked\":false},\"searchEngine\":{\"value\":\"Marlin\",\"locked\":false}");
     if (legacy) sb_add(&b, "}}");
     else sb_ch(&b, '}');
     respond_json(r->sock, 200, &b);

@@ -343,3 +343,19 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Verified isolated server against live TMDB: plugin config URL/key, password + API-key auth, discover movies/TV/trending, search, movie/TV/season/person/credits details, media list, ProviderIds, request create/duplicate conflict/list/decline, mediaInfo requests, issue/service/quota responses.
 - Verification baseline: `blood check`, `blood test` (32/32), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.14**.
+
+---
+
+# v0.12.15 - Marlin search integration for Streamyfin + ranked local search
+
+- [x] Native server now implements the Marlin Search API used by Streamyfin's Marlin search engine: `GET /up` (`200 OK`) and `GET /search?q=...&includeItemTypes=...` returning `{"ids":[...]}` for the Jellyfin `/Items?ids=` follow-up.
+- [x] Search runs over Torlink's live in-memory library metadata (reloaded by the background server) with relevance ranking across title, filename/original name, series name, overview, genres, cast & crew names/characters and year. Exact/prefix title matches rank first; multi-word queries must match across fields.
+- [x] Marlin query compatibility: repeated `includeItemTypes` parameters (as Streamyfin sends) and comma-separated types, `400 {"error":"q must be a nonblank string"}` and `400 {"error":"includeItemTypes must contain Jellyfin item type names"}`, empty IDs for unsupported types (Audio/MusicArtist/MusicAlbum), default search across all supported types, and top-20 relevance results.
+- [x] Beyond stock Marlin, `Person` (cast & crew) and `BoxSet` collections are searched and returned when requested; `/Items?ids=` resolves those IDs to Person/BoxSet DTOs so Streamyfin's People and Collections search tabs work with the Marlin engine selected.
+- [x] Streamyfin plugin auto-configuration extended in `/Streamyfin/v1/config/resolved` and `/Streamyfin/config`: proposes `marlinServerUrl` and `streamyStatsServerUrl` (both the Torlink server URL, unlocked so manual overrides are respected) and `searchEngine: "Marlin"` (unlocked proposal), while Seerr URL/API key remain locked.
+- [x] Jellyfin `/Items?searchTerm=` fallback now also matches TMDB titles, overviews, genres and cast/crew character names.
+- [x] Torlink Local Library filter, Stream search local results and command palette now use Marlin-style relevance ranking over title, filename, series, cast & crew, genre, overview and year (exact/prefix titles rank first; stable tie order). Local Library placeholder/hint text and the Settings Streamyfin card updated to explain the built-in Streamystats + Seerr + Marlin integrations.
+- [x] Server API version bumped to 6 (auto-restarts old background server after update).
+- [x] Verified isolated server with live library metadata: `/up` GET/HEAD, blank/invalid query 400s, unsupported type empty result, title/series/genre/cast/overview/year/multi-type searches, Person and BoxSet searches resolved through Jellyfin `/Items?ids=`, exact Streamyfin plugin config fields, and `/Items?searchTerm=` cast search.
+- Verification baseline: `blood check`, `blood test`, `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.15**.

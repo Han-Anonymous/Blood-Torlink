@@ -2787,7 +2787,7 @@ fn handle_msg(
                 let _ = serve_set_autostart(true)
                 s.serve_autostart = true
                 s.serve_relaunch_at = 0u64
-                if ServeSys.launch_serve() == 1 {
+                if serve_launch_fresh(s.serve_status.clone()) == 1 {
                     s.serve_notify_pending = true
                     s.serve_msg = "Streamyfin server started - connect from Streamyfin with the URL below.".clone()
                     s.serve_msg_ok = true
@@ -3518,7 +3518,7 @@ pub fn main() -> u8 {
         state.tailscale = refresh_tailscale()
         let tray_on: i32 = if state.config.close_to_tray { 1i32 } else { 0i32 }
         state.tray_ready = AppSys.tray_configure(tray_on) == 1
-        if state.serve_cfg.enabled { let _ = ServeSys.launch_serve() }
+        if state.serve_cfg.enabled { let _ = serve_launch_fresh(state.serve_status.clone()) }
         let dl_dir = state.config.download_dir.clone()
         let image_cache_dir_path = image_cache_dir()
         let meta_cache_dir_path = meta_cache_dir()

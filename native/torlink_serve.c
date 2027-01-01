@@ -43,6 +43,7 @@
 #define LIB_TV_ID     "10000000000000000000000000000002"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
+#define TSERVER_API_VERSION 2
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -87,6 +88,7 @@ typedef struct {
     char meta_backdrop[1024];
     char meta_media_type[16];
     char meta_tmdb_id[32];
+    char meta_people[4096];
 } Item;
 
 typedef struct {
@@ -101,6 +103,7 @@ typedef struct {
     char backdrop[1024];
     char media_type[16];
     char tmdb_id[32];
+    char people[4096];
 } MetaEntry;
 
 typedef struct {
@@ -1339,8 +1342,8 @@ static void load_metadata_locked(void) {
     char *line = strtok_s(txt, "\r\n", &save);
     while (line) {
         if (line[0]) {
-            char *f[12] = {0};
-            int nf = split_tabs(line, f, 12);
+            char *f[14] = {0};
+            int nf = split_tabs(line, f, 14);
             if (nf >= 2 && strlen(f[0]) == 32) {
                 if (g_meta_count >= cap) {
                     int nc = cap ? cap * 2 : 64;
@@ -1361,6 +1364,7 @@ static void load_metadata_locked(void) {
                 if (nf > 8) copy_str(m->backdrop, sizeof(m->backdrop), f[8]);
                 if (nf > 9) copy_str(m->media_type, sizeof(m->media_type), f[9]);
                 if (nf > 10) copy_str(m->tmdb_id, sizeof(m->tmdb_id), f[10]);
+                if (nf > 11) copy_str(m->people, sizeof(m->people), f[11]);
             }
         }
         line = strtok_s(NULL, "\r\n", &save);
@@ -1387,6 +1391,7 @@ static void apply_meta_to_item(Item *it, const MetaEntry *m) {
     if (m->backdrop[0]) copy_str(it->meta_backdrop, sizeof(it->meta_backdrop), m->backdrop);
     if (m->media_type[0]) copy_str(it->meta_media_type, sizeof(it->meta_media_type), m->media_type);
     if (m->tmdb_id[0]) copy_str(it->meta_tmdb_id, sizeof(it->meta_tmdb_id), m->tmdb_id);
+    if (m->people[0]) copy_str(it->meta_people, sizeof(it->meta_people), m->people);
 }
 
 static void apply_metadata_locked(void) {
@@ -1402,6 +1407,7 @@ static void apply_metadata_locked(void) {
         it->meta_backdrop[0] = 0;
         it->meta_media_type[0] = 0;
         it->meta_tmdb_id[0] = 0;
+        it->meta_people[0] = 0;
     }
     for (int i = 0; i < g_meta_count; i++) {
         Item *it = items_find(g_items, g_item_count, g_meta[i].id);
@@ -1422,6 +1428,7 @@ static void apply_metadata_locked(void) {
         if (series->meta_backdrop[0]) copy_str(it->meta_backdrop, sizeof(it->meta_backdrop), series->meta_backdrop);
         copy_str(it->meta_media_type, sizeof(it->meta_media_type), series->meta_media_type);
         copy_str(it->meta_tmdb_id, sizeof(it->meta_tmdb_id), series->meta_tmdb_id);
+        if (series->meta_people[0]) copy_str(it->meta_people, sizeof(it->meta_people), series->meta_people);
     }
 }
 
@@ -1913,6 +1920,7 @@ static void write_status_file(char *err) {
     }
     sb_add(&b, "{\"running\":true");
     sb_kv_ll(&b, "pid", (long long)GetCurrentProcessId(), 1);
+    sb_kv_ll(&b, "api", TSERVER_API_VERSION, 1);
     sb_kv_ll(&b, "port", g_cfg.port, 1);
     sb_kv_ll(&b, "started_at", (long long)g_started_at, 1);
     sb_kv_ll(&b, "active_clients", active, 1);
@@ -1958,7 +1966,9 @@ static void write_stopped_status(const char *err) {
     else g_status_error[0] = 0;
     SB b;
     sb_init(&b);
-    sb_add(&b, "{\"running\":false,\"pid\":");
+    sb_add(&b, "{\"running\":false,\"api\":");
+    sb_ll(&b, TSERVER_API_VERSION);
+    sb_add(&b, ",\"pid\":");
     sb_ll(&b, (long long)GetCurrentProcessId());
     sb_add(&b, ",\"port\":");
     EnterCriticalSection(&g_lock);
@@ -2580,6 +2590,103 @@ static void append_subtitle_streams(SB *b, const char *item_id) {
     LeaveCriticalSection(&g_lock);
 }
 
+static int person_list_has(const char *people, const char *pid) {
+    if (!people || !people[0] || !pid || !pid[0]) return 0;
+    size_t plen = strlen(pid);
+    const char *p = people;
+    while (p && *p) {
+        const char *end = strchr(p, '^');
+        size_t elen = end ? (size_t)(end - p) : strlen(p);
+        const char *bar = memchr(p, '|', elen);
+        size_t idlen = bar ? (size_t)(bar - p) : elen;
+        if (idlen == plen && _strnicmp(p, pid, plen) == 0) return 1;
+        if (!end) break;
+        p = end + 1;
+    }
+    return 0;
+}
+
+static int parse_person_entry(char *entry, char *fields[5]) {
+    int nf = 0;
+    char *q = entry;
+    fields[nf++] = q;
+    for (char *c = q; *c && nf < 5; c++) {
+        if (*c == '|') {
+            *c = 0;
+            fields[nf++] = c + 1;
+        }
+    }
+    return nf;
+}
+
+static int meta_person_find_locked(const char *pid, char *name, size_t name_cap,
+                                   char *role, size_t role_cap, char *ptype, size_t ptype_cap,
+                                   char *imgflag, size_t img_cap) {
+    if (!pid || strlen(pid) != 32) return 0;
+    if (name && name_cap) name[0] = 0;
+    if (role && role_cap) role[0] = 0;
+    if (ptype && ptype_cap) ptype[0] = 0;
+    if (imgflag && img_cap) imgflag[0] = 0;
+    for (int i = 0; i < g_meta_count; i++) {
+        const char *p = g_meta[i].people;
+        while (p && *p) {
+            const char *end = strchr(p, '^');
+            size_t elen = end ? (size_t)(end - p) : strlen(p);
+            char entry[1024];
+            if (elen >= sizeof(entry)) elen = sizeof(entry) - 1;
+            memcpy(entry, p, elen);
+            entry[elen] = 0;
+            char *fields[5] = {0};
+            int nf = parse_person_entry(entry, fields);
+            if (nf >= 4 && streqi(fields[0], pid)) {
+                if (name && name_cap) copy_str(name, name_cap, fields[1]);
+                if (role && role_cap) copy_str(role, role_cap, fields[2]);
+                if (ptype && ptype_cap) copy_str(ptype, ptype_cap, fields[3]);
+                if (imgflag && img_cap) copy_str(imgflag, img_cap, nf >= 5 ? fields[4] : "");
+                return 1;
+            }
+            if (!end) break;
+            p = end + 1;
+        }
+    }
+    return 0;
+}
+
+static void append_people_json(SB *b, const char *people) {
+    if (!people || !people[0]) return;
+    sb_add(b, ",\"People\":[");
+    int first = 1;
+    const char *p = people;
+    while (p && *p) {
+        const char *end = strchr(p, '^');
+        size_t elen = end ? (size_t)(end - p) : strlen(p);
+        char entry[1024];
+        if (elen >= sizeof(entry)) elen = sizeof(entry) - 1;
+        memcpy(entry, p, elen);
+        entry[elen] = 0;
+        char *fields[5] = {0};
+        int nf = parse_person_entry(entry, fields);
+        if (nf >= 4 && fields[0][0] && fields[1][0]) {
+            if (!first) sb_ch(b, ',');
+            first = 0;
+            sb_ch(b, '{');
+            sb_kv_str(b, "Name", fields[1], 0);
+            sb_kv_str(b, "Id", fields[0], 1);
+            if (fields[2][0]) sb_kv_str(b, "Role", fields[2], 1);
+            if (fields[3][0]) sb_kv_str(b, "Type", fields[3], 1);
+            if (nf >= 5 && streqi(fields[4], "1")) {
+                char tag[32];
+                snprintf(tag, sizeof(tag), "p%.16s", fields[0]);
+                sb_kv_str(b, "PrimaryImageTag", tag, 1);
+            }
+            sb_ch(b, '}');
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    sb_ch(b, ']');
+}
+
 static void item_dto_json(SB *b, const Item *it, int include_media) {
     char dateiso[40];
     iso_time((time_t)it->mtime, dateiso, sizeof(dateiso));
@@ -2623,6 +2730,7 @@ static void item_dto_json(SB *b, const Item *it, int include_media) {
         sb_kv_raw(b, "CommunityRating", rb, 1);
     }
     sb_genres(b, it->meta_genres);
+    append_people_json(b, it->meta_people);
     sb_kv_str(b, "DateCreated", dateiso, 1);
     sb_kv_ll(b, "RunTimeTicks", (long long)disp_runtime, 1);
     if (it->type == 1) {
@@ -2709,6 +2817,8 @@ typedef struct {
     char exclude_types[256];
     char search[256];
     char ids[2048];
+    char person_ids[1024];
+    char exclude_ids[2048];
     char sort_by[64];
     char sort_order[32];
     int start;
@@ -2727,6 +2837,8 @@ static void parse_item_query(const Req *r, ItemQuery *q) {
     if (req_query(r, "excludeItemTypes", buf, sizeof(buf))) copy_str(q->exclude_types, sizeof(q->exclude_types), buf);
     if (req_query(r, "searchTerm", buf, sizeof(buf))) { url_decode_n(buf, strlen(buf), q->search, sizeof(q->search)); q->has_search = 1; }
     if (req_query(r, "ids", buf, sizeof(buf))) copy_str(q->ids, sizeof(q->ids), buf);
+    if (req_query(r, "personIds", buf, sizeof(buf))) copy_str(q->person_ids, sizeof(q->person_ids), buf);
+    if (req_query(r, "excludeItemIds", buf, sizeof(buf))) copy_str(q->exclude_ids, sizeof(q->exclude_ids), buf);
     if (req_query(r, "sortBy", buf, sizeof(buf))) copy_str(q->sort_by, sizeof(q->sort_by), buf);
     if (req_query(r, "sortOrder", buf, sizeof(buf))) copy_str(q->sort_order, sizeof(q->sort_order), buf);
     if (req_query(r, "startIndex", buf, sizeof(buf))) { int v = atoi(buf); if (v > 0) q->start = v; }
@@ -2791,6 +2903,8 @@ static int wrap_cmp(const void *a, const void *b) {
         uint64_t ha = fnv1a(x->it->id, 0x1234567ULL);
         uint64_t hb = fnv1a(y->it->id, 0x1234567ULL);
         r = (ha < hb) ? -1 : (ha > hb ? 1 : 0);
+    } else if (sort_mode == 4) { /* last played */
+        r = (x->key_i < y->key_i) ? -1 : (x->key_i > y->key_i ? 1 : 0);
     } else {
         r = _stricmp(x->it->sort_name, y->it->sort_name);
     }
@@ -2832,6 +2946,26 @@ static int collect_items_locked(const ItemQuery *q, const Item **sorted, int *co
             char *save = NULL;
             for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
                 if (streqi(tok, it->id)) { match = 1; break; }
+            }
+            if (!match) continue;
+        }
+        if (q->exclude_ids[0]) {
+            int excluded = 0;
+            char copy[2048];
+            copy_str(copy, sizeof(copy), q->exclude_ids);
+            char *save = NULL;
+            for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+                if (streqi(tok, it->id)) { excluded = 1; break; }
+            }
+            if (excluded) continue;
+        }
+        if (q->person_ids[0]) {
+            int match = 0;
+            char copy[1024];
+            copy_str(copy, sizeof(copy), q->person_ids);
+            char *save = NULL;
+            for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+                if (person_list_has(it->meta_people, tok)) { match = 1; break; }
             }
             if (!match) continue;
         }
@@ -2897,8 +3031,15 @@ static void respond_items_query(Req *r, const ItemQuery *q, int latest_mode, int
             }
             SortWrap *wraps = (SortWrap *)malloc(sizeof(SortWrap) * (size_t)(n + 1));
             if (wraps) {
-                sort_desc = 1; sort_mode = 1;
-                for (int i = 0; i < n; i++) { wraps[i].it = all[i]; wraps[i].key_i = 0; wraps[i].key_s = all[i]->sort_name; }
+                sort_desc = 1; sort_mode = 4;
+                for (int i = 0; i < n; i++) {
+                    wraps[i].it = all[i];
+                    wraps[i].key_i = 0;
+                    wraps[i].key_s = all[i]->sort_name;
+                    for (int k = 0; k < g_state_count; k++) {
+                        if (strcmp(g_states[k].item_id, all[i]->id) == 0) { wraps[i].key_i = g_states[k].last_played; break; }
+                    }
+                }
                 qsort(wraps, (size_t)n, sizeof(SortWrap), wrap_cmp);
                 for (int i = 0; i < n; i++) all[i] = wraps[i].it;
                 free(wraps);
@@ -3104,6 +3245,22 @@ __declspec(dllexport) int32_t torlink_set_serve_autostart(int32_t on) {
     }
     RegCloseKey(key);
     return rc == ERROR_SUCCESS ? 1 : 0;
+}
+
+__declspec(dllexport) int32_t torlink_serve_stop_pid(uint64_t pid) {
+    if (pid == 0 || pid > 0xFFFFFFFFULL) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!h) return 0;
+    wchar_t path[4096];
+    DWORD sz = 4096;
+    if (!QueryFullProcessImageNameW(h, 0, path, &sz)) { CloseHandle(h); return 0; }
+    const wchar_t *base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    if (_wcsnicmp(base, L"torlink.exe", 11) != 0) { CloseHandle(h); return 0; }
+    BOOL ok = TerminateProcess(h, 0);
+    if (ok) WaitForSingleObject(h, 2000);
+    CloseHandle(h);
+    return ok ? 1 : 0;
 }
 
 __declspec(dllexport) int32_t torlink_launch_serve(void) {
@@ -3399,12 +3556,43 @@ static int render_poster_png(const char *title, const char *subtitle, const char
 
 static void respond_item_image(Req *r, const char *item_id, const char *image_type) {
     char title[256] = "", subtitle[256] = "", tag[32] = "";
+    char pname[128] = "", prole[128] = "", ptype[32] = "", pimg[8] = "";
     Item it;
     int has;
     int want_backdrop = image_type && starts_withi(image_type, "Backdrop");
     EnterCriticalSection(&g_lock);
     has = copy_item_locked(item_id, &it);
+    int is_person = 0;
+    if (!has) is_person = meta_person_find_locked(item_id, pname, sizeof(pname), prole, sizeof(prole), ptype, sizeof(ptype), pimg, sizeof(pimg));
     LeaveCriticalSection(&g_lock);
+    if (!has && is_person) {
+        if (streqi(pimg, "1")) {
+            char imgpath[1200];
+            snprintf(imgpath, sizeof(imgpath), "%s\\person_%s.jpg", g_art_dir, item_id);
+            char *pb = NULL;
+            size_t pblen = 0;
+            if (read_file_utf8(imgpath, &pb, &pblen) && pb && pblen > 0) {
+                int head_only = streqi(r->method, "HEAD");
+                send_response_raw(r->sock, 200, "image/jpeg", NULL, pb, pblen, head_only, 0);
+                free(pb);
+                return;
+            }
+            if (pb) free(pb);
+        }
+        copy_str(title, sizeof(title), pname);
+        copy_str(subtitle, sizeof(subtitle), prole[0] ? prole : (ptype[0] ? ptype : "Person"));
+        copy_str(tag, sizeof(tag), "person");
+        SB png;
+        sb_init(&png);
+        if (!render_poster_png(title, subtitle, tag, &png)) {
+            sb_free(&png);
+            send_response_raw(r->sock, 500, "text/plain", NULL, "image error", 11, 0, 0);
+            return;
+        }
+        send_response_raw(r->sock, 200, "image/png", NULL, png.p ? png.p : "", png.n, 0, 0);
+        sb_free(&png);
+        return;
+    }
     if (has) {
         const char *art = want_backdrop ? it.meta_backdrop : it.meta_poster;
         if (art[0]) {
@@ -3630,7 +3818,35 @@ static void respond_item_detail(Req *r, const char *id) {
     int has = copy_item_locked(id, &it);
     LeaveCriticalSection(&g_lock);
     if (!has) {
-        respond_json_err(r->sock, 404, "Item not found");
+        char pname[128] = "", prole[128] = "", ptype[32] = "", pimg[8] = "";
+        int is_person;
+        EnterCriticalSection(&g_lock);
+        is_person = meta_person_find_locked(id, pname, sizeof(pname), prole, sizeof(prole), ptype, sizeof(ptype), pimg, sizeof(pimg));
+        LeaveCriticalSection(&g_lock);
+        if (!is_person) {
+            respond_json_err(r->sock, 404, "Item not found");
+            return;
+        }
+        SB b;
+        sb_init(&b);
+        sb_ch(&b, '{');
+        sb_kv_str(&b, "Name", pname, 0);
+        sb_kv_str(&b, "Id", id, 1);
+        sb_kv_str(&b, "Type", "Person", 1);
+        sb_kv_ll(&b, "IsFolder", 0, 1);
+        if (prole[0]) sb_kv_str(&b, "Overview", prole, 1);
+        else if (ptype[0]) sb_kv_str(&b, "Overview", ptype, 1);
+        if (streqi(pimg, "1")) {
+            char tag[32];
+            snprintf(tag, sizeof(tag), "p%.16s", id);
+            sb_add(&b, ",\"ImageTags\":{\"Primary\":");
+            sb_jstr(&b, tag);
+            sb_ch(&b, '}');
+            sb_kv_str(&b, "PrimaryImageTag", tag, 1);
+        }
+        sb_add(&b, ",\"BackdropImageTags\":[]}");
+        respond_json(r->sock, 200, &b);
+        sb_free(&b);
         return;
     }
     SB b;
@@ -3729,6 +3945,26 @@ static void respond_filters(Req *r) {
     sb_free(&b);
 }
 
+static int genre_overlap_count(const char *a, const char *b) {
+    if (!a || !a[0] || !b || !b[0]) return 0;
+    int count = 0;
+    char copy[256];
+    copy_str(copy, sizeof(copy), a);
+    char *save = NULL;
+    for (char *tok = strtok_s(copy, "|", &save); tok; tok = strtok_s(NULL, "|", &save)) {
+        while (*tok == ' ') tok++;
+        if (!tok[0]) continue;
+        char bcopy[256];
+        copy_str(bcopy, sizeof(bcopy), b);
+        char *bsave = NULL;
+        for (char *bt = strtok_s(bcopy, "|", &bsave); bt; bt = strtok_s(NULL, "|", &bsave)) {
+            while (*bt == ' ') bt++;
+            if (streqi(tok, bt)) { count++; break; }
+        }
+    }
+    return count;
+}
+
 static void respond_similar(Req *r, const char *id) {
     Item base;
     int has;
@@ -3736,7 +3972,7 @@ static void respond_similar(Req *r, const char *id) {
     has = copy_item_locked(id, &base);
     LeaveCriticalSection(&g_lock);
     if (!has) { respond_json_err(r->sock, 404, "Item not found"); return; }
-    int want_type = base.type == 0 ? 0 : 3;
+    int want_type = base.type == 0 ? 0 : (base.type == 1 ? 1 : 3);
     int limit = 12;
     char buf[64];
     if (req_query(r, "limit", buf, sizeof(buf))) {
@@ -3753,7 +3989,15 @@ static void respond_similar(Req *r, const char *id) {
         if (it->type != want_type) continue;
         if (strcmp(it->id, id) == 0) continue;
         total++;
-        if (count < limit) {
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < g_item_count && count < limit; i++) {
+            const Item *it = &g_items[i];
+            if (it->type != want_type) continue;
+            if (strcmp(it->id, id) == 0) continue;
+            int ov = genre_overlap_count(base.meta_genres, it->meta_genres);
+            if (pass == 0 && ov <= 0) continue;
+            if (pass == 1 && ov > 0) continue;
             if (count) sb_ch(&b, ',');
             item_dto_json(&b, it, 0);
             count++;
@@ -3829,6 +4073,93 @@ static void respond_show_children(Req *r, const char *series_id, int episodes_mo
     sb_ch(&b, '}');
     LeaveCriticalSection(&g_lock);
     free(list);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static int item_started_or_played_locked(const char *id, int *played_out, int64_t *last_out) {
+    int played = 0;
+    int64_t pos = 0, last = 0;
+    for (int k = 0; k < g_state_count; k++) {
+        if (strcmp(g_states[k].item_id, id) == 0) {
+            played = g_states[k].played;
+            pos = g_states[k].position_ticks;
+            last = g_states[k].last_played;
+            break;
+        }
+    }
+    if (played_out) *played_out = played;
+    if (last_out) *last_out = last;
+    return played || pos > 0;
+}
+
+static void respond_next_up(Req *r) {
+    char buf[64];
+    int start = 0, limit = 10;
+    if (req_query(r, "startIndex", buf, sizeof(buf))) start = atoi(buf);
+    if (req_query(r, "limit", buf, sizeof(buf))) { int v = atoi(buf); if (v > 0) limit = v; }
+    char series_filter[64] = "";
+    req_query(r, "seriesId", series_filter, sizeof(series_filter));
+    const Item **queue = (const Item **)malloc(sizeof(Item *) * (size_t)(g_item_count + 16));
+    if (!queue) { respond_json_err(r->sock, 500, "out of memory"); return; }
+    int qn = 0;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_item_count; i++) {
+        const Item *series = &g_items[i];
+        if (series->type != 1) continue;
+        if (series_filter[0] && strcmp(series->id, series_filter) != 0) continue;
+        const Item **eps = (const Item **)malloc(sizeof(Item *) * (size_t)(g_item_count + 1));
+        if (!eps) continue;
+        int en = 0;
+        for (int j = 0; j < g_item_count; j++) {
+            const Item *ep = &g_items[j];
+            if (ep->type == 3 && strcmp(ep->series_id, series->id) == 0) eps[en++] = ep;
+        }
+        for (int a = 1; a < en; a++) {
+            const Item *key = eps[a];
+            int b = a - 1;
+            while (b >= 0 && (eps[b]->season_num > key->season_num ||
+                              (eps[b]->season_num == key->season_num && eps[b]->ep_num > key->ep_num))) {
+                eps[b + 1] = eps[b];
+                b--;
+            }
+            eps[b + 1] = key;
+        }
+        int last_idx = -1;
+        for (int a = 0; a < en; a++) {
+            int played = 0;
+            if (item_started_or_played_locked(eps[a]->id, &played, NULL)) last_idx = a;
+        }
+        if (last_idx >= 0) {
+            for (int a = last_idx + 1; a < en; a++) {
+                int played = 0;
+                item_started_or_played_locked(eps[a]->id, &played, NULL);
+                if (!played) {
+                    queue[qn++] = eps[a];
+                    break;
+                }
+            }
+        }
+        free(eps);
+    }
+    if (start < 0) start = 0;
+    if (start > qn) start = qn;
+    int take = qn - start;
+    if (take > limit) take = limit;
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"Items\":[");
+    for (int i = 0; i < take; i++) {
+        if (i) sb_ch(&b, ',');
+        item_dto_json(&b, queue[start + i], 0);
+    }
+    sb_add(&b, "],");
+    sb_kv_ll(&b, "TotalRecordCount", qn, 0);
+    sb_ch(&b, ',');
+    sb_kv_ll(&b, "StartIndex", start, 0);
+    sb_ch(&b, '}');
+    LeaveCriticalSection(&g_lock);
+    free(queue);
     respond_json(r->sock, 200, &b);
     sb_free(&b);
 }
@@ -4471,6 +4802,19 @@ static void route_request(Req *r) {
         return;
     }
 
+    if (nseg >= 2 && streqi(segs[0], "UserItems")) {
+        Session sess;
+        if (!auth_session(r, &sess)) return;
+        if (nseg == 2 && streqi(segs[1], "Resume")) {
+            ItemQuery q;
+            parse_item_query(r, &q);
+            respond_items_query(r, &q, 0, 1);
+            return;
+        }
+        respond_json_err(r->sock, 404, "Unknown UserItems endpoint");
+        return;
+    }
+
     if (streqi(segs[0], "Items")) {
         if (nseg == 1) {
             Session sess;
@@ -4503,6 +4847,15 @@ static void route_request(Req *r) {
             respond_filters(r);
             return;
         }
+        if (nseg == 2 && (streqi(segs[1], "Latest") || streqi(segs[1], "Resume"))) {
+            Session sess;
+            if (!auth_session(r, &sess)) return;
+            ItemQuery q;
+            parse_item_query(r, &q);
+            if (streqi(segs[1], "Latest")) respond_items_query(r, &q, 1, 0);
+            else respond_items_query(r, &q, 0, 1);
+            return;
+        }
         if (nseg >= 4 && streqi(segs[2], "Images")) {
             respond_item_image(r, segs[1], nseg > 3 ? segs[3] : "");
             return;
@@ -4516,7 +4869,7 @@ static void route_request(Req *r) {
     if (streqi(segs[0], "Shows")) {
         Session sess;
         if (!auth_session(r, &sess)) return;
-        if (nseg == 2 && streqi(segs[1], "NextUp")) { respond_empty_query(r); return; }
+        if (nseg == 2 && streqi(segs[1], "NextUp")) { respond_next_up(r); return; }
         if (nseg == 2 && streqi(segs[1], "Upcoming")) { respond_empty_query(r); return; }
         if (nseg == 2) { respond_item_detail(r, segs[1]); return; }
         if (nseg == 3 && streqi(segs[2], "Seasons")) { respond_show_children(r, segs[1], 0); return; }
@@ -4799,7 +5152,13 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
     ServeCfg cfg;
     if (!load_cfg_file(&cfg)) return 0;
     if (!cfg.enabled) return 0;
-    g_singleton = CreateMutexW(NULL, TRUE, L"Local\\TorlinkServeSingleton");
+    wchar_t mutex_name[128];
+    wcscpy(mutex_name, L"Local\\TorlinkServeSingleton");
+    wchar_t multi[8];
+    if (GetEnvironmentVariableW(L"TORLINK_MULTI_INSTANCE", multi, 8) > 0 && multi[0] == L'1') {
+        swprintf(mutex_name, 128, L"Local\\TorlinkServeSingleton-%lu", (unsigned long)GetCurrentProcessId());
+    }
+    g_singleton = CreateMutexW(NULL, TRUE, mutex_name);
     if (!g_singleton) return 0;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(g_singleton);

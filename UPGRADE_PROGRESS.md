@@ -281,3 +281,17 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - Verified isolated with real AI picks/collections + TMDB key: all 14 suggestions resolved with posters; rich cards render posters, ratings, genres, reasons, hover preview and Find torrent/details actions.
 - Verification baseline: `blood check`, `blood test` (30/30), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.10**.
+
+---
+
+# v0.12.11 - Streamyfin home rows + cast & crew metadata
+
+- [x] Fixed Streamyfin Home sections: Streamyfin SDK 1.0.2 (Jellyfin 10.9+ API) calls `GET /Items/Latest` for "Recently added in Movies/TV Shows" and `GET /UserItems/Resume` for "Continue watching". Torlink only implemented the legacy `/Users/{userId}/Items/Latest` and `/Users/{userId}/Items/Resume` paths, so those requests returned 404 and the app showed endless skeleton cards. Added `/Items/Latest`, `/Items/Resume`, `/UserItems/Resume` routes (legacy paths retained) and a basic `/Shows/NextUp` implementation (next unplayed episode after the latest started/played episode per series).
+- [x] Resume items are now sorted by `last_played` descending instead of file mtime.
+- [x] Added Cast & crew / credits metadata: `serve_meta.blood` now requests TMDB `credits`, builds Jellyfin-compatible `People` entries (`Id`, `Name`, `Role`, `Type` Actor/Director/Writer, `PrimaryImageTag`) for up to 12 cast and 6 key crew, and downloads TMDB profile photos into `serve-art/person_<id>.jpg`. Existing metadata rows without people are refreshed automatically in the background (and by `--prefetch`).
+- [x] Native server: added `meta_people`/`MetaEntry.people` parsing from `serve-metadata.tsv` (12th column), emits `"People":[...]` in item DTOs, serves person items at `/Items/{personId}` and `/Users/{userId}/Items/{personId}`, serves person photos at `/Items/{personId}/Images/Primary` (falls back to a generated portrait PNG), and filters `GET /Items?personIds=...` / `excludeItemIds` so Streamyfin's Cast & crew person pages and "More with <actor>" rows work.
+- [x] Improved `/Items/{id}/Similar`: movies return movies, series return series, and candidates sharing genres are ranked first.
+- [x] After auto-update, a still-running pre-update `torlink.exe --serve` process is detected via `serve-status.json` API version (new `api: 2` field) and restarted automatically by the desktop app on startup so the new Jellyfin routes and metadata are active immediately.
+- [x] Test profile with isolated `--serve` (known credentials) verified: `/Items/Latest` returns a bare array with posters, `/UserItems/Resume` returns in-progress movies, `/Items?ids=<movie>&fields=People` returns 15 people with photos/roles, `/Items/{personId}` returns a Person DTO, person images return JPEGs, `/Items?personIds=` filters correctly, and Similar ranks genre matches. Metadata refresh from old 11-column TSV to people-populated 12-column TSV verified with `--prefetch --force`.
+- Verification baseline: `blood check`, `blood test` (30/30), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.11**.

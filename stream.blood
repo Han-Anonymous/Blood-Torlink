@@ -89,8 +89,10 @@ pub struct TmdbCast {
 
 @derive(std.Json)
 pub struct TmdbCrew {
+    pub id: u64 = 0u64,
     pub job: str = "",
     pub name: str = "",
+    pub profile_path: str = "",
 }
 
 @derive(std.Json)

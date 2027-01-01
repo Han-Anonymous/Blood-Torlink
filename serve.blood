@@ -6,6 +6,7 @@ namespace torlink
 pub extern service ServeSys {
     fn serve_run() -> i32 = "torlink_serve_run"
     fn launch_serve() -> i32 = "torlink_launch_serve"
+    fn stop_pid(pid: u64) -> i32 = "torlink_serve_stop_pid"
     fn serve_autostart_enabled() -> i32 = "torlink_serve_autostart_enabled"
     fn set_serve_autostart(on: i32) -> i32 = "torlink_set_serve_autostart"
     fn tailscale_refresh() -> i32 = "torlink_tailscale_refresh"
@@ -49,10 +50,13 @@ pub struct ServeClientInfo {
     pub paused: bool = false,
 }
 
+pub const SERVE_API_VERSION: u64 = 2u64
+
 @derive(std.Json, Eq, Show)
 pub struct ServeStatus {
     pub running: bool = false,
     pub pid: u64 = 0u64,
+    pub api: u64 = 0u64,
     pub port: u64 = 8096u64,
     pub started_at: u64 = 0u64,
     pub active_clients: u64 = 0u64,
@@ -357,6 +361,16 @@ pub fn serve_magic_url(ts: TailscaleInfo, port: u64) -> str {
         if !ts.tailnet.is_empty() { return "http://${ts.tailnet}:${port}".clone() }
     }
     "".clone()
+}
+
+/// Launches the background server, replacing a still-running pre-update server
+/// whose status lacks the current API version (so new endpoints are picked up
+/// right after an automatic update).
+pub fn serve_launch_fresh(status: ServeStatus) -> i32 needs { ServeSys } {
+    if status.running && status.api < SERVE_API_VERSION && status.pid > 0u64 {
+        let _ = ServeSys.stop_pid(status.pid)
+    }
+    ServeSys.launch_serve()
 }
 
 pub fn serve_launch_if_enabled(cfg: ServeCfg) -> bool needs { ServeSys } {

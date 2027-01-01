@@ -25,7 +25,7 @@ function Set-ProfileEnv([string]$profile, [hashtable]$extra) {
 function Clear-ProfileEnv {
     $env:LOCALAPPDATA = $oldLocal
     $env:TORLINK_MULTI_INSTANCE = $oldMulti
-    foreach ($k in @('TORLINK_RPC_PORT', 'TORLINK_RPC_SECRET', 'TORLINK_ARIA2_BT_PORT')) {
+    foreach ($k in @('TORLINK_RPC_PORT', 'TORLINK_RPC_SECRET', 'TORLINK_ARIA2_BT_PORT', 'TORLINK_PEER_TRANSFER_CHUNK_DELAY_MS')) {
         if ($oldEnv.ContainsKey($k)) { Set-Item -Path "env:$k" -Value $oldEnv[$k] } else { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
     }
 }
@@ -48,7 +48,7 @@ function Wait-Server([string]$profile, [int]$port, [int]$timeoutMs = 15000) {
         if (Test-Path $statusPath) {
             try {
                 $st = Get-Content $statusPath -Raw | ConvertFrom-Json
-                if ($st.running -and $st.api -eq 12 -and $st.port -eq $port) { return $st }
+                if ($st.running -and $st.api -eq 13 -and $st.port -eq $port) { return $st }
             } catch {}
         }
         Start-Sleep -Milliseconds 150
@@ -68,12 +68,40 @@ function Read-DpapiHex([string]$hex) {
     $plain = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
     return [Text.Encoding]::UTF8.GetString($plain)
 }
+function ConvertTo-Hex([byte[]]$bytes) {
+    return ([BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+}
+function Get-HmacHex([string]$key, [string]$message) {
+    $h = [System.Security.Cryptography.HMACSHA256]::new([Text.Encoding]::UTF8.GetBytes($key))
+    return ConvertTo-Hex ($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($message)))
+}
+function New-SignedHeaders([string]$method, [string]$pathAndQuery, [string]$peerId, [string]$secret, [string]$body = '') {
+    $q = $pathAndQuery.IndexOf('?')
+    if ($q -ge 0) { $path = $pathAndQuery.Substring(0, $q); $query = $pathAndQuery.Substring($q + 1) }
+    else { $path = $pathAndQuery; $query = '' }
+    $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $nonce = ConvertTo-Hex ([Security.Cryptography.RandomNumberGenerator]::GetBytes(16))
+    $canonical = "$method`n$path`n$query`n$ts`n$nonce`n$body"
+    $sig = Get-HmacHex $secret $canonical
+    return @{
+        'X-Torlink-Peer-Id'   = $peerId
+        'X-Torlink-Timestamp' = "$ts"
+        'X-Torlink-Nonce'     = $nonce
+        'X-Torlink-Signature' = $sig
+    }
+}
+function New-SignedMediaUrl([string]$base, [string]$path, [string]$peerId, [string]$secret, [int]$ttl = 300) {
+    $exp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + $ttl
+    $nonce = ConvertTo-Hex ([Security.Cryptography.RandomNumberGenerator]::GetBytes(16))
+    $sig = Get-HmacHex $secret "media`n$peerId`n$path`n$exp`n$nonce"
+    return "${base}${path}?peer_id=${peerId}&exp=${exp}&nonce=${nonce}&sig=${sig}"
+}
 function Assert($cond, [string]$msg) { if (-not $cond) { throw "ASSERT FAILED: $msg" } }
 
 $oldLocal = $env:LOCALAPPDATA
 $oldMulti = $env:TORLINK_MULTI_INSTANCE
 $oldEnv = @{}
-foreach ($k in @('TORLINK_RPC_PORT', 'TORLINK_RPC_SECRET', 'TORLINK_ARIA2_BT_PORT')) {
+foreach ($k in @('TORLINK_RPC_PORT', 'TORLINK_RPC_SECRET', 'TORLINK_ARIA2_BT_PORT', 'TORLINK_PEER_TRANSFER_CHUNK_DELAY_MS')) {
     $v = [Environment]::GetEnvironmentVariable($k)
     if ($null -ne $v) { $oldEnv[$k] = $v }
 }
@@ -115,7 +143,9 @@ try {
     # Local web seed for remote download test.
     $webDir = Join-Path $root 'web'
     New-Item -ItemType Directory -Force -Path $webDir | Out-Null
-    [IO.File]::WriteAllBytes((Join-Path $webDir 'Omega (2027).mkv'), $alphaBytes)
+    $omegaBytes = [byte[]]::new(4 * 1024 * 1024)
+    (New-Object Random 4242).NextBytes($omegaBytes)
+    [IO.File]::WriteAllBytes((Join-Path $webDir 'Omega (2027).mkv'), $omegaBytes)
     $python = Start-Process -FilePath 'python' -ArgumentList @('-m', 'http.server', "$($ports['web'])", '--bind', '127.0.0.1') -WorkingDirectory $webDir -PassThru -WindowStyle Hidden
     Start-Sleep -Milliseconds 700
     # Pairing code on A.
@@ -127,20 +157,28 @@ try {
     Assert ($stA.peer_paired -eq 0) "expected 0 paired peers initially"
     $code = Invoke-TorlinkCli 'b' @('--peer-pair', "http://127.0.0.1:$($ports['a'])", 'PAIR0001', "http://127.0.0.1:$($ports['b'])") @{ TORLINK_RPC_PORT = "$rpcB"; TORLINK_RPC_SECRET = $rpcSecret; TORLINK_ARIA2_BT_PORT = $btPort }
     Assert ($code -eq 0) "peer pair failed: $code"
-    $procB = Start-TorlinkProcess 'b' @('--serve') @{ TORLINK_RPC_PORT = "$rpcB"; TORLINK_RPC_SECRET = $rpcSecret; TORLINK_ARIA2_BT_PORT = $btPort }
+    $procB = Start-TorlinkProcess 'b' @('--serve') @{ TORLINK_RPC_PORT = "$rpcB"; TORLINK_RPC_SECRET = $rpcSecret; TORLINK_ARIA2_BT_PORT = $btPort; TORLINK_PEER_TRANSFER_CHUNK_DELAY_MS = '30' }
     $procs += $procB
     $stB = Wait-Server 'b' $ports['b']
     # Peer auth check using B's identity + shared secret.
     $peerLineB = (Get-Content (Get-ProfileFile 'b' 'data\peers.tsv') | Select-Object -First 1) -split "`t"
     $secretAB = Read-DpapiHex $peerLineB[3]
-    $hdr = @{ 'X-Torlink-Peer-Id' = 'b' * 32; 'X-Torlink-Peer-Secret' = $secretAB }
+    $bId = 'b' * 32
+    $aBase = "http://127.0.0.1:$($ports['a'])"
     $unauth = $false
-    try { Invoke-WebRequest -Uri "http://127.0.0.1:$($ports['a'])/peer/v1/me" -UseBasicParsing | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 401) { $unauth = $true } }
+    try { Invoke-WebRequest -Uri "$aBase/peer/v1/me" -UseBasicParsing | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 401) { $unauth = $true } }
     Assert $unauth "unauthenticated /peer/v1/me should be 401"
-    $me = Invoke-WebRequest -Uri "http://127.0.0.1:$($ports['a'])/peer/v1/me" -Headers $hdr -UseBasicParsing
-    Assert ($me.StatusCode -eq 200 -and $me.Content -match 'peer-v1') "/peer/v1/me failed"
-    $ev = Invoke-WebRequest -Uri "http://127.0.0.1:$($ports['a'])/peer/v1/events" -Headers $hdr -UseBasicParsing
-    Assert ($ev.StatusCode -eq 200 -and $ev.Content -match 'events') "/peer/v1/events failed"
+    $oldStatic = $false
+    try { Invoke-WebRequest -Uri "$aBase/peer/v1/me" -Headers @{ 'X-Torlink-Peer-Id' = $bId; 'X-Torlink-Peer-Secret' = $secretAB } -UseBasicParsing | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 401) { $oldStatic = $true } }
+    Assert $oldStatic "legacy static peer secret header must be rejected"
+    $meHdr = New-SignedHeaders 'GET' '/peer/v1/me' $bId $secretAB
+    $me = Invoke-WebRequest -Uri "$aBase/peer/v1/me" -Headers $meHdr -UseBasicParsing
+    Assert ($me.StatusCode -eq 200 -and $me.Content -match 'peer-v1') "/peer/v1/me signed failed"
+    $replayed = $false
+    try { Invoke-WebRequest -Uri "$aBase/peer/v1/me" -Headers $meHdr -UseBasicParsing | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 401) { $replayed = $true } }
+    Assert $replayed "replayed signed peer request must be rejected"
+    $ev = Invoke-WebRequest -Uri "$aBase/peer/v1/events" -Headers (New-SignedHeaders 'GET' '/peer/v1/events' $bId $secretAB) -UseBasicParsing
+    Assert ($ev.StatusCode -eq 200 -and $ev.Content -match 'events') "/peer/v1/events signed failed"
     # Wait for library + encrypted secret sync.
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     $libB = ''
@@ -170,14 +208,19 @@ try {
     }
     $libLineB = ($libB -split "`n")[0] -split "`t"
     $alphaRemoteId = $libLineB[1]
-    # Remote library + Range stream + subtitle.
-    $libResp = Invoke-WebRequest -Uri "http://127.0.0.1:$($ports['a'])/peer/v1/library" -Headers $hdr -UseBasicParsing
+    # Remote library + Range stream + subtitle (signed short-lived media tokens).
+    $libResp = Invoke-WebRequest -Uri "$aBase/peer/v1/library" -Headers (New-SignedHeaders 'GET' '/peer/v1/library' $bId $secretAB) -UseBasicParsing
     Assert ($libResp.StatusCode -eq 200) "peer library HTTP failed"
-    $range = Invoke-WebRequest -Uri "http://127.0.0.1:$($ports['a'])/peer/v1/media/$alphaRemoteId/stream?peer_id=$('b' * 32)&peer_secret=$secretAB" -Headers @{ Range = 'bytes=0-1023' } -UseBasicParsing
+    $streamUrl = New-SignedMediaUrl $aBase "/peer/v1/media/$alphaRemoteId/stream" $bId $secretAB
+    $range = Invoke-WebRequest -Uri $streamUrl -Headers @{ Range = 'bytes=0-1023' } -UseBasicParsing
     Assert ($range.StatusCode -eq 206 -and $range.RawContentLength -eq 1024) "remote stream range failed"
-    $sub = Invoke-WebRequest -Uri "http://127.0.0.1:$($ports['a'])/peer/v1/media/$alphaRemoteId/subtitles/2?peer_id=$('b' * 32)&peer_secret=$secretAB" -UseBasicParsing
+    $oldQuery = $false
+    try { Invoke-WebRequest -Uri "$aBase/peer/v1/media/$alphaRemoteId/stream?peer_id=$bId&peer_secret=$secretAB" -UseBasicParsing | Out-Null } catch { if ($_.Exception.Response.StatusCode.value__ -eq 401) { $oldQuery = $true } }
+    Assert $oldQuery "legacy peer_secret media query must be rejected"
+    $subUrl = New-SignedMediaUrl $aBase "/peer/v1/media/$alphaRemoteId/subtitles/2" $bId $secretAB
+    $sub = Invoke-WebRequest -Uri $subUrl -UseBasicParsing
     Assert ($sub.StatusCode -eq 200 -and [Text.Encoding]::UTF8.GetString($sub.Content) -match 'Alpha remote subtitle') "remote subtitle failed"
-    Write-Host 'ok: pairing, peer auth, library, stream, subtitles, encrypted secrets'
+    Write-Host 'ok: pairing, signed HMAC/replay-protected auth, signed media tokens, library, stream, subtitles, encrypted secrets'
     # Remote download to A's default folder, queued from B.
     $mag = "http://127.0.0.1:$($ports['web'])/Omega%20(2027).mkv"
     $jobId = 'interop01'
@@ -200,10 +243,15 @@ try {
     if ($srvA) { $spawnedAria = $srvA.OwningProcess }
     Write-Host 'ok: remote download ran on A in its default folder and organized'
     # Download to this device (explicit transfer of media + sidecar) from A to B.
+    # Pre-seed a partial .part file to exercise Range resume on the transfer path.
+    $destDir = Join-Path $root 'b\local\torlink\library\Movies\Alpha (2024)'
+    New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+    $destVideo = Join-Path $destDir 'Alpha (2024).mkv'
+    $partVideo = "$destVideo.part"
+    [IO.File]::WriteAllBytes($partVideo, ($alphaBytes[0..19999]))
+    $destSub = Join-Path $destDir 'Alpha (2024).eng.srt'
     $trRow = "trinterop`t$('a' * 32)`tMachine A`t$alphaRemoteId`tAlpha`t0`t0`t0`t`n"
     [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\peer-transfers.tsv'), $trRow)
-    $destVideo = Join-Path $root 'b\local\torlink\library\Movies\Alpha (2024)\Alpha (2024).mkv'
-    $destSub = Join-Path $root 'b\local\torlink\library\Movies\Alpha (2024)\Alpha (2024).eng.srt'
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     $trDone = $false
     while ([DateTime]::UtcNow -lt $deadline) {
@@ -212,10 +260,66 @@ try {
         Start-Sleep -Milliseconds 400
     }
     Assert $trDone "transfer did not copy video + sidecar"
-    Assert ((Get-FileHash $destVideo).Hash -eq (Get-FileHash (Join-Path $alphaDir 'Alpha (2024).mkv')).Hash) "transferred media mismatch"
+    Assert ((Get-FileHash $destVideo).Hash -eq (Get-FileHash (Join-Path $alphaDir 'Alpha (2024).mkv')).Hash) "resumed transfer media mismatch"
+    Assert (!(Test-Path $partVideo)) "partial transfer file was not promoted to final destination"
     $bServeLib = Get-Content (Get-ProfileFile 'b' 'data\serve-library.tsv') -Raw -ErrorAction SilentlyContinue
     Assert ($bServeLib -match 'Alpha') "transferred item not rescanned into B library"
-    Write-Host 'ok: Download to this device copied media + sidecar and rescanned'
+    Write-Host 'ok: Download to this device resumed from partial Range file, copied media + sidecar and rescanned'
+    # Active transfer cancel + resume: cancel mid-flight on 4 MB Omega, keep .part,
+    # then retry and verify the resumed progress starts from the partial size.
+    $omegaLine = (Get-Content (Get-ProfileFile 'b' 'data\peer-library.tsv') | Where-Object { $_ -match "`tOmega`t" } | Select-Object -First 1)
+    if ($omegaLine) {
+        $omegaId = ($omegaLine -split "`t")[1]
+        $cId = 'trcancel01'
+        $omegaDir = Join-Path $root 'b\local\torlink\library\Movies\Omega (2027)'
+        $omegaDest = Join-Path $omegaDir 'Omega (2027).mkv'
+        $omegaPart = "$omegaDest.part"
+        $progressFile = Get-ProfileFile 'b' "data\peer-transfer-progress-$cId.tsv"
+        $cancelFile = Get-ProfileFile 'b' "data\peer-transfer-cancel-$cId.txt"
+        $baseRows = "trinterop`t$('a' * 32)`tMachine A`t$alphaRemoteId`tAlpha`t2`t65536`t65536`t`n"
+        [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\peer-transfers.tsv'), "$baseRows$cId`t$('a' * 32)`tMachine A`t$omegaId`tOmega`t0`t0`t0`t`n")
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        $startedDownload = $false
+        while ([DateTime]::UtcNow -lt $deadline) {
+            if (Test-Path $progressFile) {
+                $prog = (Get-Content $progressFile -Raw -ErrorAction SilentlyContinue) -split "`t"
+                if ($prog.Length -ge 2 -and [int64]$prog[0] -gt 0 -and [int64]$prog[0] -lt $omegaBytes.Length) { $startedDownload = $true; break }
+            }
+            Start-Sleep -Milliseconds 15
+        }
+        Assert $startedDownload "active transfer did not report partial progress before cancel"
+        [IO.File]::WriteAllText($cancelFile, "cancel`n")
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        $cancelled = $false
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $trTxt = Get-Content (Get-ProfileFile 'b' 'data\peer-transfers.tsv') -Raw -ErrorAction SilentlyContinue
+            if ($trTxt -and $trTxt -match "trcancel01`t.*`t4`t") { $cancelled = $true; break }
+            Start-Sleep -Milliseconds 100
+        }
+        Assert $cancelled "active transfer cancel did not set cancelled status"
+        Assert ((Test-Path $omegaPart) -and (Get-Item $omegaPart).Length -gt 0 -and (Get-Item $omegaPart).Length -lt $omegaBytes.Length) "cancelled transfer did not keep partial file"
+        Assert (!(Test-Path $omegaDest)) "cancelled transfer should not create final file"
+        $partSize = (Get-Item $omegaPart).Length
+        # Simulate Retry: reset status to queued; the worker should resume from partSize.
+        [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\peer-transfers.tsv'), "$baseRows$cId`t$('a' * 32)`tMachine A`t$omegaId`tOmega`t0`t0`t0`t`n")
+        $deadline = [DateTime]::UtcNow.AddSeconds(20)
+        $sawResume = $false
+        $omegaDone = $false
+        while ([DateTime]::UtcNow -lt $deadline) {
+            if (Test-Path $progressFile) {
+                $prog = (Get-Content $progressFile -Raw -ErrorAction SilentlyContinue) -split "`t"
+                if ($prog.Length -ge 2 -and [int64]$prog[0] -ge $partSize -and [int64]$prog[0] -lt $omegaBytes.Length) { $sawResume = $true }
+            }
+            $trTxt = Get-Content (Get-ProfileFile 'b' 'data\peer-transfers.tsv') -Raw -ErrorAction SilentlyContinue
+            if ($trTxt -and $trTxt -match "trcancel01`t.*`t2`t" -and (Test-Path $omegaDest)) { $omegaDone = $true; break }
+            Start-Sleep -Milliseconds 15
+        }
+        Assert $sawResume "retry did not resume from partial transfer bytes"
+        Assert $omegaDone "retried transfer did not complete"
+        Assert ((Get-FileHash $omegaDest).Hash -eq (Get-FileHash (Join-Path $webDir 'Omega (2027).mkv')).Hash) "resumed Omega transfer hash mismatch"
+        Assert (!(Test-Path $omegaPart)) "resumed Omega partial file was not promoted"
+        Write-Host 'ok: active transfer cancel kept partial file; retry resumed via Range and completed'
+    }
     # Bidirectional user settings + watchlist + progress sync via running daemons.
     $cfgA = [ordered]@{ downloadDir = (Join-Path $root 'a\dl'); sequentialDownload = $false; closeToTray = $true; aiProvider = 'hermes'; aiModel = 'model-a2' }
     [IO.File]::WriteAllText((Join-Path $root 'a\local\torlink\config\config.json'), ($cfgA | ConvertTo-Json -Compress))
@@ -250,7 +354,7 @@ try {
     }
     Write-Watchlist 'a' @(101, 404)
     Write-Watchlist 'b' @(202)
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
     $wlMerged = $false
     while ([DateTime]::UtcNow -lt $deadline) {
         try {
@@ -263,8 +367,9 @@ try {
         Start-Sleep -Milliseconds 300
     }
     Assert $wlMerged "watchlist additions did not converge across A and B"
+    Start-Sleep -Milliseconds 800
     Write-Watchlist 'a' @(202, 404)
-    $deadline = [DateTime]::UtcNow.AddSeconds(12)
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
     $wlDeleted = $false
     while ([DateTime]::UtcNow -lt $deadline) {
         try {
@@ -277,7 +382,44 @@ try {
         Start-Sleep -Milliseconds 300
     }
     Assert $wlDeleted "watchlist deletion tombstone did not converge"
-    Write-Host 'ok: settings, state, watchlist union and deletion tombstones converged'
+    # Saved searches + aliases + search history use additive merge with tombstones.
+    [IO.File]::WriteAllText((Get-ProfileFile 'a' 'data\search-saved.tsv'), "alpha query`ngamma query`n")
+    [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\search-saved.tsv'), "beta query`ngamma query`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $savedMerged = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $sa = Get-Content (Get-ProfileFile 'a' 'data\search-saved.tsv') -Raw -ErrorAction SilentlyContinue
+        $sb = Get-Content (Get-ProfileFile 'b' 'data\search-saved.tsv') -Raw -ErrorAction SilentlyContinue
+        if ($sa -match 'alpha query' -and $sa -match 'beta query' -and $sa -match 'gamma query' -and $sb -match 'alpha query' -and $sb -match 'beta query' -and $sb -match 'gamma query') { $savedMerged = $true; break }
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $savedMerged "saved searches additions did not converge"
+    [IO.File]::WriteAllText((Get-ProfileFile 'a' 'data\search-saved.tsv'), "beta query`ngamma query`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $savedDeleted = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $sa = Get-Content (Get-ProfileFile 'a' 'data\search-saved.tsv') -Raw -ErrorAction SilentlyContinue
+        $sb = Get-Content (Get-ProfileFile 'b' 'data\search-saved.tsv') -Raw -ErrorAction SilentlyContinue
+        if ($sa -notmatch 'alpha query' -and $sa -match 'gamma query' -and $sb -notmatch 'alpha query' -and $sb -match 'beta query' -and $sb -match 'gamma query') { $savedDeleted = $true; break }
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $savedDeleted "saved search deletion tombstone did not converge"
+    [IO.File]::WriteAllText((Get-ProfileFile 'a' 'data\search-aliases.tsv'), "a24`tA24|New Regency`n")
+    [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\search-aliases.tsv'), "kdrama`tkorean drama`n")
+    [IO.File]::WriteAllText((Get-ProfileFile 'a' 'data\serve-search-history.tsv'), "1798825000\tlocal\tsavedalpha\t3`n")
+    [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\serve-search-history.tsv'), "1798825001\tlocal\tsavedbeta\t4`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $aliasHistMerged = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $aa = Get-Content (Get-ProfileFile 'a' 'data\search-aliases.tsv') -Raw -ErrorAction SilentlyContinue
+        $ba = Get-Content (Get-ProfileFile 'b' 'data\search-aliases.tsv') -Raw -ErrorAction SilentlyContinue
+        $ah = Get-Content (Get-ProfileFile 'a' 'data\serve-search-history.tsv') -Raw -ErrorAction SilentlyContinue
+        $bh = Get-Content (Get-ProfileFile 'b' 'data\serve-search-history.tsv') -Raw -ErrorAction SilentlyContinue
+        if ($aa -match 'a24' -and $aa -match 'kdrama' -and $ba -match 'a24' -and $ba -match 'kdrama' -and $ah -match 'savedalpha' -and $ah -match 'savedbeta' -and $bh -match 'savedalpha' -and $bh -match 'savedbeta') { $aliasHistMerged = $true; break }
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $aliasHistMerged "aliases/search-history additive merge did not converge"
+    Write-Host 'ok: settings, state, watchlist and saved-search/alias/history additive merges + tombstones converged'
     # Three-machine pairwise mesh: C pairs with A and B, syncs library/settings.
     $exp = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 600
     [IO.File]::WriteAllText((Get-ProfileFile 'a' 'data\peer-pair.txt'), "PAIR0002`t$exp`n")

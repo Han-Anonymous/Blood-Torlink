@@ -176,6 +176,7 @@ pub enum Msg {
     PeerUseCandidate(str),
     PeerRetryRemote(str),
     PeerRetryTransfer(str),
+    PeerCancelTransfer(str),
     PeerSetDest(str),
     PeerPauseRemote(str),
     PeerResumeRemote(str),

@@ -1,9 +1,9 @@
 # Torlink Multi-Machine Interop Plan
 
 Last updated: 2027-01-02
-Status: **Implemented - shipped in v0.12.28**
-Baseline: **v0.12.28**, server API **12**
-Server API: **12** (peer API included)
+Status: **Implemented - shipped in v0.12.29**
+Baseline: **v0.12.29**, server API **13**
+Server API: **13** (peer API + HMAC/nonce/media-token auth included)
 
 Status legend: `[ ]` not started, `[~]` in progress, `[x]` done, `[!]` blocked.
 
@@ -158,7 +158,7 @@ GET  /peer/v1/events                  # or WebSocket live peer events
 - [x] Start peer listener with the always-on server daemon; ensure enabling a peer also runs the required daemon.
 - [x] Add Settings → **Machines** section: this device, Add machine, pairing UI, machine cards, status, revoke.
 - [x] Add peer status to server status/UI.
-- [x] Bump server API version to 12 for first peer server release.
+- [x] Bump server API version for peer server releases (12 for the first peer API; 13 for HMAC/replay-resistant auth and signed media tokens).
 - [x] Verify two isolated profiles pairing and health over localhost/Tailscale-style URLs.
 
 **Exit criteria:** two machines can pair, show online/offline state, revoke each other, and authenticate `/peer/v1/me`.
@@ -235,7 +235,7 @@ GET  /peer/v1/events                  # or WebSocket live peer events
 - [x] Transfer matching subtitle sidecars; preserve language/title metadata.
 - [x] Merge completed local location into canonical media entry; keep remote location unless user removes it.
 - [x] Never delete remote media automatically.
-- [x] Tests: transfer media + sidecar, local rescan/playback after transfer, duplicate merge, privacy checks; Range-capable endpoint verified, retry restarts transfer.
+- [x] Tests: transfer media + sidecar, local rescan/playback after transfer, duplicate merge, privacy checks; Range resume from `.part`, active cancel keeping partial bytes, and retry resuming via Range verified.
 
 **Exit criteria:** clicking **Download to this device** copies a remote item into the local library and it plays offline; no automatic media sync exists.
 
@@ -285,10 +285,10 @@ No blocking questions remain before Phase 0.
 | 2027-01-02 | Plan | Created multi-machine plan; locked pairwise mesh and remote default download folder decisions. | Planning only; no code changed. |
 | 2027-01-02 | Plan | Locked encrypted sync for TMDB/OpenSubtitles/AI secrets. | Planning only; no code changed. |
 | 2027-01-02 | Plan | Locked default conflict policy; locked remote download jobs to machine label only (no remote paths). | Planning only; no code changed. |
-
 | 2027-01-02 | Phase 0 | Implemented DPAPI peer store/pairing/auth, rate limits, revoke cleanup, /peer/v1/me|events, always-on daemon, Settings > Machines UI, QR pairing, Tailscale candidate discovery, API 12. | Two/three isolated profiles pair, authenticate /me (401 unauthenticated), show online/offline/last-sync, revoke, QR generation; unit + interop script PASS. |
 | 2027-01-02 | Phase 1 | Implemented remote download inbox/actions, remote default folder aria2 execution, Save-to selector, unified remote job cards (machine label only), offline queue/retry, remote organizer/rescan, retry. | Interop script sent download from B to A; A aria2 used isolated RPC port + A default folder, organized and rescanned library, B job reached Done and picked up remote item. |
 | 2027-01-02 | Phase 2 | Implemented remote-safe library catalog cache, canonical keys/merge/prefer local, Local Library source filter/badges, mpv remote Range stream + subtitle URLs + source label, offline cached catalog, state sync handoff. | Interop script verified B cached Alpha from A, /peer/v1/media Range 206 + subtitle 200, canonical merge/filter unit tests; remote playback path wired to mpv. |
 | 2027-01-02 | Phase 3 | Implemented LWW record store/baseline, daemon push/pull cursors, all sync domains, additive watchlist/playlist/not-interested/watched/recent union + tombstones, watch history union, encrypted TMDB/OpenSubtitles secret sync with DPAPI re-wrap, sync-ago status UI + Sync now. | Interop script verified secrets decrypt at B with no plaintext leaks, settings/state sync without overwriting local downloadDir, concurrent watchlist union + deletion convergence, 3-machine convergence. |
 | 2027-01-02 | Phase 4 | Implemented authenticated Download to this device (media + subtitle sidecars) into organized library, rescan, transfer cards with source/progress/retry, context action, no auto media sync/delete. | Interop script transferred Alpha + .eng.srt hash-matching source and rescanned into B library; remote source untouched. |
-| 2027-01-02 | Phase 5 | Tailscale candidate discovery, QR pairing, offline queue/retry for downloads/controls, 3-machine mesh test, docs/version/API release prep 0.12.28. Optional hub intentionally deferred. | lood check, lood test (47/47), lood lint (0 findings), scripts/build.ps1, scripts/test_peer_interop.ps1 PASS. |
+| 2027-01-02 | Phase 5 | Tailscale candidate discovery, QR pairing, offline queue/retry for downloads/controls, 3-machine mesh test, docs/version/API release prep 0.12.28. Optional hub intentionally deferred. | blood check, blood test (47/47), blood lint (0 findings), scripts/build.ps1, scripts/test_peer_interop.ps1 PASS. |
+| 2027-01-02 | Follow-up (v0.12.29) | Replaced static peer secrets in headers/query with HMAC-SHA256 signed API requests (method/path/query/timestamp/nonce/body) + 5-minute window + single-use nonce replay cache; media URLs now use short-lived path-bound signed tokens instead of query secrets; legacy headers/query rejected. Saved searches, aliases and search history now sync as additive unions with per-item tombstones/dedupe instead of whole-file LWW. Download-to-device writes to .part and resumes via HTTP Range; Cancel stops active/queued transfers keeping partial bytes, retry resumes from offset, live progress shown via progress file. Server API bumped to 13. | Unit tests 48/48 incl. HMAC RFC 4231 vector, saved-search tombstone merge, watchlist tombstones; interop script verifies signed auth, nonce replay rejection, legacy static secret rejection, signed media tokens, saved searches/aliases/search-history merge + deletion, active cancel + partial keep + resumed retry with Range progress, 3-machine mesh. |

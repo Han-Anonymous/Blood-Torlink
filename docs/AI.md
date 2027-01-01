@@ -46,6 +46,8 @@ torlink-cli help
 # Peer mesh automation/test modes (desktop exe; use an isolated LOCALAPPDATA for tests)
 torlink.exe --peer-pair http://100.x.y.z:8096 <pairing-code> http://100.a.b.c:8096
 torlink.exe --peer-sync-once
+# Peer HTTP requests are HMAC-SHA256 signed with timestamp/nonce replay protection;
+# media URLs use short-lived signed tokens, never a static peer secret in the URL.
 ```
 
 ### What each area does

@@ -1182,13 +1182,15 @@ fn draw_remote_download_card(s: AppState, d: RemotePeerDownload, i: u64, mut v: 
 }
 
 fn draw_transfer_card(s: AppState, t: PeerTransfer, i: u64, mut v: ui.View<Msg>) {
-    let done = t.status == 2u64
-    let failed = t.status == 3u64
-    let stc = if done { c_good() } else if failed { c_bad() } else { c_accent2() }
-    let status_lbl = if done { "On this device" } else if failed { "Failed" } else if t.status == 1u64 { "Copying" } else { "Queued" }
+    let done = t.status == PEER_TRANSFER_DONE
+    let failed = t.status == PEER_TRANSFER_FAILED
+    let canceled = t.status == PEER_TRANSFER_CANCELED
+    let active = t.status == PEER_TRANSFER_QUEUED || t.status == PEER_TRANSFER_DOWNLOADING
+    let stc = if done { c_good() } else if failed { c_bad() } else if canceled { c_muted() } else { c_accent2() }
+    let status_lbl = if done { "On this device" } else if failed { "Failed" } else if canceled { "Cancelled" } else if t.status == PEER_TRANSFER_DOWNLOADING { "Downloading" } else { "Queued" }
     let meta_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_muted())
     let frac: f32 = if t.total_bytes > 0u64 { (t.done_bytes.to_f32() / t.total_bytes.to_f32()).clamp(0.0, 1.0) } else { 0.0 }
-    let stats = if done { "Copied to the local app library with sidecars".clone() } else if failed { if t.error.is_empty() { "Transfer failed".clone() } else { truncate(t.error.clone(), 80u64) } } else if t.total_bytes > 0u64 { "${format_bytes(t.done_bytes)} of ${format_bytes(t.total_bytes)}".clone() } else { "Waiting for the peer daemon..." .clone() }
+    let stats = if done { "Copied to the local app library with sidecars".clone() } else if failed { if t.error.is_empty() { "Transfer failed".clone() } else { truncate(t.error.clone(), 80u64) } } else if canceled { "Cancelled - partial data kept for resume".clone() } else if t.total_bytes > 0u64 { "${format_bytes(t.done_bytes)} of ${format_bytes(t.total_bytes)}".clone() } else { "Waiting for the peer daemon...".clone() }
     v.row("tr_${i}", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 10.0, pad: ui.Insets.xy(11.0, 9.0), animate: true }) }) { mut v =>
         icon_tile(mut v, "tr_ic", if done { "checkmark.circle.fill" } else { "arrow.down.circle" }, stc.scale_alpha(0.13), stc, 34.0, 9.0)
         v.col("tr_body", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
@@ -1201,7 +1203,10 @@ fn draw_transfer_card(s: AppState, t: PeerTransfer, i: u64, mut v: ui.View<Msg>)
                 if t.total_bytes > 0u64 { ui.kit.progress_bar(mut v, "tr_bar_${i}", frac, 260.0, .Dark) }
                 v.text("tr_stats", stats, meta_st)
                 v.space()
-                if failed {
+                if active {
+                    action_button(mut v, "tr_cancel_${i}", "xmark", "Cancel", .Hug, 28.0, 2u64, .PeerCancelTransfer(t.id.clone()))
+                }
+                if failed || canceled {
                     action_button(mut v, "tr_retry_${i}", "arrow.clockwise", "Retry", .Hug, 28.0, 1u64, .PeerRetryTransfer(t.id.clone()))
                 }
             }

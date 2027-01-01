@@ -110,6 +110,37 @@ __declspec(dllexport) int32_t torlink_pbkdf2_hex(const uint8_t *pw, size_t pw_le
     return 64;
 }
 
+__declspec(dllexport) int32_t torlink_secret_hmac_hex(const uint8_t *key, size_t key_len,
+                                                       const uint8_t *msg, size_t msg_len,
+                                                       char *out, size_t out_cap) {
+    if (!out || out_cap < 65 || !key || key_len == 0 || key_len > 4096) return -1;
+    if (!msg && msg_len > 0) return -1;
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    int32_t result = -1;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL,
+                                    BCRYPT_ALG_HANDLE_HMAC_FLAG) == 0) {
+        if (BCryptCreateHash(hAlg, &hHash, NULL, 0, (PUCHAR)key, (ULONG)key_len, 0) == 0) {
+            uint8_t digest[32];
+            int ok = 1;
+            if (msg_len > 0 && BCryptHashData(hHash, (PUCHAR)msg, (ULONG)msg_len, 0) != 0) ok = 0;
+            if (ok && BCryptFinishHash(hHash, digest, 32, 0) == 0) {
+                static const char *hex = "0123456789abcdef";
+                for (int i = 0; i < 32; i++) {
+                    out[i * 2] = hex[(digest[i] >> 4) & 0xf];
+                    out[i * 2 + 1] = hex[digest[i] & 0xf];
+                }
+                out[64] = 0;
+                result = 64;
+                SecureZeroMemory(digest, sizeof(digest));
+            }
+            BCryptDestroyHash(hHash);
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    return result;
+}
+
 /* ---------------- single instance ---------------- */
 
 static HANDLE g_ui_mutex = NULL;

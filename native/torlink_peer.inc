@@ -14,6 +14,9 @@
 
 extern int32_t torlink_dpapi_protect(const uint8_t *plain, size_t plain_len, uint8_t *out, size_t out_cap);
 extern int32_t torlink_dpapi_unprotect(const uint8_t *blob, size_t blob_len, uint8_t *out, size_t out_cap);
+extern int32_t torlink_secret_hmac_hex(const uint8_t *key, size_t key_len,
+                                       const uint8_t *msg, size_t msg_len,
+                                       char *out, size_t out_cap);
 
 #define PEER_MAX_RECORDS 4096
 #define PEER_MAX_REC_LEN 512
@@ -206,38 +209,115 @@ static PeerRec *peer_find(PeerRec *all, int n, const char *id) {
     return NULL;
 }
 
-static int peer_auth_request(const Req *r, PeerRec *who) {
-    char pid[128] = "", psec[256] = "";
-    req_header(r, "X-Torlink-Peer-Id", pid, sizeof(pid));
-    req_header(r, "X-Torlink-Peer-Secret", psec, sizeof(psec));
-    if (!pid[0]) req_query(r, "peer_id", pid, sizeof(pid));
-    if (!psec[0]) req_query(r, "peer_secret", psec, sizeof(psec));
-    if (!pid[0] || !psec[0]) {
-        char auth[512] = "";
-        if (req_header(r, "Authorization", auth, sizeof(auth))) {
-            const char *p = auth;
-            while (*p == ' ') p++;
-            if (starts_withi(p, "Peer ")) {
-                p += 5;
-                while (*p == ' ') p++;
-                const char *colon = strchr(p, ':');
-                if (colon) {
-                    size_t idl = (size_t)(colon - p);
-                    if (idl > 0 && idl < sizeof(pid)) {
-                        memcpy(pid, p, idl);
-                        pid[idl] = 0;
-                        copy_str(psec, sizeof(psec), colon + 1);
-                    }
-                }
+static int peer_ct_hex_eq(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la != lb || la == 0) return 0;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < la; i++) {
+        diff |= (unsigned char)(tolower((unsigned char)a[i]) ^ tolower((unsigned char)b[i]));
+    }
+    return diff == 0;
+}
+
+static int peer_hmac_verify(const char *secret, const char *msg, size_t msg_len, const char *sig) {
+    if (!secret || !secret[0] || !sig || strlen(sig) != 64) return 0;
+    char want[96];
+    int32_t n = torlink_secret_hmac_hex((const uint8_t *)secret, strlen(secret),
+                                        (const uint8_t *)msg, msg_len, want, sizeof(want));
+    if (n != 64) return 0;
+    return peer_ct_hex_eq(want, sig);
+}
+
+#define PEER_NONCE_CAP 1024
+typedef struct {
+    char peer[64];
+    char nonce[128];
+    int64_t until;
+} PeerNonce;
+static PeerNonce g_peer_nonces[PEER_NONCE_CAP];
+static int g_peer_nonce_next = 0;
+
+static int peer_nonce_accept(const char *peer, const char *nonce, int64_t now) {
+    int dup = 0;
+    int slot = -1;
+    if (g_lock_init) EnterCriticalSection(&g_lock);
+    for (int i = 0; i < PEER_NONCE_CAP; i++) {
+        if (g_peer_nonces[i].until > now) {
+            if (strcmp(g_peer_nonces[i].peer, peer) == 0 && strcmp(g_peer_nonces[i].nonce, nonce) == 0) {
+                dup = 1;
+                break;
             }
+        } else if (slot < 0) {
+            slot = i;
         }
     }
-    if (!pid[0] || !psec[0]) return 0;
+    if (!dup) {
+        if (slot < 0) {
+            slot = g_peer_nonce_next;
+            g_peer_nonce_next = (g_peer_nonce_next + 1) % PEER_NONCE_CAP;
+        }
+        memset(&g_peer_nonces[slot], 0, sizeof(g_peer_nonces[slot]));
+        copy_str(g_peer_nonces[slot].peer, sizeof(g_peer_nonces[slot].peer), peer);
+        copy_str(g_peer_nonces[slot].nonce, sizeof(g_peer_nonces[slot].nonce), nonce);
+        g_peer_nonces[slot].until = now + 600;
+    }
+    if (g_lock_init) LeaveCriticalSection(&g_lock);
+    return !dup;
+}
+
+static int peer_auth_signed_request(const Req *r, PeerRec *who) {
+    char pid[128] = "", tsb[32] = "", nonce[128] = "", sig[128] = "";
+    if (!req_header(r, "X-Torlink-Peer-Id", pid, sizeof(pid))) return 0;
+    if (!req_header(r, "X-Torlink-Timestamp", tsb, sizeof(tsb))) return 0;
+    if (!req_header(r, "X-Torlink-Nonce", nonce, sizeof(nonce))) return 0;
+    if (!req_header(r, "X-Torlink-Signature", sig, sizeof(sig))) return 0;
+    if (!pid[0] || !tsb[0] || !nonce[0] || !sig[0]) return 0;
+    size_t nl = strlen(nonce);
+    if (nl < 16 || nl > 127) return 0;
+    int64_t ts = strtoll(tsb, NULL, 10);
+    int64_t now = (int64_t)time(NULL);
+    if (ts < now - 300 || ts > now + 300) return 0;
     PeerRec peers[32];
     int n = peer_load_all(peers, 32);
     PeerRec *p = peer_find(peers, n, pid);
     if (!p || !p->secret[0]) return 0;
-    if (!streqi(p->secret, psec)) return 0;
+    const char *body = r->body ? r->body : "";
+    size_t body_len = r->body ? r->body_len : 0;
+    size_t need = strlen(r->method) + strlen(r->path) + strlen(r->query) + strlen(tsb) + nl + body_len + 16;
+    char *msg = (char *)malloc(need);
+    if (!msg) return 0;
+    int m = snprintf(msg, need, "%s\n%s\n%s\n%s\n%s\n", r->method, r->path, r->query, tsb, nonce);
+    if (m < 0 || (size_t)m + body_len >= need) { free(msg); return 0; }
+    if (body_len > 0) memcpy(msg + m, body, body_len);
+    size_t total = (size_t)m + body_len;
+    int ok = peer_hmac_verify(p->secret, msg, total, sig);
+    free(msg);
+    if (!ok) return 0;
+    if (!peer_nonce_accept(p->id, nonce, now)) return 0;
+    if (who) *who = *p;
+    return 1;
+}
+
+static int peer_auth_media_token(const Req *r, PeerRec *who) {
+    char pid[128] = "", expb[32] = "", nonce[128] = "", sig[128] = "";
+    if (!req_query(r, "peer_id", pid, sizeof(pid))) return 0;
+    if (!req_query(r, "exp", expb, sizeof(expb))) return 0;
+    if (!req_query(r, "nonce", nonce, sizeof(nonce))) return 0;
+    if (!req_query(r, "sig", sig, sizeof(sig))) return 0;
+    if (!pid[0] || !expb[0] || !nonce[0] || !sig[0]) return 0;
+    size_t nl = strlen(nonce);
+    if (nl < 16 || nl > 127) return 0;
+    int64_t exp = strtoll(expb, NULL, 10);
+    int64_t now = (int64_t)time(NULL);
+    if (exp <= now || exp > now + 7200) return 0;
+    PeerRec peers[32];
+    int n = peer_load_all(peers, 32);
+    PeerRec *p = peer_find(peers, n, pid);
+    if (!p || !p->secret[0]) return 0;
+    char msg[4096];
+    int m = snprintf(msg, sizeof(msg), "media\n%s\n%s\n%s\n%s", pid, r->path, expb, nonce);
+    if (m <= 0 || (size_t)m >= sizeof(msg)) return 0;
+    if (!peer_hmac_verify(p->secret, msg, (size_t)m, sig)) return 0;
     if (who) *who = *p;
     return 1;
 }
@@ -765,7 +845,11 @@ static void handle_peer_api(Req *r, char segs[TSERVER_MAX_SEGS][256], int nseg) 
     }
     PeerRec who;
     memset(&who, 0, sizeof(who));
-    if (!peer_auth_request(r, &who)) {
+    int peer_authed = peer_auth_signed_request(r, &who);
+    if (!peer_authed && nseg >= 3 && streqi(segs[2], "media")) {
+        peer_authed = peer_auth_media_token(r, &who);
+    }
+    if (!peer_authed) {
         peer_note_auth_fail();
         respond_json_err(r->sock, 401, "Peer authentication required");
         return;
@@ -861,20 +945,72 @@ __declspec(dllexport) int32_t torlink_peer_decrypt(const uint8_t *cipher, size_t
 }
 
 /* Stream an HTTP(S) URL to a local file with WinHTTP (used by Download to this
- * device). Returns bytes written or <=0 on failure. */
-__declspec(dllexport) int64_t torlink_peer_download_file(const uint8_t *url, size_t url_len,
-                                                         const uint8_t *headers, size_t headers_len,
-                                                         const uint8_t *dest, size_t dest_len) {
+ * device). Supports Range resume into a partial file, cancellation via a marker
+ * file, and live progress (`done\ttotal`) written to a progress file.
+ * Returns final bytes on disk, -2 when cancelled, or <=0 on failure. */
+static void peer_write_transfer_progress_w(const wchar_t *wprogress, int64_t done, int64_t total) {
+    if (!wprogress || !wprogress[0]) return;
+    HANDLE h = CreateFileW(wprogress, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char line[80];
+    int n = snprintf(line, sizeof(line), "%lld\t%lld\n", (long long)done, (long long)total);
+    DWORD wrote = 0;
+    if (n > 0) WriteFile(h, line, (DWORD)n, &wrote, NULL);
+    CloseHandle(h);
+}
+
+static int64_t peer_file_size_w(const wchar_t *path) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &d)) return 0;
+    if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return 0;
+    LARGE_INTEGER li;
+    li.HighPart = (LONG)d.nFileSizeHigh;
+    li.LowPart = d.nFileSizeLow;
+    return (int64_t)li.QuadPart;
+}
+
+static int peer_cancel_marker_w(const wchar_t *wcancel) {
+    if (!wcancel || !wcancel[0]) return 0;
+    return GetFileAttributesW(wcancel) != INVALID_FILE_ATTRIBUTES;
+}
+
+__declspec(dllexport) int64_t torlink_peer_download_file_ex(const uint8_t *url, size_t url_len,
+                                                            const uint8_t *headers, size_t headers_len,
+                                                            const uint8_t *dest, size_t dest_len,
+                                                            const uint8_t *progress, size_t progress_len,
+                                                            const uint8_t *cancel, size_t cancel_len) {
     if (!url || url_len == 0 || url_len > 1800 || !dest || dest_len == 0 || dest_len > 1500) return -1;
-    char url8[1900], dest8[1600];
+    char url8[1900], dest8[1600], prog8[1600] = "", canc8[1600] = "";
     memcpy(url8, url, url_len); url8[url_len] = 0;
     memcpy(dest8, dest, dest_len); dest8[dest_len] = 0;
-    wchar_t *wurl = NULL, *wdest = NULL;
+    if (progress && progress_len > 0 && progress_len < sizeof(prog8)) {
+        memcpy(prog8, progress, progress_len); prog8[progress_len] = 0;
+    }
+    if (cancel && cancel_len > 0 && cancel_len < sizeof(canc8)) {
+        memcpy(canc8, cancel, cancel_len); canc8[cancel_len] = 0;
+    }
+    wchar_t *wurl = NULL, *wdest = NULL, *wprog = NULL, *wcanc = NULL;
     if (!utf8_to_wide_alloc(url8, &wurl) || !utf8_to_wide_alloc(dest8, &wdest)) {
         if (wurl) free(wurl);
         if (wdest) free(wdest);
         return -1;
     }
+    if (prog8[0]) utf8_to_wide_alloc(prog8, &wprog);
+    if (canc8[0]) utf8_to_wide_alloc(canc8, &wcanc);
+    if (peer_cancel_marker_w(wcanc)) {
+        free(wurl); free(wdest);
+        if (wprog) free(wprog);
+        if (wcanc) free(wcanc);
+        return -2;
+    }
+    DWORD delay_ms = 0;
+    char env_delay[32] = "";
+    if (GetEnvironmentVariableA("TORLINK_PEER_TRANSFER_CHUNK_DELAY_MS", env_delay, sizeof(env_delay)) > 0) {
+        int dv = atoi(env_delay);
+        if (dv > 0 && dv <= 5000) delay_ms = (DWORD)dv;
+    }
+    int64_t existing = peer_file_size_w(wdest);
     URL_COMPONENTS uc;
     memset(&uc, 0, sizeof(uc));
     uc.dwStructSize = sizeof(uc);
@@ -895,6 +1031,12 @@ __declspec(dllexport) int64_t torlink_peer_download_file(const uint8_t *url, siz
                                                        WINHTTP_DEFAULT_ACCEPT_TYPES,
                                                        uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
                 if (request) {
+                    if (existing > 0) {
+                        wchar_t range_hdr[128];
+                        swprintf(range_hdr, 128, L"Range: bytes=%lld-", (long long)existing);
+                        WinHttpAddRequestHeaders(request, range_hdr, (DWORD)-1L,
+                                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+                    }
                     LPCWSTR hdrs = WINHTTP_NO_ADDITIONAL_HEADERS;
                     DWORD hdr_len = 0;
                     wchar_t *whdr = NULL;
@@ -913,16 +1055,43 @@ __declspec(dllexport) int64_t torlink_peer_download_file(const uint8_t *url, siz
                         DWORD status = 0, sl = sizeof(status);
                         WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &sl, WINHTTP_NO_HEADER_INDEX);
-                        if (status >= 200 && status < 300) {
+                        int resume = 0;
+                        if (existing > 0 && status == 206) resume = 1;
+                        else if (status >= 200 && status < 300) resume = 0;
+                        else if (existing > 0 && status == 416) resume = 2;
+                        else resume = -1;
+                        if (resume == 2) {
+                            peer_write_transfer_progress_w(wprog, existing, existing);
+                            result = existing;
+                        }
+                        if (resume >= 0 && resume != 2) {
+                            DWORD clen = 0, csz = sizeof(clen);
+                            int64_t total = 0;
+                            if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                                                    WINHTTP_HEADER_NAME_BY_INDEX, &clen, &csz, WINHTTP_NO_HEADER_INDEX)) {
+                                total = clen;
+                            }
+                            if (resume && total > 0) total += existing;
                             create_dirs_for_w(wdest);
-                            HANDLE fh = CreateFileW(wdest, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                            HANDLE fh = CreateFileW(wdest, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                                    NULL, resume ? OPEN_ALWAYS : CREATE_ALWAYS,
                                                     FILE_ATTRIBUTE_NORMAL, NULL);
                             if (fh != INVALID_HANDLE_VALUE) {
+                                int64_t done = resume ? existing : 0;
+                                if (resume) {
+                                    LARGE_INTEGER pos;
+                                    pos.QuadPart = existing;
+                                    SetFilePointerEx(fh, pos, NULL, FILE_BEGIN);
+                                    SetEndOfFile(fh);
+                                }
+                                peer_write_transfer_progress_w(wprog, done, total);
+                                DWORD last_prog = GetTickCount();
                                 char *buf = (char *)malloc(65536);
+                                int ok = 1, canceled = 0;
                                 if (buf) {
-                                    int64_t total = 0;
-                                    int ok = 1;
                                     for (;;) {
+                                        if (peer_cancel_marker_w(wcanc)) { canceled = 1; break; }
+                                        if (delay_ms > 0) Sleep(delay_ms);
                                         DWORD avail = 0;
                                         if (!WinHttpQueryDataAvailable(request, &avail)) { ok = 0; break; }
                                         if (avail == 0) break;
@@ -931,14 +1100,29 @@ __declspec(dllexport) int64_t torlink_peer_download_file(const uint8_t *url, siz
                                         if (!WinHttpReadData(request, buf, want, &got) || got == 0) { ok = 0; break; }
                                         DWORD wrote = 0;
                                         if (!WriteFile(fh, buf, got, &wrote, NULL) || wrote != got) { ok = 0; break; }
-                                        total += (int64_t)wrote;
+                                        done += (int64_t)wrote;
+                                        if (total <= 0) total = done;
+                                        DWORD now_prog = GetTickCount();
+                                        if (now_prog - last_prog >= 200) {
+                                            peer_write_transfer_progress_w(wprog, done, total);
+                                            last_prog = now_prog;
+                                        }
                                     }
                                     free(buf);
-                                    CloseHandle(fh);
-                                    if (ok && total > 0) result = total;
-                                    else DeleteFileW(wdest);
                                 } else {
-                                    CloseHandle(fh);
+                                    ok = 0;
+                                }
+                                CloseHandle(fh);
+                                if (canceled) {
+                                    peer_write_transfer_progress_w(wprog, done, total);
+                                    result = -2;
+                                } else if (ok) {
+                                    if (total <= 0) total = done;
+                                    peer_write_transfer_progress_w(wprog, done, total);
+                                    result = done;
+                                } else {
+                                    peer_write_transfer_progress_w(wprog, done, total);
+                                    result = -1;
                                 }
                             }
                         }
@@ -952,9 +1136,42 @@ __declspec(dllexport) int64_t torlink_peer_download_file(const uint8_t *url, siz
     }
     free(wurl);
     free(wdest);
+    if (wprog) free(wprog);
+    if (wcanc) free(wcanc);
     return result;
 }
 
+__declspec(dllexport) int64_t torlink_peer_download_file(const uint8_t *url, size_t url_len,
+                                                         const uint8_t *headers, size_t headers_len,
+                                                         const uint8_t *dest, size_t dest_len) {
+    return torlink_peer_download_file_ex(url, url_len, headers, headers_len, dest, dest_len,
+                                         NULL, 0, NULL, 0);
+}
+
+__declspec(dllexport) int32_t torlink_peer_move_file(const uint8_t *src, size_t src_len,
+                                                     const uint8_t *dst, size_t dst_len) {
+    if (!src || src_len == 0 || src_len > 1500 || !dst || dst_len == 0 || dst_len > 1500) return 0;
+    char s8[1600], d8[1600];
+    memcpy(s8, src, src_len); s8[src_len] = 0;
+    memcpy(d8, dst, dst_len); d8[dst_len] = 0;
+    wchar_t *ws = NULL, *wd = NULL;
+    if (!utf8_to_wide_alloc(s8, &ws) || !utf8_to_wide_alloc(d8, &wd)) {
+        if (ws) free(ws);
+        if (wd) free(wd);
+        return 0;
+    }
+    create_dirs_for_w(wd);
+    int ok = 0;
+    if (MoveFileExW(ws, wd, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        ok = 1;
+    } else if (CopyFileW(ws, wd, FALSE)) {
+        DeleteFileW(ws);
+        ok = 1;
+    }
+    free(ws);
+    free(wd);
+    return ok;
+}
 /* Spawn a detached aria2c RPC daemon when none is listening on the Torlink
  * local RPC port. Used by the headless peer daemon so remote downloads work
  * even when the desktop UI is closed. */

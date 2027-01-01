@@ -1388,7 +1388,7 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
     }
 }
 
-fn local_play_remote(mut s: AppState, it: LocalItem) -> bool needs { std.sys.Env, std.sys.Fs, Mpv, ServeSys, SecretSys, WebPlayer } {
+fn local_play_remote(mut s: AppState, it: LocalItem) -> bool needs { std.sys.Env, std.sys.Fs, Mpv, ServeSys, SecretSys, WebPlayer, std.sys.Clock } {
     if Mpv.available() != 1 {
         set_notice(mut s, "The native mpv player is required to stream from another machine.", 3u64)
         return false
@@ -1461,7 +1461,7 @@ fn local_play_remote(mut s: AppState, it: LocalItem) -> bool needs { std.sys.Env
     true
 }
 
-fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys } {
+fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys, std.sys.Clock } {
     if it.remote {
         let _ = local_play_remote(mut s, it);
         return
@@ -1559,6 +1559,9 @@ fn peer_ui_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, SecretSys } {
         s.peers = peer_load_peers()
         s.peer_downloads = peer_load_remote_downloads()
         s.peer_transfers = peer_load_transfers()
+    }
+    if s.ticks % 5u64 == 0u64 {
+        peer_transfer_apply_live(mut s.peer_transfers)
     }
     if s.ticks > 0u64 && s.ticks % 100u64 == 0u64 {
         s.local_items = local_library_with_peers()
@@ -3974,7 +3977,13 @@ fn handle_msg(
             if peer_retry_transfer(id.clone()) {
                 s.peer_transfers = peer_load_transfers()
                 let _ = ServeSys.launch_serve()
-                set_notice(mut s, "Retrying download to this device...", 1u64)
+                set_notice(mut s, "Retrying download to this device (resumes partial transfers)...", 1u64)
+            }
+        }
+        Msg.PeerCancelTransfer(id) => {
+            if peer_transfer_cancel(id.clone()) {
+                let _ = ServeSys.launch_serve()
+                set_notice(mut s, "Cancel requested for download to this device.", 0u64)
             }
         }
         Msg.PeerSetDest(dest) => {

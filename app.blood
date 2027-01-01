@@ -115,6 +115,7 @@ pub enum Msg {
     ServeGeneratePassword,
     ServeCopyUrl,
     ServeCopyLogin,
+    ServeCopyStatsUrl,
     ServeRefresh,
     ServeToggleLan,
     ServeRevokeClient(str),

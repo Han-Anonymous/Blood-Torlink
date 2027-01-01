@@ -1514,7 +1514,7 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
     let url = serve_display_url(s)
     let magic = serve_magic_url(s.tailscale.clone(), s.serve_cfg.port)
     v.col("card_streamyfin", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
-        card_header(mut v, "sy_head", "play.circle", "Streamyfin server (Jellyfin-compatible)", "Serve your Torlink downloads to the Streamyfin mobile app over Tailscale. The background service runs torlink.exe --serve and stays reachable while Torlink is closed.")
+        card_header(mut v, "sy_head", "play.circle", "Streamyfin server (Jellyfin + Streamystats-compatible)", "Serve your Torlink downloads to the Streamyfin mobile app over Tailscale. The background service runs torlink.exe --serve and stays reachable while Torlink is closed. Streamyfin's Streamystats integration can point at the same URL for recommendations, search and watchlists.")
         v.row("sy_status_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             if enabled && running {
                 icon_pill(mut v, "sy_status_pill", "checkmark.circle.fill", "Server running", c_good(), 10.5)
@@ -1590,6 +1590,25 @@ fn draw_streamyfin_card(s: AppState, mut v: ui.View<Msg>) {
         if ts_ok && !magic.is_empty() && magic != url {
             let alt = "MagicDNS address: ${magic}".clone()
             v.text("sy_magic", alt, small_st)
+        }
+        let ss_box_st = v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(c_field(), c_accent2(), 0.08)),
+            border_w: 1.0,
+            border: .Some(c_accent2().scale_alpha(0.35)),
+            radius: 10.0,
+            pad: ui.Insets.xy(12.0, 9.0),
+            animate: true,
+        })
+        v.col("sy_stats_box", ui.Box { h: .Hug, gap: 6.0, style: ss_box_st }) { mut v =>
+            v.row("sy_stats_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                icon_pill(mut v, "sy_stats_pill", "chart.bar.fill", "Streamystats integration ready", c_accent2(), 10.0)
+                v.text("sy_stats_url", "Use ${url} in Streamyfin > More > Integrations > Streamystats".clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, c_text()))
+                v.space()
+                action_button(mut v, "sy_copy_stats_url", "link", "Copy Streamystats URL", .Hug, 30.0, 1u64, .ServeCopyStatsUrl)
+            }
+            v.text("sy_stats_desc", "In Streamyfin's Streamystats screen, enter the same server URL above. Custom headers can stay None or Jellyfin (Streamyfin sends your Jellyfin token automatically). Enable Movie recommendations, Series recommendations and Promoted watchlists to show Torlink's watch-history picks, AI mood collections, Because-you-watched rows, watchlist and favorites on the Streamyfin home page.".clone(), small_st)
+            let ep_txt = "Also available: Streamystats search (movies, series, episodes, cast & crew) and user watchlists in Streamyfin's Watchlists tab — saved locally in serve-watchlists.tsv.".clone()
+            v.text("sy_stats_ep", ep_txt, small_st)
         }
         v.row("sy_pair_row", ui.Box { h: .Hug, align: .Start, gap: 14.0 }) { mut v =>
             if !s.serve_qr_image.is_none() {

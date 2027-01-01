@@ -44,7 +44,7 @@
 #define LIB_COLLECTIONS_ID "10000000000000000000000000000003"
 
 #define TSERVER_TOKEN_TTL_SECS (30LL * 24LL * 3600LL)
-#define TSERVER_API_VERSION 3
+#define TSERVER_API_VERSION 4
 #define TSERVER_PBKDF2_ITERS 120000ULL
 
 typedef struct {
@@ -210,6 +210,8 @@ static char g_tokens_path[1200] = "";
 static char g_state_path[1200] = "";
 static char g_history_path[1200] = "";
 static char g_collections_path[1200] = "";
+static char g_watchlists_path[1200] = "";
+static char g_watchlist_items_path[1200] = "";
 static char g_control_path[1200] = "";
 static char g_status_error[256] = "";
 static SOCKET g_listen_sock = INVALID_SOCKET;
@@ -567,6 +569,8 @@ static void init_paths(void) {
     snprintf(g_state_path, sizeof(g_state_path), "%s\\serve-state.tsv", g_data_dir);
     snprintf(g_history_path, sizeof(g_history_path), "%s\\watch-history.tsv", g_data_dir);
     snprintf(g_collections_path, sizeof(g_collections_path), "%s\\serve-collections.tsv", g_data_dir);
+    snprintf(g_watchlists_path, sizeof(g_watchlists_path), "%s\\serve-watchlists.tsv", g_data_dir);
+    snprintf(g_watchlist_items_path, sizeof(g_watchlist_items_path), "%s\\serve-watchlist-items.tsv", g_data_dir);
     snprintf(g_control_path, sizeof(g_control_path), "%s\\serve-control.txt", g_data_dir);
     snprintf(g_catalog_path, sizeof(g_catalog_path), "%s\\serve-catalog.tsv", g_data_dir);
     snprintf(g_library_tsv_path, sizeof(g_library_tsv_path), "%s\\serve-library.tsv", g_data_dir);
@@ -1088,6 +1092,7 @@ static void items_push(Item **arr, int *n, int *cap, const Item *it) {
 static void load_metadata_locked(void);
 static void apply_metadata_locked(void);
 static void load_collections_locked(void);
+static void load_watchlists_locked(void);
 static void history_append_item(const Item *it, const char *event, const Session *sess,
                                int64_t watched_secs, int64_t pos_ticks, int completion);
 static void send_session_command(const char *key, const char *cmd, long long seek_ticks);
@@ -1510,6 +1515,369 @@ static int collection_list_has_locked(const Collection *c, const char *id) {
         q = bar + 1;
     }
     return 0;
+}
+
+#define TSERVER_MAX_WATCHLISTS 256
+#define TSERVER_MAX_WATCHLIST_ITEMS 4096
+#define TSERVER_MAX_WL_IDS 64
+
+typedef struct {
+    int id;
+    char name[128];
+    char description[256];
+    int is_public;
+    char allowed_item_type[16];
+    char default_sort_order[24];
+    int64_t created_at;
+    int64_t updated_at;
+    char user_id[33];
+} UserWatchlist;
+
+typedef struct {
+    int watchlist_id;
+    char item_id[33];
+    int position;
+    int64_t added_at;
+} WatchlistItemEntry;
+
+static UserWatchlist g_watchlists[TSERVER_MAX_WATCHLISTS];
+static int g_watchlist_count = 0;
+static WatchlistItemEntry g_watchlist_items[TSERVER_MAX_WATCHLIST_ITEMS];
+static int g_watchlist_item_count = 0;
+
+typedef struct {
+    int id;
+    char name[128];
+    char description[256];
+    int is_public;
+    int is_promoted;
+    char allowed_item_type[16];
+    char default_sort_order[24];
+    int64_t created_at;
+    int64_t updated_at;
+    char user_id[33];
+    char ids[TSERVER_MAX_WL_IDS][40];
+    int id_count;
+} WatchlistView;
+
+static void load_watchlists_locked(void) {
+    g_watchlist_count = 0;
+    g_watchlist_item_count = 0;
+    char *txt = NULL;
+    if (read_file_utf8(g_watchlists_path, &txt, NULL)) {
+        char *save = NULL;
+        char *line = strtok_s(txt, "\r\n", &save);
+        while (line && g_watchlist_count < TSERVER_MAX_WATCHLISTS) {
+            if (line[0]) {
+                char *f[9] = {0};
+                int nf = split_tabs(line, f, 9);
+                if (nf >= 2 && f[0][0] && f[1][0]) {
+                    UserWatchlist *w = &g_watchlists[g_watchlist_count++];
+                    memset(w, 0, sizeof(*w));
+                    w->id = atoi(f[0]);
+                    copy_str(w->name, sizeof(w->name), f[1]);
+                    if (nf > 2) copy_str(w->description, sizeof(w->description), f[2]);
+                    if (nf > 3) w->is_public = atoi(f[3]);
+                    if (nf > 4) copy_str(w->allowed_item_type, sizeof(w->allowed_item_type), f[4]);
+                    if (nf > 5 && f[5][0]) copy_str(w->default_sort_order, sizeof(w->default_sort_order), f[5]);
+                    else copy_str(w->default_sort_order, sizeof(w->default_sort_order), "custom");
+                    if (nf > 6) w->created_at = (int64_t)strtoll(f[6], NULL, 10);
+                    if (nf > 7) w->updated_at = (int64_t)strtoll(f[7], NULL, 10);
+                    if (nf > 8) copy_str(w->user_id, sizeof(w->user_id), f[8]);
+                    if (w->created_at <= 0) w->created_at = (int64_t)time(NULL);
+                    if (w->updated_at <= 0) w->updated_at = w->created_at;
+                }
+            }
+            line = strtok_s(NULL, "\r\n", &save);
+        }
+        free(txt);
+    }
+    txt = NULL;
+    if (read_file_utf8(g_watchlist_items_path, &txt, NULL)) {
+        char *save = NULL;
+        char *line = strtok_s(txt, "\r\n", &save);
+        while (line && g_watchlist_item_count < TSERVER_MAX_WATCHLIST_ITEMS) {
+            if (line[0]) {
+                char *f[4] = {0};
+                int nf = split_tabs(line, f, 4);
+                if (nf >= 2 && f[0][0] && strlen(f[1]) == 32) {
+                    WatchlistItemEntry *e = &g_watchlist_items[g_watchlist_item_count++];
+                    memset(e, 0, sizeof(*e));
+                    e->watchlist_id = atoi(f[0]);
+                    copy_str(e->item_id, sizeof(e->item_id), f[1]);
+                    if (nf > 2) e->position = atoi(f[2]);
+                    if (nf > 3) e->added_at = (int64_t)strtoll(f[3], NULL, 10);
+                }
+            }
+            line = strtok_s(NULL, "\r\n", &save);
+        }
+        free(txt);
+    }
+}
+
+static void save_watchlists_locked(void) {
+    SB b;
+    sb_init(&b);
+    SB items;
+    sb_init(&items);
+    for (int i = 0; i < g_watchlist_count; i++) {
+        UserWatchlist *w = &g_watchlists[i];
+        char name[160], desc[300], allowed[24], order[32], uid[48];
+        sanitize_field(name, sizeof(name), w->name);
+        sanitize_field(desc, sizeof(desc), w->description);
+        sanitize_field(allowed, sizeof(allowed), w->allowed_item_type);
+        sanitize_field(order, sizeof(order), w->default_sort_order[0] ? w->default_sort_order : "custom");
+        sanitize_field(uid, sizeof(uid), w->user_id);
+        char line[1024];
+        snprintf(line, sizeof(line), "%d\t%s\t%s\t%d\t%s\t%s\t%lld\t%lld\t%s\n",
+                 w->id, name, desc, w->is_public, allowed, order,
+                 (long long)w->created_at, (long long)w->updated_at, uid);
+        sb_add(&b, line);
+    }
+    for (int i = 0; i < g_watchlist_item_count; i++) {
+        WatchlistItemEntry *e = &g_watchlist_items[i];
+        char line[160];
+        snprintf(line, sizeof(line), "%d\t%s\t%d\t%lld\n",
+                 e->watchlist_id, e->item_id, e->position, (long long)e->added_at);
+        sb_add(&items, line);
+    }
+    write_file_atomic_utf8(g_watchlists_path, b.p ? b.p : "", b.n);
+    write_file_atomic_utf8(g_watchlist_items_path, items.p ? items.p : "", items.n);
+    sb_free(&b);
+    sb_free(&items);
+}
+
+static int collection_numeric_id(const char *hex32) {
+    if (!hex32 || strlen(hex32) < 8) return 100001;
+    char buf[9];
+    memcpy(buf, hex32, 8);
+    buf[8] = 0;
+    unsigned long v = strtoul(buf, NULL, 16);
+    int id = 100000 + (int)(v % 900000000UL);
+    if (id <= 0) id = 100001;
+    return id;
+}
+
+static int watchlist_user_find_locked(int id) {
+    for (int i = 0; i < g_watchlist_count; i++) {
+        if (g_watchlists[i].id == id) return i;
+    }
+    return -1;
+}
+
+static int watchlist_user_find_name_locked(const char *user_id, const char *name) {
+    for (int i = 0; i < g_watchlist_count; i++) {
+        if (streqi(g_watchlists[i].user_id, user_id ? user_id : "") && streqi(g_watchlists[i].name, name)) return i;
+    }
+    return -1;
+}
+
+static Collection *collection_find_numeric_locked(int id, int *index_out) {
+    for (int i = 0; i < g_collection_count; i++) {
+        if (collection_numeric_id(g_collections[i].id) == id) {
+            if (index_out) *index_out = i;
+            return &g_collections[i];
+        }
+    }
+    return NULL;
+}
+
+static void watchlist_view_from_collection_locked(const Collection *c, WatchlistView *v) {
+    memset(v, 0, sizeof(*v));
+    v->id = collection_numeric_id(c->id);
+    copy_str(v->name, sizeof(v->name), c->name);
+    copy_str(v->description, sizeof(v->description), c->overview);
+    v->is_public = 1;
+    v->is_promoted = 1;
+    copy_str(v->default_sort_order, sizeof(v->default_sort_order), "custom");
+    v->created_at = g_started_at > 0 ? g_started_at : (int64_t)time(NULL);
+    v->updated_at = v->created_at;
+    copy_str(v->user_id, sizeof(v->user_id), "torlink");
+    char copy[4096];
+    copy_str(copy, sizeof(copy), c->items);
+    char *save = NULL;
+    for (char *tok = strtok_s(copy, "|", &save); tok; tok = strtok_s(NULL, "|", &save)) {
+        if (strlen(tok) == 32 && v->id_count < TSERVER_MAX_WL_IDS) {
+            copy_str(v->ids[v->id_count++], 40, tok);
+        }
+    }
+}
+
+static void watchlist_view_from_user_locked(const UserWatchlist *w, WatchlistView *v) {
+    memset(v, 0, sizeof(*v));
+    v->id = w->id;
+    copy_str(v->name, sizeof(v->name), w->name);
+    copy_str(v->description, sizeof(v->description), w->description);
+    v->is_public = w->is_public;
+    v->is_promoted = 0;
+    copy_str(v->allowed_item_type, sizeof(v->allowed_item_type), w->allowed_item_type);
+    copy_str(v->default_sort_order, sizeof(v->default_sort_order), w->default_sort_order[0] ? w->default_sort_order : "custom");
+    v->created_at = w->created_at;
+    v->updated_at = w->updated_at;
+    copy_str(v->user_id, sizeof(v->user_id), w->user_id);
+    int order[TSERVER_MAX_WL_IDS];
+    int n = 0;
+    for (int i = 0; i < g_watchlist_item_count && n < TSERVER_MAX_WL_IDS; i++) {
+        if (g_watchlist_items[i].watchlist_id != w->id) continue;
+        order[n++] = i;
+    }
+    for (int a = 1; a < n; a++) {
+        int key = order[a];
+        int b = a - 1;
+        while (b >= 0 && (g_watchlist_items[order[b]].position > g_watchlist_items[key].position ||
+               (g_watchlist_items[order[b]].position == g_watchlist_items[key].position && order[b] > key))) {
+            order[b + 1] = order[b];
+            b--;
+        }
+        order[b + 1] = key;
+    }
+    for (int i = 0; i < n; i++) {
+        copy_str(v->ids[v->id_count++], 40, g_watchlist_items[order[i]].item_id);
+    }
+}
+
+static void wl_genres_array(SB *b, const char *genres) {
+    sb_ch(b, '[');
+    if (genres && genres[0]) {
+        const char *p = genres;
+        int first = 1;
+        while (*p) {
+            const char *bar = strchr(p, '|');
+            size_t n = bar ? (size_t)(bar - p) : strlen(p);
+            if (n > 0) {
+                if (!first) sb_ch(b, ',');
+                first = 0;
+                char g[128];
+                if (n >= sizeof(g)) n = sizeof(g) - 1;
+                memcpy(g, p, n);
+                g[n] = 0;
+                json_escape(b, g);
+            }
+            if (!bar) break;
+            p = bar + 1;
+        }
+    }
+    sb_ch(b, ']');
+}
+
+static const char *wl_item_type_name(const Item *it) {
+    if (it->type == 0) return "Movie";
+    if (it->type == 1) return "Series";
+    if (it->type == 3) return "Episode";
+    if (it->type == 2) return "Season";
+    return "Movie";
+}
+
+static const char *wl_item_disp_name(const Item *it, char *buf, size_t cap) {
+    copy_str(buf, cap, it->meta_title[0] ? it->meta_title : it->name);
+    return buf;
+}
+
+static void wl_preview_item_json(SB *b, const Item *it) {
+    char nm[256];
+    wl_item_disp_name(it, nm, sizeof(nm));
+    sb_ch(b, '{');
+    sb_kv_str(b, "id", it->id, 0);
+    sb_kv_str(b, "name", nm, 1);
+    sb_kv_str(b, "type", wl_item_type_name(it), 1);
+    sb_add(b, ",\"primaryImageTag\":\"tl1\"}");
+}
+
+static void wl_full_item_json(SB *b, const Item *it) {
+    char nm[256];
+    wl_item_disp_name(it, nm, sizeof(nm));
+    int year = it->meta_year > 0 ? it->meta_year : it->year;
+    sb_ch(b, '{');
+    sb_kv_str(b, "id", it->id, 0);
+    sb_kv_str(b, "name", nm, 1);
+    sb_kv_str(b, "type", wl_item_type_name(it), 1);
+    if (year > 0) sb_kv_ll(b, "productionYear", year, 1);
+    sb_kv_ll(b, "runtimeTicks", (long long)it->meta_runtime_ticks, 1);
+    sb_add(b, ",\"genres\":");
+    wl_genres_array(b, it->meta_genres);
+    sb_add(b, ",\"primaryImageTag\":\"tl1\"");
+    if (it->series_id[0]) sb_kv_str(b, "seriesId", it->series_id, 1);
+    if (it->series_name[0]) sb_kv_str(b, "seriesName", it->series_name, 1);
+    if (it->meta_rating > 0.0) {
+        char rb[32];
+        snprintf(rb, sizeof(rb), "%.1f", it->meta_rating);
+        sb_kv_raw(b, "communityRating", rb, 1);
+    }
+    sb_ch(b, '}');
+}
+
+static void wl_server_json(SB *b) {
+    char sname[128];
+    sanitize_field(sname, sizeof(sname), g_cfg.server_name[0] ? g_cfg.server_name : "Torlink");
+    sb_add(b, "{\"id\":1,\"name\":");
+    json_escape(b, sname);
+    sb_ch(b, '}');
+}
+
+static void wl_dto_json(SB *b, const WatchlistView *v, int include_items, int include_preview) {
+    char name[160], desc[300];
+    sanitize_field(name, sizeof(name), v->name);
+    sanitize_field(desc, sizeof(desc), v->description);
+    char cre[40], upd[40];
+    iso_time((time_t)(v->created_at > 0 ? v->created_at : time(NULL)), cre, sizeof(cre));
+    iso_time((time_t)(v->updated_at > 0 ? v->updated_at : time(NULL)), upd, sizeof(upd));
+    sb_ch(b, '{');
+    sb_kv_ll(b, "id", v->id, 0);
+    sb_kv_ll(b, "serverId", 1, 1);
+    sb_kv_str(b, "userId", v->user_id[0] ? v->user_id : "torlink", 1);
+    sb_kv_str(b, "name", name, 1);
+    if (desc[0]) sb_kv_str(b, "description", desc, 1);
+    else sb_add(b, ",\"description\":null");
+    sb_kv_bool(b, "isPublic", v->is_public, 1);
+    sb_kv_bool(b, "isPromoted", v->is_promoted, 1);
+    if (v->allowed_item_type[0]) sb_kv_str(b, "allowedItemType", v->allowed_item_type, 1);
+    else sb_add(b, ",\"allowedItemType\":null");
+    sb_kv_str(b, "defaultSortOrder", v->default_sort_order[0] ? v->default_sort_order : "custom", 1);
+    sb_kv_str(b, "createdAt", cre, 1);
+    sb_kv_str(b, "updatedAt", upd, 1);
+    sb_kv_ll(b, "itemCount", v->id_count, 1);
+    if (include_preview) {
+        sb_add(b, ",\"previewItems\":[");
+        int shown = 0;
+        for (int i = 0; i < v->id_count && shown < 5; i++) {
+            Item it;
+            if (!copy_item_locked(v->ids[i], &it)) continue;
+            if (shown) sb_ch(b, ',');
+            wl_preview_item_json(b, &it);
+            shown++;
+        }
+        sb_ch(b, ']');
+    }
+    if (include_items) {
+        sb_add(b, ",\"items\":[");
+        int shown = 0;
+        for (int i = 0; i < v->id_count; i++) {
+            Item it;
+            if (!copy_item_locked(v->ids[i], &it)) continue;
+            if (shown) sb_ch(b, ',');
+            char added[40];
+            int64_t ts = g_started_at > 0 ? g_started_at : (int64_t)time(NULL);
+            for (int k = 0; k < g_watchlist_item_count; k++) {
+                if (g_watchlist_items[k].watchlist_id == v->id && streqi(g_watchlist_items[k].item_id, v->ids[i])) {
+                    ts = g_watchlist_items[k].added_at > 0 ? g_watchlist_items[k].added_at : ts;
+                    break;
+                }
+            }
+            iso_time((time_t)ts, added, sizeof(added));
+            sb_ch(b, '{');
+            sb_kv_ll(b, "id", (long long)(i + 1), 0);
+            sb_kv_ll(b, "watchlistId", v->id, 1);
+            sb_kv_str(b, "itemId", v->ids[i], 1);
+            sb_kv_ll(b, "position", i, 1);
+            sb_kv_str(b, "addedAt", added, 1);
+            sb_add(b, ",\"item\":");
+            wl_full_item_json(b, &it);
+            sb_ch(b, '}');
+            shown++;
+        }
+        sb_ch(b, ']');
+    }
+    sb_ch(b, '}');
 }
 
 static MetaEntry *meta_find_locked(const char *id) {
@@ -3088,6 +3456,80 @@ static int item_matches_parent(const Item *it, const ItemQuery *q) {
     return 0;
 }
 
+static int item_query_has_type(const ItemQuery *q, const char *type_name);
+static int item_query_excludes_type(const ItemQuery *q, const char *type_name);
+
+static void respond_items_by_ids(Req *r, const ItemQuery *q) {
+    int person_allowed = 1;
+    int boxset_allowed = 1;
+    if (q->include_types[0]) {
+        person_allowed = item_query_has_type(q, "Person");
+        boxset_allowed = item_query_has_type(q, "BoxSet");
+    }
+    if (item_query_excludes_type(q, "Person")) person_allowed = 0;
+    if (item_query_excludes_type(q, "BoxSet")) boxset_allowed = 0;
+    int limit = q->has_limit && q->limit > 0 ? q->limit : 500;
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"Items\":[");
+    int emitted = 0;
+    EnterCriticalSection(&g_lock);
+    char copy[2048];
+    copy_str(copy, sizeof(copy), q->ids);
+    char *save = NULL;
+    for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+        if (emitted >= limit) break;
+        while (*tok == ' ') tok++;
+        if (!tok[0] || strlen(tok) != 32) continue;
+        Item it;
+        int added = 0;
+        if (copy_item_locked(tok, &it)) {
+            if (type_allowed(q, it.type)) {
+                if (emitted) sb_ch(&b, ',');
+                item_dto_json(&b, &it, 0);
+                added = 1;
+            }
+        } else if (boxset_allowed) {
+            Collection *c = collection_find_locked(tok);
+            if (c) {
+                if (emitted) sb_ch(&b, ',');
+                collection_dto_json(&b, c);
+                added = 1;
+            }
+        }
+        if (!added && person_allowed) {
+            char pname[128] = "", prole[128] = "", ptype[32] = "", pimg[8] = "";
+            if (meta_person_find_locked(tok, pname, sizeof(pname), prole, sizeof(prole), ptype, sizeof(ptype), pimg, sizeof(pimg))) {
+                if (emitted) sb_ch(&b, ',');
+                sb_ch(&b, '{');
+                sb_kv_str(&b, "Name", pname, 0);
+                sb_kv_str(&b, "Id", tok, 1);
+                sb_kv_str(&b, "Type", "Person", 1);
+                sb_kv_ll(&b, "IsFolder", 0, 1);
+                if (prole[0]) sb_kv_str(&b, "Overview", prole, 1);
+                else if (ptype[0]) sb_kv_str(&b, "Overview", ptype, 1);
+                if (streqi(pimg, "1")) {
+                    char tag[32];
+                    snprintf(tag, sizeof(tag), "p%.16s", tok);
+                    sb_add(&b, ",\"ImageTags\":{\"Primary\":");
+                    sb_jstr(&b, tag);
+                    sb_ch(&b, '}');
+                    sb_kv_str(&b, "PrimaryImageTag", tag, 1);
+                }
+                sb_add(&b, ",\"BackdropImageTags\":[]}");
+                added = 1;
+            }
+        }
+        if (added) emitted++;
+    }
+    LeaveCriticalSection(&g_lock);
+    sb_add(&b, "],");
+    sb_kv_ll(&b, "TotalRecordCount", emitted, 0);
+    sb_add(&b, ",\"StartIndex\":0}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
 static int item_query_has_type(const ItemQuery *q, const char *type_name) {
     if (!q->include_types[0]) return 0;
     char copy[256];
@@ -3300,6 +3742,10 @@ static void respond_items_query(Req *r, const ItemQuery *q, int latest_mode, int
             respond_collection_children(r, q, q->parent);
             return;
         }
+    }
+    if (!latest_mode && !resume_mode && q->ids[0] && !q->has_search && !q->has_parent && !q->person_ids[0]) {
+        respond_items_by_ids(r, q);
+        return;
     }
     /* gather under lock into a response buffer */
     SB b;
@@ -4643,6 +5089,1046 @@ static void respond_suggestions(Req *r) {
     sb_free(&b);
 }
 
+typedef struct {
+    char tok[64];
+} StSearchToken;
+
+static int st_search_tokenize(const char *q, StSearchToken *toks, int max) {
+    int n = 0;
+    const char *p = q ? q : "";
+    while (*p && n < max) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *st = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        size_t l = (size_t)(p - st);
+        if (l >= sizeof(toks[n].tok)) l = sizeof(toks[n].tok) - 1;
+        memcpy(toks[n].tok, st, l);
+        toks[n].tok[l] = 0;
+        n++;
+    }
+    return n;
+}
+
+static int st_fields_match_all(const StSearchToken *toks, int nt,
+                               const char *a, const char *b, const char *c, const char *d) {
+    for (int i = 0; i < nt; i++) {
+        int hit = contains_i(a, toks[i].tok) || contains_i(b, toks[i].tok) ||
+                  contains_i(c, toks[i].tok) || contains_i(d, toks[i].tok);
+        if (!hit) return 0;
+    }
+    return 1;
+}
+
+static int st_item_people_match(const Item *it, const StSearchToken *toks, int nt, int *any) {
+    int matched_all = 0;
+    if (!it->meta_people[0] || nt <= 0) return 0;
+    const char *p = it->meta_people;
+    while (p && *p) {
+        const char *end = strchr(p, '^');
+        size_t elen = end ? (size_t)(end - p) : strlen(p);
+        char entry[1024];
+        if (elen >= sizeof(entry)) elen = sizeof(entry) - 1;
+        memcpy(entry, p, elen);
+        entry[elen] = 0;
+        char *f[5] = {0};
+        int nf = parse_person_entry(entry, f);
+        if (nf >= 4) {
+            int all = 1;
+            for (int i = 0; i < nt; i++) {
+                if (!contains_i(f[1], toks[i].tok) && !contains_i(f[2], toks[i].tok)) { all = 0; break; }
+            }
+            if (all) { matched_all = 1; if (any) *any = 1; break; }
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    return matched_all;
+}
+
+static int st_item_matches(const Item *it, const StSearchToken *toks, int nt, const char *q) {
+    char nm[256];
+    copy_str(nm, sizeof(nm), it->meta_title[0] ? it->meta_title : it->name);
+    const char *series = it->series_name[0] ? it->series_name : "";
+    const char *ov = it->meta_overview[0] ? it->meta_overview : it->overview;
+    const char *genres = it->meta_genres;
+    if (st_fields_match_all(toks, nt, nm, series, ov, genres)) return 1;
+    // If the query names a person, allow items credited to that person.
+    int any = 0;
+    st_item_people_match(it, toks, nt, &any);
+    (void)q;
+    return any;
+}
+
+typedef struct { const Item *it; int score; } StSearchItemHit;
+typedef struct { char id[33]; char name[128]; char role[128]; char ptype[32]; int score; } StPersonHit;
+
+static void st_sort_item_hits(StSearchItemHit *hits, int n) {
+    for (int a = 1; a < n; a++) {
+        StSearchItemHit key = hits[a];
+        int b = a - 1;
+        while (b >= 0 && (hits[b].score < key.score ||
+               (hits[b].score == key.score && _stricmp(hits[b].it->name, key.it->name) > 0))) {
+            hits[b + 1] = hits[b];
+            b--;
+        }
+        hits[b + 1] = key;
+    }
+}
+
+static void st_sort_person_hits(StPersonHit *hits, int n) {
+    for (int a = 1; a < n; a++) {
+        StPersonHit key = hits[a];
+        int b = a - 1;
+        while (b >= 0 && (hits[b].score < key.score ||
+               (hits[b].score == key.score && _stricmp(hits[b].name, key.name) > 0))) {
+            hits[b + 1] = hits[b];
+            b--;
+        }
+        hits[b + 1] = key;
+    }
+}
+
+static void handle_streamystats_search(Req *r) {
+    char qbuf[512] = "", fmt[32] = "full", typ[32] = "all", limbuf[32] = "";
+    req_query(r, "q", qbuf, sizeof(qbuf));
+    req_query(r, "format", fmt, sizeof(fmt));
+    req_query(r, "type", typ, sizeof(typ));
+    req_query(r, "limit", limbuf, sizeof(limbuf));
+    int limit = limbuf[0] ? atoi(limbuf) : 20;
+    if (limit <= 0) limit = 20;
+    if (limit > 100) limit = 100;
+    int want_ids = streqi(fmt, "ids");
+    char qtrim[512];
+    copy_str(qtrim, sizeof(qtrim), qbuf);
+    char *qs = qtrim;
+    while (*qs == ' ' || *qs == '\t') qs++;
+    size_t ql = strlen(qs);
+    while (ql > 0 && (qs[ql - 1] == ' ' || qs[ql - 1] == '\t')) qs[--ql] = 0;
+    StSearchToken toks[8];
+    int nt = st_search_tokenize(qs, toks, 8);
+    int want_movies = 0, want_series = 0, want_episodes = 0, want_seasons = 0;
+    int want_people = 0, want_actor_only = 0, want_director_only = 0, want_writer_only = 0;
+    int want_watchlists = 0, want_full_items = 1;
+    if (!typ[0] || streqi(typ, "all") || streqi(typ, "media")) {
+        want_movies = 1; want_series = 1; want_episodes = 1; want_people = 1;
+    } else if (streqi(typ, "movies")) want_movies = 1;
+    else if (streqi(typ, "series")) want_series = 1;
+    else if (streqi(typ, "episodes")) want_episodes = 1;
+    else if (streqi(typ, "seasons")) want_seasons = 1;
+    else if (streqi(typ, "actors") || streqi(typ, "people")) { want_people = 1; want_actor_only = 1; want_full_items = 0; }
+    else if (streqi(typ, "directors")) { want_people = 1; want_director_only = 1; want_full_items = 0; }
+    else if (streqi(typ, "writers")) { want_people = 1; want_writer_only = 1; want_full_items = 0; }
+    else if (streqi(typ, "watchlists")) { want_watchlists = 1; want_full_items = 0; want_people = 0; }
+    else if (streqi(typ, "audio") || streqi(typ, "users") || streqi(typ, "activities") || streqi(typ, "sessions")) {
+        want_full_items = 0;
+    }
+    (void)want_full_items;
+
+    SB b;
+    sb_init(&b);
+    if (nt == 0) {
+        if (want_ids) {
+            sb_add(&b, "{\"data\":{\"movies\":[],\"series\":[],\"episodes\":[],\"seasons\":[],\"audio\":[],\"actors\":[],\"directors\":[],\"writers\":[],\"total\":0}}");
+        } else {
+            sb_add(&b, "{\"data\":{\"items\":[],\"users\":[],\"watchlists\":[],\"activities\":[],\"sessions\":[],\"actors\":[],\"total\":0}}");
+        }
+        respond_json(r->sock, 200, &b);
+        sb_free(&b);
+        return;
+    }
+    StSearchItemHit *ihits = (StSearchItemHit *)calloc((size_t)(g_item_count + 4), sizeof(StSearchItemHit));
+    StPersonHit *phits = (StPersonHit *)calloc(2048, sizeof(StPersonHit));
+    int ihn = 0, phn = 0;
+    EnterCriticalSection(&g_lock);
+    if (ihits) {
+        for (int i = 0; i < g_item_count; i++) {
+            const Item *it = &g_items[i];
+            int oktype = (it->type == 0 && want_movies) || (it->type == 1 && want_series) ||
+                         (it->type == 3 && want_episodes) || (it->type == 2 && want_seasons);
+            if (!oktype) continue;
+            if (!st_item_matches(it, toks, nt, qs)) continue;
+            char nm[256];
+            copy_str(nm, sizeof(nm), it->meta_title[0] ? it->meta_title : it->name);
+            int score = 10;
+            if (streqi(nm, qs)) score += 120;
+            else if (starts_withi(nm, qs)) score += 55;
+            else if (contains_i(nm, qs)) score += 35;
+            if (contains_i(it->series_name, qs)) score += 20;
+            if (contains_i(it->meta_genres, qs)) score += 10;
+            if (it->meta_year > 0 && contains_i(qs, "")) score += 0;
+            ihits[ihn].it = it;
+            ihits[ihn].score = score;
+            ihn++;
+        }
+        st_sort_item_hits(ihits, ihn);
+    }
+    if (phits && want_people) {
+        for (int i = 0; i < g_meta_count; i++) {
+            const char *p = g_meta[i].people;
+            while (p && *p) {
+                const char *end = strchr(p, '^');
+                size_t elen = end ? (size_t)(end - p) : strlen(p);
+                char entry[1024];
+                if (elen >= sizeof(entry)) elen = sizeof(entry) - 1;
+                memcpy(entry, p, elen);
+                entry[elen] = 0;
+                char *f[5] = {0};
+                int nf = parse_person_entry(entry, f);
+                if (nf >= 4 && f[0][0] && f[1][0]) {
+                    int is_actor = streqi(f[3], "Actor");
+                    int is_director = streqi(f[3], "Director");
+                    int is_writer = streqi(f[3], "Writer");
+                    int allowed = 0;
+                    if (want_actor_only) allowed = is_actor;
+                    else if (want_director_only) allowed = is_director;
+                    else if (want_writer_only) allowed = is_writer;
+                    else allowed = is_actor || is_director || is_writer;
+                    if (allowed) {
+                        int all = 1;
+                        for (int t = 0; t < nt; t++) {
+                            if (!contains_i(f[1], toks[t].tok) && !contains_i(f[2], toks[t].tok)) { all = 0; break; }
+                        }
+                        if (all) {
+                            int found = -1;
+                            for (int k = 0; k < phn; k++) {
+                                if (streqi(phits[k].id, f[0])) { found = k; break; }
+                            }
+                            int score = 20;
+                            if (streqi(f[1], qs)) score += 120;
+                            else if (starts_withi(f[1], qs)) score += 55;
+                            else if (contains_i(f[1], qs)) score += 35;
+                            if (f[2][0] && contains_i(f[2], qs)) score += 10;
+                            if (found >= 0) {
+                                if (score > phits[found].score) phits[found].score = score;
+                            } else if (phn < 2048) {
+                                StPersonHit *ph = &phits[phn++];
+                                memset(ph, 0, sizeof(*ph));
+                                copy_str(ph->id, sizeof(ph->id), f[0]);
+                                copy_str(ph->name, sizeof(ph->name), f[1]);
+                                copy_str(ph->role, sizeof(ph->role), f[2]);
+                                copy_str(ph->ptype, sizeof(ph->ptype), f[3]);
+                                ph->score = score;
+                            }
+                        }
+                    }
+                }
+                if (!end) break;
+                p = end + 1;
+            }
+        }
+        st_sort_person_hits(phits, phn);
+    }
+
+    if (want_ids) {
+        sb_add(&b, "{\"data\":{\"movies\":[");
+        int em = 0;
+        if (ihits) for (int i = 0; i < ihn && em < limit; i++) if (ihits[i].it->type == 0) {
+            if (em) sb_ch(&b, ','); json_escape(&b, ihits[i].it->id); em++;
+        }
+        sb_add(&b, "],\"series\":[");
+        int es = 0;
+        if (ihits) for (int i = 0; i < ihn && es < limit; i++) if (ihits[i].it->type == 1) {
+            if (es) sb_ch(&b, ','); json_escape(&b, ihits[i].it->id); es++;
+        }
+        sb_add(&b, "],\"episodes\":[");
+        int ee = 0;
+        if (ihits) for (int i = 0; i < ihn && ee < limit; i++) if (ihits[i].it->type == 3) {
+            if (ee) sb_ch(&b, ','); json_escape(&b, ihits[i].it->id); ee++;
+        }
+        sb_add(&b, "],\"seasons\":[");
+        int esn = 0;
+        if (ihits) for (int i = 0; i < ihn && esn < limit; i++) if (ihits[i].it->type == 2) {
+            if (esn) sb_ch(&b, ','); json_escape(&b, ihits[i].it->id); esn++;
+        }
+        sb_add(&b, "],\"audio\":[],\"actors\":[");
+        int ea = 0;
+        if (phits) for (int i = 0; i < phn && ea < limit; i++) if (streqi(phits[i].ptype, "Actor")) {
+            if (ea) sb_ch(&b, ','); json_escape(&b, phits[i].id); ea++;
+        }
+        sb_add(&b, "],\"directors\":[");
+        int ed = 0;
+        if (phits) for (int i = 0; i < phn && ed < limit; i++) if (streqi(phits[i].ptype, "Director")) {
+            if (ed) sb_ch(&b, ','); json_escape(&b, phits[i].id); ed++;
+        }
+        sb_add(&b, "],\"writers\":[");
+        int ew = 0;
+        if (phits) for (int i = 0; i < phn && ew < limit; i++) if (streqi(phits[i].ptype, "Writer")) {
+            if (ew) sb_ch(&b, ','); json_escape(&b, phits[i].id); ew++;
+        }
+        sb_add(&b, "],\"total\":");
+        sb_ll(&b, (long long)(em + es + ee + esn + ea + ed + ew));
+        sb_add(&b, "}}");
+    } else {
+        sb_add(&b, "{\"data\":{\"items\":[");
+        int ei = 0;
+        if (ihits) for (int i = 0; i < ihn && ei < limit * 2; i++) {
+            const Item *it = ihits[i].it;
+            char nm[256];
+            copy_str(nm, sizeof(nm), it->meta_title[0] ? it->meta_title : it->name);
+            if (ei) sb_ch(&b, ',');
+            sb_ch(&b, '{');
+            sb_kv_str(&b, "id", it->id, 0);
+            sb_kv_str(&b, "type", "item", 1);
+            sb_kv_str(&b, "subtype", wl_item_type_name(it), 1);
+            sb_kv_str(&b, "title", nm, 1);
+            char sub[256];
+            if (it->type == 3 && it->series_name[0]) snprintf(sub, sizeof(sub), "%s S%02dE%02d", it->series_name, it->season_num, it->ep_num);
+            else if (it->meta_year > 0) snprintf(sub, sizeof(sub), "%d", it->meta_year);
+            else sub[0] = 0;
+            if (sub[0]) sb_kv_str(&b, "subtitle", sub, 1);
+            sb_kv_str(&b, "imageId", it->id, 1);
+            sb_kv_str(&b, "imageTag", "tl1", 1);
+            sb_kv_ll(&b, "rank", ihits[i].score, 1);
+            sb_ch(&b, '}');
+            ei++;
+        }
+        sb_add(&b, "],\"users\":[],\"watchlists\":[");
+        int ew = 0;
+        for (int ci = 0; ci < g_collection_count && ew < limit; ci++) {
+            if (!st_fields_match_all(toks, nt, g_collections[ci].name, g_collections[ci].overview, "", "")) continue;
+            if (ew) sb_ch(&b, ',');
+            int nid = collection_numeric_id(g_collections[ci].id);
+            sb_ch(&b, '{');
+            char wid[48];
+            snprintf(wid, sizeof(wid), "watchlist_%d", nid);
+            sb_kv_str(&b, "id", wid, 0);
+            sb_kv_str(&b, "type", "watchlist", 1);
+            sb_kv_str(&b, "subtype", "promoted", 1);
+            sb_kv_str(&b, "title", g_collections[ci].name, 1);
+            if (g_collections[ci].overview[0]) sb_kv_str(&b, "subtitle", g_collections[ci].overview, 1);
+            char href[64];
+            snprintf(href, sizeof(href), "/watchlists/%d", nid);
+            sb_kv_str(&b, "href", href, 1);
+            sb_ch(&b, '}');
+            ew++;
+        }
+        sb_add(&b, "],\"activities\":[],\"sessions\":[],\"actors\":[");
+        int ea = 0;
+        if (phits) for (int i = 0; i < phn && ea < limit; i++) {
+            if (ea) sb_ch(&b, ',');
+            sb_ch(&b, '{');
+            sb_kv_str(&b, "id", phits[i].id, 0);
+            sb_kv_str(&b, "type", "actor", 1);
+            sb_kv_str(&b, "subtype", phits[i].ptype, 1);
+            sb_kv_str(&b, "title", phits[i].name, 1);
+            if (phits[i].role[0]) sb_kv_str(&b, "subtitle", phits[i].role, 1);
+            sb_kv_str(&b, "imageId", phits[i].id, 1);
+            char tag[32];
+            snprintf(tag, sizeof(tag), "p%.16s", phits[i].id);
+            sb_kv_str(&b, "imageTag", tag, 1);
+            sb_kv_ll(&b, "rank", phits[i].score, 1);
+            sb_ch(&b, '}');
+            ea++;
+        }
+        sb_add(&b, "],\"total\":");
+        sb_ll(&b, (long long)(ei + ea + ew));
+        sb_add(&b, "}}");
+    }
+    LeaveCriticalSection(&g_lock);
+    free(ihits);
+    free(phits);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+typedef struct {
+    const Item *it;
+    uint64_t score;
+    char reason[160];
+} StRecCand;
+
+static void handle_streamystats_recommendations(Req *r, Session *sess) {
+    char fmt[32] = "", typ[32] = "", jfid[128] = "", limbuf[32] = "", rangebuf[32] = "";
+    req_query(r, "format", fmt, sizeof(fmt));
+    req_query(r, "type", typ, sizeof(typ));
+    req_query(r, "jellyfinServerId", jfid, sizeof(jfid));
+    req_query(r, "limit", limbuf, sizeof(limbuf));
+    req_query(r, "range", rangebuf, sizeof(rangebuf));
+    int limit = limbuf[0] ? atoi(limbuf) : 20;
+    if (limit <= 0) limit = 20;
+    if (limit > 100) limit = 100;
+    int want_ids = streqi(fmt, "ids");
+    int want_movies = 1, want_series = 1;
+    if (streqi(typ, "movie") || streqi(typ, "movies")) { want_movies = 1; want_series = 0; }
+    else if (streqi(typ, "series")) { want_movies = 0; want_series = 1; }
+    SuggestWeight *genres = (SuggestWeight *)calloc(128, sizeof(SuggestWeight));
+    SuggestWeight *people = (SuggestWeight *)calloc(128, sizeof(SuggestWeight));
+    char (*watched)[40] = (char (*)[40])calloc(1024, 40);
+    int *state_played = (int *)calloc(4096, sizeof(int));
+    int64_t *state_pos = (int64_t *)calloc(4096, sizeof(int64_t));
+    if (!genres || !people || !watched || !state_played || !state_pos) {
+        free(genres); free(people); free(watched); free(state_played); free(state_pos);
+        respond_json_err(r->sock, 500, "out of memory");
+        return;
+    }
+    int gn = 0, pn = 0, wn = 0;
+    char *txt = NULL;
+    read_file_utf8(g_history_path, &txt, NULL);
+    EnterCriticalSection(&g_lock);
+    for (int k = 0; k < g_state_count; k++) {
+        for (int i = 0; i < g_item_count && i < 4096; i++) {
+            if (streqi(g_items[i].id, g_states[k].item_id)) {
+                state_played[i] = g_states[k].played;
+                state_pos[i] = g_states[k].position_ticks;
+                break;
+            }
+        }
+    }
+    if (txt) {
+        char *save = NULL;
+        char *line = strtok_s(txt, "\r\n", &save);
+        while (line) {
+            char *f[17] = {0};
+            int nf = split_tabs(line, f, 17);
+            if (nf >= 13) {
+                const char *item_id = f[2];
+                const char *tmdb = f[3];
+                const char *ev = f[1];
+                uint64_t watched_secs = (uint64_t)strtoull(f[12], NULL, 10);
+                Item *match = NULL;
+                for (int i = 0; i < g_item_count; i++) {
+                    if (streqi(g_items[i].id, item_id) ||
+                        (tmdb[0] && g_items[i].meta_tmdb_id[0] && streqi(g_items[i].meta_tmdb_id, tmdb))) {
+                        match = &g_items[i];
+                        break;
+                    }
+                }
+                if (match) {
+                    int already = 0;
+                    for (int w = 0; w < wn; w++) if (streqi(watched[w], match->id)) { already = 1; break; }
+                    if (!already && wn < 1024) copy_str(watched[wn++], 40, match->id);
+                }
+                uint64_t wgt = 0;
+                if (!streqi(ev, "start")) wgt = watched_secs > 0 ? watched_secs : 60;
+                if (wgt > 7200) wgt = 7200;
+                if (wgt > 0) {
+                    const char *gstr = (match && match->meta_genres[0]) ? match->meta_genres : (nf > 16 ? f[16] : "");
+                    suggest_add_genres(genres, &gn, gstr, wgt);
+                    if (match && match->meta_people[0]) suggest_add_people(people, &pn, match->meta_people, wgt * 2);
+                }
+            }
+            line = strtok_s(NULL, "\r\n", &save);
+        }
+        free(txt);
+    }
+    for (int i = 0; i < g_item_count && i < 4096; i++) {
+        if (state_played[i] || state_pos[i] > 0) {
+            int already = 0;
+            for (int w = 0; w < wn; w++) if (streqi(watched[w], g_items[i].id)) { already = 1; break; }
+            if (!already && wn < 1024) copy_str(watched[wn++], 40, g_items[i].id);
+            suggest_add_genres(genres, &gn, g_items[i].meta_genres, 30);
+            suggest_add_people(people, &pn, g_items[i].meta_people, 60);
+        }
+    }
+    StRecCand *cands = (StRecCand *)calloc((size_t)(g_item_count + 1), sizeof(StRecCand));
+    int n = 0;
+    if (cands) {
+        for (int i = 0; i < g_item_count; i++) {
+            const Item *it = &g_items[i];
+            if (it->type == 0 && !want_movies) continue;
+            if (it->type == 1 && !want_series) continue;
+            if (it->type != 0 && it->type != 1) continue;
+            int is_watched = 0;
+            for (int w = 0; w < wn; w++) if (streqi(watched[w], it->id)) { is_watched = 1; break; }
+            if (is_watched) continue;
+            if (it->type == 0 && (state_played[i] || state_pos[i] > 0)) continue;
+            if (it->type == 1) {
+                if (state_played[i] || state_pos[i] > 0) continue;
+                int any_ep = 0;
+                for (int j = 0; j < g_item_count; j++) {
+                    if (g_items[j].type == 3 && streqi(g_items[j].series_id, it->id) &&
+                        (state_played[j] || state_pos[j] > 0)) { any_ep = 1; break; }
+                }
+                if (any_ep) continue;
+            }
+            uint64_t score = (uint64_t)(it->meta_rating * 10.0);
+            if (it->meta_year > 0) score += (uint64_t)(it->meta_year / 100);
+            char best_genre[80] = "";
+            uint64_t best_genre_w = 0;
+            char gcopy[256];
+            copy_str(gcopy, sizeof(gcopy), it->meta_genres);
+            char *gsave = NULL;
+            for (char *tok = strtok_s(gcopy, "|", &gsave); tok; tok = strtok_s(NULL, "|", &gsave)) {
+                while (*tok == ' ') tok++;
+                uint64_t w = suggest_weight_of(genres, gn, tok);
+                if (w > 0) {
+                    if (w > 7200) w = 7200;
+                    score += 25 + w / 60;
+                    if (w > best_genre_w) { best_genre_w = w; copy_str(best_genre, sizeof(best_genre), tok); }
+                }
+            }
+            char best_person[128] = "";
+            uint64_t best_person_w = 0;
+            const char *pp = it->meta_people;
+            while (pp && *pp) {
+                const char *end = strchr(pp, '^');
+                size_t elen = end ? (size_t)(end - pp) : strlen(pp);
+                if (elen >= 32) {
+                    char entry[1024];
+                    if (elen >= sizeof(entry)) elen = sizeof(entry) - 1;
+                    memcpy(entry, pp, elen);
+                    entry[elen] = 0;
+                    char *f[5] = {0};
+                    int nf = parse_person_entry(entry, f);
+                    if (nf >= 4) {
+                        uint64_t w = suggest_weight_of(people, pn, f[0]);
+                        if (w > 0) {
+                            if (w > 14400) w = 14400;
+                            score += 40 + w / 40;
+                            if (w > best_person_w) { best_person_w = w; copy_str(best_person, sizeof(best_person), f[1]); }
+                        }
+                    }
+                }
+                if (!end) break;
+                pp = end + 1;
+            }
+            score += fnv1a(it->id, 0x9e3779b97f4a7c15ULL) % 17;
+            StRecCand *c = &cands[n++];
+            c->it = it;
+            c->score = score;
+            if (best_person_w > 0 && best_person_w >= best_genre_w) snprintf(c->reason, sizeof(c->reason), "More with %s", best_person);
+            else if (best_genre_w > 0) snprintf(c->reason, sizeof(c->reason), "Because you like %s", best_genre);
+            else snprintf(c->reason, sizeof(c->reason), "Unwatched pick for you");
+        }
+        for (int a = 1; a < n; a++) {
+            StRecCand key = cands[a];
+            int b = a - 1;
+            while (b >= 0 && (cands[b].score < key.score ||
+                   (cands[b].score == key.score && _stricmp(cands[b].it->name, key.it->name) > 0))) {
+                cands[b + 1] = cands[b];
+                b--;
+            }
+            cands[b + 1] = key;
+        }
+    }
+    int take = n < limit ? n : limit;
+    SB b;
+    sb_init(&b);
+    if (want_ids) {
+        sb_add(&b, "{\"data\":{\"movies\":[");
+        int em = 0;
+        for (int i = 0; i < take; i++) if (cands && cands[i].it->type == 0) {
+            if (em) sb_ch(&b, ',');
+            json_escape(&b, cands[i].it->id);
+            em++;
+        }
+        sb_add(&b, "],\"series\":[");
+        int es = 0;
+        for (int i = 0; i < take; i++) if (cands && cands[i].it->type == 1) {
+            if (es) sb_ch(&b, ',');
+            json_escape(&b, cands[i].it->id);
+            es++;
+        }
+        sb_add(&b, "],\"total\":");
+        sb_ll(&b, (long long)(em + es));
+        sb_add(&b, "}}");
+    } else {
+        sb_add(&b, "{\"server\":");
+        wl_server_json(&b);
+        sb_add(&b, ",\"user\":{\"id\":");
+        json_escape(&b, sess && sess->user_id[0] ? sess->user_id : "");
+        sb_add(&b, ",\"name\":");
+        json_escape(&b, sess && sess->username[0] ? sess->username : g_cfg.username);
+        sb_add(&b, "},\"params\":{\"type\":");
+        char tclean[40];
+        sanitize_field(tclean, sizeof(tclean), typ);
+        json_escape(&b, tclean);
+        sb_add(&b, ",\"limit\":");
+        sb_ll(&b, limit);
+        if (jfid[0]) { sb_add(&b, ",\"jellyfinServerId\":"); json_escape(&b, jfid); }
+        if (rangebuf[0]) { sb_add(&b, ",\"range\":"); json_escape(&b, rangebuf); }
+        sb_add(&b, "},\"data\":[");
+        for (int i = 0; i < take; i++) {
+            const Item *it = cands[i].it;
+            char nm[256];
+            copy_str(nm, sizeof(nm), it->meta_title[0] ? it->meta_title : it->name);
+            int year = it->meta_year > 0 ? it->meta_year : it->year;
+            char sim[32];
+            double sval = (double)cands[i].score / 200.0;
+            if (sval > 0.99) sval = 0.99;
+            if (sval < 0.01) sval = 0.01;
+            snprintf(sim, sizeof(sim), "%.3f", sval);
+            if (i) sb_ch(&b, ',');
+            sb_add(&b, "{\"item\":");
+            sb_ch(&b, '{');
+            sb_kv_str(&b, "id", it->id, 0);
+            sb_kv_str(&b, "name", nm, 1);
+            sb_kv_str(&b, "type", it->type == 0 ? "Movie" : "Series", 1);
+            sb_add(&b, ",\"primaryImageTag\":\"tl1\"");
+            if (it->meta_backdrop[0]) sb_add(&b, ",\"backdropImageTag\":\"tl1\"");
+            const char *ov = it->meta_overview[0] ? it->meta_overview : it->overview;
+            if (ov[0]) sb_kv_str(&b, "overview", ov, 1);
+            if (year > 0) sb_kv_ll(&b, "year", year, 1);
+            sb_ch(&b, '}');
+            sb_add(&b, ",\"similarity\":");
+            sb_add(&b, sim);
+            sb_add(&b, ",\"basedOn\":[],\"reason\":");
+            json_escape(&b, cands[i].reason);
+            sb_ch(&b, '}');
+        }
+        sb_add(&b, "]}");
+    }
+    LeaveCriticalSection(&g_lock);
+    free(genres);
+    free(people);
+    free(watched);
+    free(state_played);
+    free(state_pos);
+    if (cands) free(cands);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static int ss_json_key_present(const char *json, const char *key) {
+    return json && json_value_ptr(json, key) != NULL;
+}
+
+static int ss_json_str_field(const char *json, const char *key, char *out, size_t cap) {
+    if (cap) out[0] = 0;
+    const char *p = json_value_ptr(json, key);
+    if (!p || *p != '"') return 0;
+    return json_str_value(json, key, out, cap);
+}
+
+static int ss_json_bool_field(const char *json, const char *key, int *out) {
+    const char *p = json_value_ptr(json, key);
+    if (!p) return 0;
+    if (strncmp(p, "true", 4) == 0) { *out = 1; return 1; }
+    if (strncmp(p, "false", 5) == 0) { *out = 0; return 1; }
+    return 0;
+}
+
+static int st_parse_positive_int(const char *s, int *out) {
+    if (!s || !s[0]) return 0;
+    for (const char *p = s; *p; p++) if (*p < '0' || *p > '9') return 0;
+    int v = atoi(s);
+    if (v <= 0) return 0;
+    *out = v;
+    return 1;
+}
+
+static void ss_list_watchlists(Req *r, Session *sess, int promoted_only) {
+    char fmt[24] = "", limbuf[24] = "", prevbuf[16] = "";
+    req_query(r, "format", fmt, sizeof(fmt));
+    req_query(r, "limit", limbuf, sizeof(limbuf));
+    req_query(r, "includePreview", prevbuf, sizeof(prevbuf));
+    int limit = limbuf[0] ? atoi(limbuf) : 100;
+    if (limit <= 0) limit = 100;
+    if (limit > 512) limit = 512;
+    int include_preview = 1;
+    if (prevbuf[0] && (streqi(prevbuf, "false") || streqi(prevbuf, "0"))) include_preview = 0;
+    int want_ids = streqi(fmt, "ids");
+    int sel_kind[512], sel_idx[512];
+    int sel_n = 0;
+    SB b;
+    sb_init(&b);
+    EnterCriticalSection(&g_lock);
+    if (!promoted_only) {
+        for (int i = 0; i < g_watchlist_count && sel_n < 512; i++) {
+            UserWatchlist *w = &g_watchlists[i];
+            if (!w->is_public && (!sess || strcmp(w->user_id, sess->user_id) != 0)) continue;
+            sel_kind[sel_n] = 0;
+            sel_idx[sel_n] = i;
+            sel_n++;
+        }
+    }
+    for (int i = 0; i < g_collection_count && sel_n < 512; i++) {
+        sel_kind[sel_n] = 1;
+        sel_idx[sel_n] = i;
+        sel_n++;
+    }
+    if (sel_n > limit) sel_n = limit;
+    if (promoted_only) {
+        sb_add(&b, "{\"server\":");
+        wl_server_json(&b);
+        sb_add(&b, ",");
+    } else {
+        sb_add(&b, "{");
+    }
+    if (want_ids) {
+        sb_add(&b, "\"data\":{\"watchlists\":[");
+        int emitted = 0;
+        for (int k = 0; k < sel_n; k++) {
+            WatchlistView v;
+            if (sel_kind[k] == 0) watchlist_view_from_user_locked(&g_watchlists[sel_idx[k]], &v);
+            else watchlist_view_from_collection_locked(&g_collections[sel_idx[k]], &v);
+            if (emitted) sb_ch(&b, ',');
+            char idbuf[32];
+            snprintf(idbuf, sizeof(idbuf), "%d", v.id);
+            json_escape(&b, idbuf);
+            emitted++;
+        }
+        sb_add(&b, "],\"total\":");
+        sb_ll(&b, emitted);
+        sb_add(&b, "}}");
+    } else {
+        sb_add(&b, "\"data\":[");
+        for (int k = 0; k < sel_n; k++) {
+            WatchlistView v;
+            if (sel_kind[k] == 0) watchlist_view_from_user_locked(&g_watchlists[sel_idx[k]], &v);
+            else watchlist_view_from_collection_locked(&g_collections[sel_idx[k]], &v);
+            if (k) sb_ch(&b, ',');
+            wl_dto_json(&b, &v, 0, include_preview);
+        }
+        sb_add(&b, "],\"total\":");
+        sb_ll(&b, sel_n);
+        sb_add(&b, "}");
+    }
+    LeaveCriticalSection(&g_lock);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void ss_watchlist_detail(Req *r, Session *sess, int id) {
+    char fmt[24] = "";
+    req_query(r, "format", fmt, sizeof(fmt));
+    int want_ids = streqi(fmt, "ids");
+    WatchlistView v;
+    int found = 0;
+    SB b;
+    sb_init(&b);
+    EnterCriticalSection(&g_lock);
+    int ui = watchlist_user_find_locked(id);
+    if (ui >= 0) {
+        if (!g_watchlists[ui].is_public && (!sess || strcmp(g_watchlists[ui].user_id, sess->user_id) != 0)) {
+            LeaveCriticalSection(&g_lock);
+            sb_free(&b);
+            respond_json_err(r->sock, 403, "Watchlist is private");
+            return;
+        }
+        watchlist_view_from_user_locked(&g_watchlists[ui], &v);
+        found = 1;
+    } else {
+        Collection *c = collection_find_numeric_locked(id, NULL);
+        if (c) {
+            watchlist_view_from_collection_locked(c, &v);
+            found = 1;
+        }
+    }
+    if (!found) {
+        LeaveCriticalSection(&g_lock);
+        sb_free(&b);
+        respond_json_err(r->sock, 404, "Watchlist not found");
+        return;
+    }
+    sb_add(&b, "{\"server\":");
+    wl_server_json(&b);
+    sb_add(&b, ",\"data\":");
+    if (want_ids) {
+        sb_ch(&b, '{');
+        sb_kv_ll(&b, "id", id, 0);
+        sb_kv_str(&b, "name", v.name, 1);
+        sb_add(&b, ",\"items\":[");
+        for (int i = 0; i < v.id_count; i++) {
+            if (i) sb_ch(&b, ',');
+            json_escape(&b, v.ids[i]);
+        }
+        sb_add(&b, "]}");
+    } else {
+        wl_dto_json(&b, &v, 1, 0);
+    }
+    sb_add(&b, "}");
+    LeaveCriticalSection(&g_lock);
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void ss_watchlist_create(Req *r, Session *sess) {
+    const char *body = r->body ? r->body : "";
+    char name[128] = "", desc[256] = "", allowed[16] = "", order[24] = "custom";
+    if (!ss_json_str_field(body, "name", name, sizeof(name)) || !name[0]) {
+        respond_json_err(r->sock, 400, "Name is required");
+        return;
+    }
+    sanitize_field(name, sizeof(name), name);
+    if (!name[0]) { respond_json_err(r->sock, 400, "Name is required"); return; }
+    ss_json_str_field(body, "description", desc, sizeof(desc));
+    sanitize_field(desc, sizeof(desc), desc);
+    int is_public = 0;
+    ss_json_bool_field(body, "isPublic", &is_public);
+    if (ss_json_str_field(body, "allowedItemType", allowed, sizeof(allowed))) {
+        if (!streqi(allowed, "Movie") && !streqi(allowed, "Series") && !streqi(allowed, "Episode")) allowed[0] = 0;
+    }
+    if (ss_json_str_field(body, "defaultSortOrder", order, sizeof(order))) {
+        if (!streqi(order, "custom") && !streqi(order, "name") && !streqi(order, "dateAdded") && !streqi(order, "releaseDate")) copy_str(order, sizeof(order), "custom");
+    } else copy_str(order, sizeof(order), "custom");
+    WatchlistView v;
+    int err = 0;
+    SB b;
+    sb_init(&b);
+    EnterCriticalSection(&g_lock);
+    if (watchlist_user_find_name_locked(sess ? sess->user_id : "", name) >= 0) {
+        err = 409;
+    } else if (g_watchlist_count >= TSERVER_MAX_WATCHLISTS) {
+        err = 500;
+    } else {
+        int id = 1;
+        for (int i = 0; i < g_watchlist_count; i++) if (g_watchlists[i].id >= id) id = g_watchlists[i].id + 1;
+        UserWatchlist *w = &g_watchlists[g_watchlist_count++];
+        memset(w, 0, sizeof(*w));
+        w->id = id;
+        copy_str(w->name, sizeof(w->name), name);
+        copy_str(w->description, sizeof(w->description), desc);
+        w->is_public = is_public;
+        copy_str(w->allowed_item_type, sizeof(w->allowed_item_type), allowed);
+        copy_str(w->default_sort_order, sizeof(w->default_sort_order), order);
+        w->created_at = (int64_t)time(NULL);
+        w->updated_at = w->created_at;
+        copy_str(w->user_id, sizeof(w->user_id), sess ? sess->user_id : "");
+        save_watchlists_locked();
+        watchlist_view_from_user_locked(w, &v);
+        sb_add(&b, "{\"data\":");
+        wl_dto_json(&b, &v, 0, 0);
+        sb_ch(&b, '}');
+    }
+    LeaveCriticalSection(&g_lock);
+    if (err == 409) { sb_free(&b); respond_json_err(r->sock, 409, "A watchlist with that name exists"); return; }
+    if (err) { sb_free(&b); respond_json_err(r->sock, err, "Could not create watchlist"); return; }
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void ss_watchlist_patch(Req *r, Session *sess, int id) {
+    const char *body = r->body ? r->body : "";
+    WatchlistView v;
+    int err = 0;
+    SB b;
+    sb_init(&b);
+    EnterCriticalSection(&g_lock);
+    int ui = watchlist_user_find_locked(id);
+    if (ui < 0) {
+        int is_coll = collection_find_numeric_locked(id, NULL) != NULL;
+        err = is_coll ? 403 : 404;
+    } else if (sess && strcmp(g_watchlists[ui].user_id, sess->user_id) != 0) {
+        err = 403;
+    } else {
+        UserWatchlist *w = &g_watchlists[ui];
+        char tmp[256];
+        if (ss_json_key_present(body, "name")) {
+            ss_json_str_field(body, "name", tmp, sizeof(tmp));
+            sanitize_field(tmp, sizeof(tmp), tmp);
+            if (!tmp[0]) err = 400;
+            else if (watchlist_user_find_name_locked(w->user_id, tmp) >= 0 && !streqi(w->name, tmp)) err = 409;
+            else copy_str(w->name, sizeof(w->name), tmp);
+        }
+        if (!err && ss_json_key_present(body, "description")) {
+            tmp[0] = 0;
+            ss_json_str_field(body, "description", tmp, sizeof(tmp));
+            sanitize_field(tmp, sizeof(tmp), tmp);
+            copy_str(w->description, sizeof(w->description), tmp);
+        }
+        if (!err && ss_json_key_present(body, "isPublic")) {
+            int val = 0;
+            if (ss_json_bool_field(body, "isPublic", &val)) w->is_public = val;
+        }
+        if (!err && ss_json_key_present(body, "allowedItemType")) {
+            tmp[0] = 0;
+            ss_json_str_field(body, "allowedItemType", tmp, sizeof(tmp));
+            if (streqi(tmp, "Movie") || streqi(tmp, "Series") || streqi(tmp, "Episode")) copy_str(w->allowed_item_type, sizeof(w->allowed_item_type), tmp);
+            else w->allowed_item_type[0] = 0;
+        }
+        if (!err && ss_json_key_present(body, "defaultSortOrder")) {
+            tmp[0] = 0;
+            ss_json_str_field(body, "defaultSortOrder", tmp, sizeof(tmp));
+            if (streqi(tmp, "custom") || streqi(tmp, "name") || streqi(tmp, "dateAdded") || streqi(tmp, "releaseDate")) copy_str(w->default_sort_order, sizeof(w->default_sort_order), tmp);
+            else copy_str(w->default_sort_order, sizeof(w->default_sort_order), "custom");
+        }
+        if (!err) {
+            w->updated_at = (int64_t)time(NULL);
+            save_watchlists_locked();
+            watchlist_view_from_user_locked(w, &v);
+            sb_add(&b, "{\"data\":");
+            wl_dto_json(&b, &v, 0, 0);
+            sb_ch(&b, '}');
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    if (err) {
+        sb_free(&b);
+        respond_json_err(r->sock, err, err == 403 ? "Watchlist is read-only" : (err == 409 ? "A watchlist with that name exists" : (err == 400 ? "Name is required" : "Watchlist not found")));
+        return;
+    }
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void ss_watchlist_delete(Req *r, Session *sess, int id) {
+    int err = 0;
+    EnterCriticalSection(&g_lock);
+    int ui = watchlist_user_find_locked(id);
+    if (ui < 0) {
+        err = collection_find_numeric_locked(id, NULL) ? 403 : 404;
+    } else if (sess && strcmp(g_watchlists[ui].user_id, sess->user_id) != 0) {
+        err = 403;
+    } else {
+        int out = 0;
+        for (int i = 0; i < g_watchlist_item_count; i++) {
+            if (g_watchlist_items[i].watchlist_id != id) g_watchlist_items[out++] = g_watchlist_items[i];
+        }
+        g_watchlist_item_count = out;
+        for (int i = ui; i + 1 < g_watchlist_count; i++) g_watchlists[i] = g_watchlists[i + 1];
+        g_watchlist_count--;
+        save_watchlists_locked();
+    }
+    LeaveCriticalSection(&g_lock);
+    if (err) { respond_json_err(r->sock, err, err == 403 ? "Promoted watchlists are read-only" : "Watchlist not found"); return; }
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"success\":true}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void ss_watchlist_add_item(Req *r, Session *sess, int id) {
+    const char *body = r->body ? r->body : "";
+    char item_id[64] = "";
+    ss_json_str_field(body, "itemId", item_id, sizeof(item_id));
+    char *ip = item_id;
+    while (*ip == ' ') ip++;
+    char clean_id[40];
+    copy_str(clean_id, sizeof(clean_id), ip);
+    int err = 0, pos = 0;
+    int64_t added_at = (int64_t)time(NULL);
+    WatchlistItemEntry existing;
+    int has_existing = 0;
+    SB b;
+    sb_init(&b);
+    EnterCriticalSection(&g_lock);
+    int ui = watchlist_user_find_locked(id);
+    if (ui < 0) {
+        err = collection_find_numeric_locked(id, NULL) ? 403 : 404;
+    } else if (sess && strcmp(g_watchlists[ui].user_id, sess->user_id) != 0) {
+        err = 403;
+    } else if (strlen(clean_id) != 32) {
+        err = 400;
+    } else {
+        Item check;
+        if (!copy_item_locked(clean_id, &check)) err = 404;
+    }
+    if (!err) {
+        for (int i = 0; i < g_watchlist_item_count; i++) {
+            if (g_watchlist_items[i].watchlist_id == id && streqi(g_watchlist_items[i].item_id, clean_id)) {
+                existing = g_watchlist_items[i];
+                has_existing = 1;
+                break;
+            }
+        }
+        if (has_existing) {
+            pos = existing.position;
+            added_at = existing.added_at;
+        } else if (g_watchlist_item_count >= TSERVER_MAX_WATCHLIST_ITEMS) {
+            err = 500;
+        } else {
+            pos = 1;
+            for (int i = 0; i < g_watchlist_item_count; i++) {
+                if (g_watchlist_items[i].watchlist_id == id && g_watchlist_items[i].position >= pos) pos = g_watchlist_items[i].position + 1;
+            }
+            WatchlistItemEntry *e = &g_watchlist_items[g_watchlist_item_count++];
+            e->watchlist_id = id;
+            copy_str(e->item_id, sizeof(e->item_id), clean_id);
+            e->position = pos;
+            e->added_at = added_at;
+            save_watchlists_locked();
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+    if (err) {
+        sb_free(&b);
+        const char *msg = err == 403 ? "Promoted watchlists are read-only" : (err == 404 ? "Item not found" : (err == 400 ? "Invalid item id" : "Could not add item"));
+        respond_json_err(r->sock, err, msg);
+        return;
+    }
+    char added_iso[40];
+    iso_time((time_t)added_at, added_iso, sizeof(added_iso));
+    sb_add(&b, "{\"data\":{");
+    sb_kv_ll(&b, "id", (long long)(id * 100000 + pos), 0);
+    sb_kv_ll(&b, "watchlistId", id, 1);
+    sb_kv_str(&b, "itemId", clean_id, 1);
+    sb_kv_ll(&b, "position", pos, 1);
+    sb_kv_str(&b, "addedAt", added_iso, 1);
+    sb_add(&b, "}}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void ss_watchlist_remove_item(Req *r, Session *sess, int id, const char *item_id) {
+    int err = 0;
+    EnterCriticalSection(&g_lock);
+    int ui = watchlist_user_find_locked(id);
+    if (ui < 0) {
+        err = collection_find_numeric_locked(id, NULL) ? 403 : 404;
+    } else if (sess && strcmp(g_watchlists[ui].user_id, sess->user_id) != 0) {
+        err = 403;
+    } else {
+        int out = 0;
+        for (int i = 0; i < g_watchlist_item_count; i++) {
+            if (g_watchlist_items[i].watchlist_id == id && streqi(g_watchlist_items[i].item_id, item_id)) continue;
+            g_watchlist_items[out++] = g_watchlist_items[i];
+        }
+        g_watchlist_item_count = out;
+        save_watchlists_locked();
+    }
+    LeaveCriticalSection(&g_lock);
+    if (err) { respond_json_err(r->sock, err, err == 403 ? "Promoted watchlists are read-only" : "Watchlist not found"); return; }
+    SB b;
+    sb_init(&b);
+    sb_add(&b, "{\"success\":true}");
+    respond_json(r->sock, 200, &b);
+    sb_free(&b);
+}
+
+static void handle_streamystats_api(Req *r, char segs[TSERVER_MAX_SEGS][256], int nseg) {
+    Session sess;
+    if (!auth_session(r, &sess)) return;
+    if (nseg >= 2 && streqi(segs[1], "search") && nseg == 2) {
+        if (!streqi(r->method, "GET")) { respond_json_err(r->sock, 405, "Method not allowed"); return; }
+        handle_streamystats_search(r);
+        return;
+    }
+    if (nseg >= 2 && streqi(segs[1], "recommendations") && nseg == 2) {
+        if (!streqi(r->method, "GET")) { respond_json_err(r->sock, 405, "Method not allowed"); return; }
+        handle_streamystats_recommendations(r, &sess);
+        return;
+    }
+    if (nseg >= 2 && streqi(segs[1], "watchlists")) {
+        if (nseg == 2) {
+            if (streqi(r->method, "GET")) { ss_list_watchlists(r, &sess, 0); return; }
+            if (streqi(r->method, "POST")) { ss_watchlist_create(r, &sess); return; }
+            respond_json_err(r->sock, 405, "Method not allowed");
+            return;
+        }
+        if (nseg == 3 && streqi(segs[2], "promoted")) {
+            if (streqi(r->method, "GET")) { ss_list_watchlists(r, &sess, 1); return; }
+            respond_json_err(r->sock, 405, "Method not allowed");
+            return;
+        }
+        int wl_id = 0;
+        if (!st_parse_positive_int(segs[2], &wl_id)) {
+            respond_json_err(r->sock, 404, "Watchlist not found");
+            return;
+        }
+        if (nseg == 3) {
+            if (streqi(r->method, "GET")) { ss_watchlist_detail(r, &sess, wl_id); return; }
+            if (streqi(r->method, "PATCH")) { ss_watchlist_patch(r, &sess, wl_id); return; }
+            if (streqi(r->method, "DELETE")) { ss_watchlist_delete(r, &sess, wl_id); return; }
+            respond_json_err(r->sock, 405, "Method not allowed");
+            return;
+        }
+        if (nseg == 4 && streqi(segs[3], "items")) {
+            if (streqi(r->method, "POST")) { ss_watchlist_add_item(r, &sess, wl_id); return; }
+            respond_json_err(r->sock, 405, "Method not allowed");
+            return;
+        }
+        if (nseg == 5 && streqi(segs[3], "items")) {
+            if (streqi(r->method, "DELETE")) { ss_watchlist_remove_item(r, &sess, wl_id, segs[4]); return; }
+            respond_json_err(r->sock, 405, "Method not allowed");
+            return;
+        }
+    }
+    respond_json_err(r->sock, 404, "Streamystats endpoint not found");
+}
+
 static void respond_show_children(Req *r, const char *series_id, int episodes_mode) {
     char season_filter[64] = "";
     req_query(r, "seasonId", season_filter, sizeof(season_filter));
@@ -5345,8 +6831,13 @@ static void route_request(Req *r) {
         return;
     }
 
+    if (nseg >= 1 && streqi(segs[0], "api")) {
+        handle_streamystats_api(r, segs, nseg);
+        return;
+    }
+
     if (nseg == 0) {
-        const char *hello = "Torlink Streamyfin server (Jellyfin-compatible API)\n";
+        const char *hello = "Torlink Streamyfin server (Jellyfin-compatible API + Streamystats)\n";
         send_response_raw(r->sock, 200, "text/plain; charset=utf-8", NULL,
                           hello, strlen(hello), 0, 0);
         return;
@@ -5936,6 +7427,7 @@ __declspec(dllexport) int32_t torlink_serve_run(void) {
     g_cfg = cfg;
     g_prev_cfg = cfg;
     load_states_locked();
+    load_watchlists_locked();
     load_tokens_locked(&cfg);
     g_started_at = time(NULL);
     g_started_iso[0] = 0;

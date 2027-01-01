@@ -312,3 +312,19 @@ Started from v0.7.0 (`fef6146`). Implementing the user's prioritized roadmap ite
 - [x] Verified isolated test profile: Streamyfin playback start/progress/stopped wrote history rows with delta seconds; `/Items/Suggestions` ranked the unwatched movie; BoxSet list/detail/children/poster and Collections view worked; session Pause/Unpause and control-file Stop worked; CLI stats/recommend/tonight/wrapped/import/history/collections-refresh worked; generated collections file contained Picks and Because-you-watched rows.
 - Verification baseline: `blood check`, `blood test` (32/32), `blood lint` (0 findings), `scripts/build.ps1`.
 - Release version: **0.12.12**.
+
+---
+
+# v0.12.13 - Streamystats integration for Streamyfin
+
+- [x] Native server now exposes the Streamystats-compatible API used by Streamyfin's **More > Integrations > Streamystats** screen, so Torlink can be entered directly as the Streamystats URL (same server URL as Jellyfin).
+- [x] `GET /api/recommendations`: personalized unwatched Movie/Series recommendations ranked from watch history + genres/cast/rating, supporting `format=ids` (home rows) and `format=full` (item metadata, similarity, reason), `type`, `limit`, `jellyfinServerId`, `range` echo.
+- [x] `GET /api/watchlists/promoted`, `GET /api/watchlists`, `GET /api/watchlists/{id}?format=ids|full`: generated BoxSet collections (Torlink Picks, Because you watched..., AI mood collections, My Watchlist, Leaving Soon, My Favorites) are exposed as promoted/public watchlists and work as Streamyfin home rows and Public Watchlists with Jellyfin item resolution. Numeric watchlist IDs derive deterministically from collection IDs.
+- [x] Full watchlist CRUD for Streamyfin's Watchlists tab: `POST /api/watchlists`, `PATCH`/`DELETE /api/watchlists/{id}`, `POST /api/watchlists/{id}/items`, `DELETE /api/watchlists/{id}/items/{itemId}`; ownership checks, duplicate-name and validation errors, persistence in `serve-watchlists.tsv` and `serve-watchlist-items.tsv`. Promoted collections are read-only.
+- [x] `GET /api/search` for Streamystats search: movies, series, episodes, seasons, actors/directors/writers and watchlists, `format=ids|full`, type filters and token matching across title/series/overview/genres/cast.
+- [x] Jellyfin `/Items?ids=` now resolves Person IDs to Person DTOs (and BoxSet IDs) so Streamystats actor search results open person pages and cast photos; item IDs still return regular DTOs.
+- [x] Settings Streamyfin card notes Streamystats integration and adds **Copy Streamystats URL**; server API version bumped to 4 so a running pre-update background server restarts automatically after update.
+- [x] Auth uses existing Jellyfin tokens (`Authorization: MediaBrowser Token="..."`, `X-Emby-Token`, etc.); Streamyfin custom headers can stay None or Jellyfin.
+- [x] Verified isolated server: `/api/recommendations` ids/full, `/api/watchlists/promoted`, promoted collection detail ids/full, watchlist create/update/delete/add/remove persisted and reloaded, `/api/search` ids/full for movie and actor queries, `/Items?ids=` Person + movie resolution.
+- Verification baseline: `blood check`, `blood test` (32/32), `blood lint` (0 findings), `scripts/build.ps1`.
+- Release version: **0.12.13**.

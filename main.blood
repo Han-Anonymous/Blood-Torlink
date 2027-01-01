@@ -2906,6 +2906,14 @@ fn handle_msg(
                 set_notice(mut s, "Could not write to the clipboard.", 3u64)
             }
         }
+        Msg.ServeCopyStatsUrl => {
+            let url = serve_display_url(s)
+            if copy_text(url.clone()) {
+                set_notice(mut s, "Copied Streamystats URL for Streamyfin Integrations: ${url}", 1u64)
+            } else {
+                set_notice(mut s, "Could not write to the clipboard.", 3u64)
+            }
+        }
         Msg.ServeRefresh => {
             s.serve_status = load_serve_status()
             s.serve_autostart = serve_autostart_enabled()

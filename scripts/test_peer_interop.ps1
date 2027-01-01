@@ -162,6 +162,9 @@ try {
     $stB = Wait-Server 'b' $ports['b']
     # Peer auth check using B's identity + shared secret.
     $peerLineB = (Get-Content (Get-ProfileFile 'b' 'data\peers.tsv') | Select-Object -First 1) -split "`t"
+    $peerLineA = (Get-Content (Get-ProfileFile 'a' 'data\peers.tsv') | Select-Object -First 1) -split "`t"
+    Assert ($peerLineA[1] -eq 'Machine B') "A should label paired machine as Machine B (got '$($peerLineA[1])')"
+    Assert ($peerLineB[1] -eq 'Machine A') "B should label paired machine as Machine A (got '$($peerLineB[1])')"
     $secretAB = Read-DpapiHex $peerLineB[3]
     $bId = 'b' * 32
     $aBase = "http://127.0.0.1:$($ports['a'])"
@@ -428,6 +431,12 @@ try {
     [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\peer-pair.txt'), "PAIR0003`t$exp`n")
     $code = Invoke-TorlinkCli 'c' @('--peer-pair', "http://127.0.0.1:$($ports['b'])", 'PAIR0003', "http://127.0.0.1:$($ports['c'])") @{ TORLINK_RPC_PORT = "$rpcC"; TORLINK_RPC_SECRET = $rpcSecret; TORLINK_ARIA2_BT_PORT = $btPort }
     Assert ($code -eq 0) "C pairing with B failed"
+    $cPeerNames = @(Get-Content (Get-ProfileFile 'c' 'data\peers.tsv') | ForEach-Object { ($_ -split "`t")[1] } | Sort-Object)
+    Assert (($cPeerNames -join ',') -eq 'Machine A,Machine B') "C should label peers as Machine A / Machine B (got '$($cPeerNames -join ',')')"
+    $aPeerNames = @(Get-Content (Get-ProfileFile 'a' 'data\peers.tsv') | ForEach-Object { ($_ -split "`t")[1] })
+    $bPeerNames = @(Get-Content (Get-ProfileFile 'b' 'data\peers.tsv') | ForEach-Object { ($_ -split "`t")[1] })
+    Assert (($aPeerNames -contains 'Machine B') -and ($aPeerNames -contains 'Machine C')) "A should label B/C correctly"
+    Assert (($bPeerNames -contains 'Machine A') -and ($bPeerNames -contains 'Machine C')) "B should label A/C correctly"
     $procC = Start-TorlinkProcess 'c' @('--serve') @{ TORLINK_RPC_PORT = "$rpcC"; TORLINK_RPC_SECRET = $rpcSecret; TORLINK_ARIA2_BT_PORT = $btPort }
     $procs += $procC
     $stC = Wait-Server 'c' $ports['c']

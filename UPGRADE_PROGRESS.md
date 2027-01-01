@@ -563,3 +563,14 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] Verified on isolated profile: v0.12.30 binary crashed 2s after clicking **Find torrents** on The Witcher details page; fixed build stayed alive past 15s with all 16 results, posters/thumbnails and source chips rendered (including the ⭐ release row).
 - Verification baseline: `blood check`, `blood test` (50/50), `blood lint` (0 findings), `scripts/build.ps1` PASS.
 - Release version: **0.12.31**.
+
+---
+
+# v0.12.32 - Fix paired machine labels after pairing
+
+- [x] Root cause: the peer pair/confirm response put the joining machine's own `device_name` into the `name` field, and `peer_pair_with` stored that as the paired machine's label. When Hanzalah-Swift joined the laptop it saved the laptop under its own hostname, producing a duplicate `HANZALAH-SWIFT` peer label.
+- [x] Fixed the peer API to advertise a real machine display name (custom Stream `server_name`, otherwise `COMPUTERNAME`) in pairing responses and `/peer/v1/me|library|sync|events`; pair/confirm now returns the responder's machine name, and the client rejects an echoed local name in favour of the remote device name.
+- [x] `/peer/v1/sync` now exposes `machine_name` and the sync loop self-heals existing peer labels when it differs from the stored name.
+- [x] Added unit coverage for remote-label selection and interop assertions that all three test machines store the other machines' labels (`Machine A`/`Machine B`/`Machine C`), never their own.
+- Verification baseline: `blood check`, `blood test` (51/51), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
+- Release version: **0.12.32**.

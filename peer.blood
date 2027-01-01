@@ -172,11 +172,27 @@ pub fn peer_local_id() -> str needs { std.sys.Env, std.sys.Fs, SecretSys } {
     secret_random_hex(32u64)
 }
 
-pub fn peer_local_name() -> str needs { std.sys.Env } {
+pub fn peer_local_name() -> str needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let cfg = load_serve_cfg()
+    let sn = cfg.server_name.trim().clone()
+    if !sn.is_empty() && sn != "Torlink Stream" { return sn }
     match std.sys.Env.var("COMPUTERNAME") {
         .Some(v) => if v.trim().is_empty() { "Torlink PC".clone() } else { v.trim().clone() },
         .None => "Torlink PC".clone(),
     }
+}
+
+/// Picks the other machine's label from a pairing response without ever
+/// preferring our own machine name (older servers echoed the caller's name
+/// back in the `name` field). Falls back to the server display name.
+pub fn peer_remote_display_name(name: str, device_name: str, local_name: str) -> str {
+    let n = name.trim().clone()
+    let d = device_name.trim().clone()
+    if !n.is_empty() && n != local_name { return n }
+    if !d.is_empty() && d != local_name { return d }
+    if !n.is_empty() { return n }
+    if !d.is_empty() { return d }
+    "Torlink PC".clone()
 }
 
 // ---------------- peer list / status storage ----------------
@@ -428,7 +444,7 @@ pub fn peer_pair_with(url_raw: str, code: str, local_url: str) -> Result<PeerInf
     }
     let p = PeerInfo {}
     p.id = r.device_id.clone()
-    p.name = if r.name.is_empty() { if r.device_name.is_empty() { "Torlink PC".clone() } else { r.device_name.clone() } } else { r.name.clone() }
+    p.name = peer_remote_display_name(r.name.clone(), r.device_name.clone(), local_name.clone())
     p.url = mut_base
     p.secret = r.secret.clone()
     p.secret_protected = secret_protect_hex(r.secret.clone())
@@ -481,6 +497,7 @@ struct PeerSyncRecDTO {
 @derive(std.Json)
 struct PeerSyncGetResp {
     device_id: str = "",
+    machine_name: str = "",
     records: Vec<PeerSyncRecDTO> = [],
     cursor: u64 = 0u64,
 }
@@ -2026,6 +2043,10 @@ fn peer_sync_with(peer: PeerInfo, local_id: str, recs_in: Vec<PeerSyncRec>, now_
             p.last_seen = now_secs
             p.last_sync = now_secs
             if (try std.json.decode<PeerSyncGetResp>(text.clone())) is .Ok(resp) {
+                let remote_name = resp.machine_name.trim().clone()
+                if !remote_name.is_empty() && resp.machine_name != p.name {
+                    p.name = remote_name
+                }
                 for r in resp.records.clone() {
                     let (r2, ch) = peer_sync_merge_remote(recs.clone(), r.key.clone(), r.value.clone(), r.updated_at, r.origin.clone(), r.tombstone)
                     recs = r2
@@ -2585,4 +2606,11 @@ test "peer saved searches and search history additive merge tracks tombstones" {
 test "peer filename sanitizing preserves unicode scalars" {
     assert peer_sanitize_filename("Amélie: Le fabuleux destin ⭐".clone()) == "Amélie  Le fabuleux destin ⭐"
     assert peer_sanitize_filename("  ".clone()) == "Untitled"
+}
+
+test "peer pairing labels the remote machine instead of our own name" {
+    assert peer_remote_display_name("LAPTOP-8VJS7IEU".clone(), "LAPTOP-8VJS7IEU".clone(), "HANZALAH-SWIFT".clone()) == "LAPTOP-8VJS7IEU"
+    // Older server echoed the caller's own name in `name`; don't store that.
+    assert peer_remote_display_name("HANZALAH-SWIFT".clone(), "Torlink Stream".clone(), "HANZALAH-SWIFT".clone()) == "Torlink Stream"
+    assert peer_remote_display_name("".clone(), "".clone(), "A".clone()) == "Torlink PC"
 }

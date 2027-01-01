@@ -86,6 +86,29 @@ static int peer_status_counts(int *total, int *online) {
     return 1;
 }
 
+/* Peer-facing machine display name: a customized Stream server_name wins,
+ * otherwise use the Windows computer name so two machines with the default
+ * "Torlink Stream" server name do not collide (and never echo the caller's
+ * own name back during pairing). */
+static void peer_machine_name(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (g_cfg.server_name[0] && strcmp(g_cfg.server_name, "Torlink Stream") != 0) {
+        copy_str(out, cap, g_cfg.server_name);
+        return;
+    }
+    DWORD n = GetEnvironmentVariableA("COMPUTERNAME", out, (DWORD)cap);
+    if (n > 0 && (size_t)n < cap) {
+        char *p = out;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (p != out) memmove(out, p, strlen(p) + 1);
+        size_t len = strlen(out);
+        while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '\t' || out[len - 1] == '\r' || out[len - 1] == '\n')) out[--len] = 0;
+        if (len > 0) return;
+    }
+    copy_str(out, cap, g_cfg.server_name[0] ? g_cfg.server_name : "Torlink PC");
+}
+
 static volatile LONG g_peer_fail_window = 0;
 static volatile LONG g_peer_fail_count = 0;
 
@@ -408,7 +431,9 @@ static void peer_handle_pair(Req *r, const char *sub, int init_step) {
         sb_init(&b);
         sb_ch(&b, '{');
         sb_kv_str(&b, "device_id", g_cfg.server_id, 0);
-        sb_kv_str(&b, "device_name", g_cfg.server_name, 1);
+        char mname[128];
+        peer_machine_name(mname, sizeof(mname));
+        sb_kv_str(&b, "device_name", mname, 1);
         char challenge[65];
         char seed[256];
         snprintf(seed, sizeof(seed), "torlink-peer:%s:%s", g_cfg.server_id, code);
@@ -476,8 +501,10 @@ static void peer_handle_pair(Req *r, const char *sub, int init_step) {
     sb_init(&b);
     sb_ch(&b, '{');
     sb_kv_str(&b, "device_id", g_cfg.server_id, 0);
-    sb_kv_str(&b, "device_name", g_cfg.server_name, 1);
-    sb_kv_str(&b, "name", namec, 1);
+    char mname[128];
+    peer_machine_name(mname, sizeof(mname));
+    sb_kv_str(&b, "device_name", mname, 1);
+    sb_kv_str(&b, "name", mname, 1);
     sb_kv_str(&b, "secret", secret, 1);
     sb_ch(&b, '}');
     respond_json(r->sock, 200, &b);
@@ -490,7 +517,9 @@ static void peer_respond_me(Req *r, const PeerRec *who) {
     sb_init(&b);
     sb_ch(&b, '{');
     sb_kv_str(&b, "device_id", g_cfg.server_id, 0);
-    sb_kv_str(&b, "device_name", g_cfg.server_name, 1);
+    char mname[128];
+    peer_machine_name(mname, sizeof(mname));
+    sb_kv_str(&b, "device_name", mname, 1);
     sb_kv_str(&b, "peer_id", who ? who->id : "", 1);
     sb_kv_str(&b, "peer_name", who ? who->name : "", 1);
     sb_kv_str(&b, "api", "peer-v1", 1);
@@ -506,7 +535,9 @@ static void peer_respond_library(Req *r) {
     sb_init(&b);
     sb_ch(&b, '{');
     sb_kv_str(&b, "device_id", g_cfg.server_id, 0);
-    sb_kv_str(&b, "device_name", g_cfg.server_name, 1);
+    char mname[128];
+    peer_machine_name(mname, sizeof(mname));
+    sb_kv_str(&b, "device_name", mname, 1);
     sb_add(&b, ",\"items\":[");
     EnterCriticalSection(&g_lock);
     int first = 1;
@@ -689,6 +720,10 @@ static void peer_handle_sync(Req *r, const PeerRec *who) {
         sb_init(&b);
         sb_ch(&b, '{');
         sb_kv_str(&b, "device_id", g_cfg.server_id, 0);
+        char mname[128];
+        peer_machine_name(mname, sizeof(mname));
+        sb_kv_str(&b, "device_name", mname, 1);
+        sb_kv_str(&b, "machine_name", mname, 1);
         sb_add(&b, ",\"records\":[");
         int first = 1;
         for (int i = 0; i < n; i++) {
@@ -819,7 +854,9 @@ static void peer_respond_events(Req *r) {
     sb_init(&b);
     sb_ch(&b, '{');
     sb_kv_str(&b, "device_id", g_cfg.server_id, 0);
-    sb_kv_str(&b, "device_name", g_cfg.server_name, 1);
+    char mname[128];
+    peer_machine_name(mname, sizeof(mname));
+    sb_kv_str(&b, "device_name", mname, 1);
     sb_kv_ll(&b, "cursor", cursor, 1);
     sb_kv_str(&b, "protocol", "peer-v1", 1);
     sb_add(&b, ",\"events\":[]}");

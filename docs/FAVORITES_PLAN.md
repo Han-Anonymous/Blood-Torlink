@@ -1,9 +1,9 @@
 # Torlink Favorites Implementation Plan
 
 Last updated: 2027-01-03
-Status: **Implemented - v0.12.47**
+Status: **Implemented - v0.12.48**
 Baseline: **v0.12.40**, server API **13**
-Release: **v0.12.47**
+Release: **v0.12.48**
 
 Status legend: `[ ]` not started, `[~]` in progress, `[x]` done, `[!]` blocked.
 
@@ -303,3 +303,4 @@ Using isolated profile (`fav-ui-e2e`, 1920x1080 @ 100%, synthetic PostMessage cl
 | 2027-01-02 | v0.12.45 shell/sidebar | Moved Back and contextual Refresh into the global shell top bar with bounded navigation history (Stream/media/person/local filter/settings state snapshots) so Details -> Find torrents -> Back returns to the same details page; added expanded, compact (64px icon rail) and hidden sidebar modes persisted per machine in `ui-prefs.tsv`, with topbar/Settings/palette/Ctrl+B controls and width-aware grids/player bounds. | `blood check`, `blood test` 74/74, `blood lint` 0, build PASS, both interop scripts PASS; UI automation verified Find torrents -> Back returns to Dark details and all three sidebar modes render/persist; Stats global Refresh updates history. |
 | 2027-01-02 | v0.12.46 TinyASR subtitles | Added on-device subtitle generation with bundled TinyASR helper (mpv/FFmpeg 16 kHz mono extraction, TinyLID auto language, chunked transcription, clause-aware SRT cues), on-demand HuggingFace model cache/decompress worker, Local Library context action + live progress row, player Generate subtitles button, Settings language card, `--asr-gen` CLI, and `.tinyasr.srt` sidecars shared through Jellyfin/Streamyfin/Android TV. | `blood check`, `blood test` 77/77, `blood lint` 0, build PASS, both interop scripts PASS; UI automation generated 722 cues for In the Lost Lands in ~42 s, verified progress/notice/rescan, Settings save and `--asr-gen` auto/explicit/unsupported paths. |
 | 2027-01-03 | v0.12.47 peer subtitle sync | Peer library catalog now carries sidecar suffix/size/mtime/content hash; bidirectional matching-item sidecar sync with per-peer state, signed pulls, suffix preservation, content-update propagation and immediate local rescan across normal/Manual/Full sync. | `blood check`, `blood test` 78/78, `blood lint` 0, build PASS, both interop scripts PASS (A↔B sidecar add/update/rescan verified); deployed local + Swift and verified Avengers `.en.tinyasr.srt` synced to Swift. |
+| 2027-01-03 | v0.12.48 duplicate sidecar fix | Match content-equivalent sidecars across different suffixes by hash (`.ass` vs `.und.ass`, `.en.srt` vs `.eng.srt`) and track equivalent local path in `peer-sidecars.tsv` to avoid duplicate subtitle tracks during sync. | `blood check`, `blood test` 78/78, `blood lint` 0, build PASS, both interop scripts PASS (no duplicate `.en.srt` created); deployed local + Swift and verified sidecar sync without duplicate tracks. |

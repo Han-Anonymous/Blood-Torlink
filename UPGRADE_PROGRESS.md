@@ -747,3 +747,12 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] **Regression coverage:** added Blood tests for sidecar suffix validation/fallback, FNV-1a hash/stem helpers, status detail with subtitles, and extended `scripts/test_peer_interop.ps1` to verify A→B sidecar sync, content updates, B→A reverse sync and rescan into `serve-library-subs.tsv` (78 tests total).
 - [x] **Verification:** `blood check`, `blood test --offline` (78/78), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_favorites_interop.ps1`, `scripts/test_peer_interop.ps1` PASS. Deployed to local and `hanzalah-swift` and verified the generated *Avengers Doomsday* `.en.tinyasr.srt` sidecar synced to Swift.
 - Release version: **0.12.47**.
+
+---
+
+# v0.12.48 - avoid duplicate equivalent sidecar tracks during sync
+
+- [x] **Content-equivalent sidecar matching:** before pulling a remote subtitle sidecar, sync checks the matching local item's existing sidecars; if another filename suffix already holds the same content hash (e.g. `.ass` vs `.und.ass`, `.en.srt` vs `.eng.srt`), it records the equivalent local path in `peer-sidecars.tsv` and skips creating a duplicate track. State fast-path now tracks whichever local path holds the content.
+- [x] **Regression coverage:** extended `scripts/test_peer_interop.ps1` to assert transferred equivalent sidecar content does not produce a duplicate `.en.srt`; existing bidirectional add/update/rescan checks remain green (78 tests total).
+- [x] **Verification:** `blood check`, `blood test --offline` (78/78), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_favorites_interop.ps1`, `scripts/test_peer_interop.ps1` PASS; deployed local + `hanzalah-swift` and verified `.en.tinyasr.srt` sync without duplicating existing equivalent subtitle tracks.
+- Release version: **0.12.48**.

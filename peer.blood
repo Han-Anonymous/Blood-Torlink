@@ -79,6 +79,7 @@ struct PeerSidecarState {
     local_hash: str = "",
     local_size: u64 = 0u64,
     local_mtime_ns: u64 = 0u64,
+    local_path: str = "",
 }
 
 struct PeerSyncRec {
@@ -982,6 +983,7 @@ fn peer_sidecars_state_load() -> Vec<PeerSidecarState> needs { std.sys.Env, std.
             local_hash: f[4u64].clone(),
             local_size: parse_u64_loose(f[5u64].clone()),
             local_mtime_ns: parse_u64_loose(f[6u64].clone()),
+            local_path: if f.len() >= 8u64 { f[7u64].clone() } else { "".clone() },
         })
     }
     out
@@ -990,7 +992,7 @@ fn peer_sidecars_state_load() -> Vec<PeerSidecarState> needs { std.sys.Env, std.
 fn peer_sidecars_state_save(items: Vec<PeerSidecarState>) -> bool needs { std.sys.Env, std.sys.Fs } {
     let text = ""
     for s in items {
-        text.push("${peer_clean(s.peer_id.clone())}\t${peer_clean(s.key.clone())}\t${peer_clean(s.suffix.clone())}\t${peer_clean(s.remote_sig.clone())}\t${peer_clean(s.local_hash.clone())}\t${s.local_size}\t${s.local_mtime_ns}\n")
+        text.push("${peer_clean(s.peer_id.clone())}\t${peer_clean(s.key.clone())}\t${peer_clean(s.suffix.clone())}\t${peer_clean(s.remote_sig.clone())}\t${peer_clean(s.local_hash.clone())}\t${s.local_size}\t${s.local_mtime_ns}\t${peer_clean(s.local_path.clone())}\n")
     }
     peer_write_text(peer_sidecars_state_path(), text)
 }
@@ -1002,22 +1004,24 @@ fn peer_sidecars_state_find(items: Vec<PeerSidecarState>, peer_id: str, key: str
     .None
 }
 
-fn peer_sidecars_state_set(items: Vec<PeerSidecarState>, peer_id: str, key: str, suffix: str, remote_sig: str, local_hash: str, local_size: u64, local_mtime_ns: u64) -> (Vec<PeerSidecarState>, bool) {
+fn peer_sidecars_state_set(items: Vec<PeerSidecarState>, peer_id: str, key: str, suffix: str, remote_sig: str, local_hash: str, local_size: u64, local_mtime_ns: u64, local_path: str) -> (Vec<PeerSidecarState>, bool) {
     let out = items.clone()
     match peer_sidecars_state_find(out.clone(), peer_id.clone(), key.clone(), suffix.clone()) {
         .Some(i) => {
             if out[i].remote_sig == remote_sig && out[i].local_hash == local_hash
-                && out[i].local_size == local_size && out[i].local_mtime_ns == local_mtime_ns {
+                && out[i].local_size == local_size && out[i].local_mtime_ns == local_mtime_ns
+                && out[i].local_path == local_path {
                 return (out, false)
             }
             out[i].remote_sig = remote_sig.clone()
             out[i].local_hash = local_hash.clone()
             out[i].local_size = local_size
             out[i].local_mtime_ns = local_mtime_ns
+            out[i].local_path = local_path.clone()
             (out, true)
         },
         .None => {
-            out.push(PeerSidecarState { peer_id: peer_id.clone(), key: key.clone(), suffix: suffix.clone(), remote_sig: remote_sig.clone(), local_hash: local_hash.clone(), local_size, local_mtime_ns })
+            out.push(PeerSidecarState { peer_id: peer_id.clone(), key: key.clone(), suffix: suffix.clone(), remote_sig: remote_sig.clone(), local_hash: local_hash.clone(), local_size, local_mtime_ns, local_path: local_path.clone() })
             (out, true)
         },
     }
@@ -1157,21 +1161,25 @@ fn peer_sync_sidecars(peer: PeerInfo, items: Vec<PeerItemDTO>) -> u64 needs { ht
             let rhash = std.text.ascii_lower_str(sub.hash.trim().clone())
             let has_rhash = peer_hash_valid(rhash.clone())
             let remote_sig = if has_rhash { rhash.clone() } else { "s:${sub.size}:${sub.mtime}".clone() }
-            let (exists, lsize, lmtime_ns) = peer_file_stat_info(dest.clone())
             let idx_opt = peer_sidecars_state_find(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone())
             let s_remote_sig = "".clone()
             let s_local_hash = "".clone()
+            let s_local_path = "".clone()
             let s_lsize = 0u64
             let s_lmtime = 0u64
             if idx_opt is .Some(si) {
                 s_remote_sig = states[si].remote_sig.clone()
                 s_local_hash = states[si].local_hash.clone()
+                s_local_path = states[si].local_path.clone()
                 s_lsize = states[si].local_size
                 s_lmtime = states[si].local_mtime_ns
             }
-            if exists && idx_opt is .Some(_) && s_remote_sig == remote_sig && s_lsize == lsize && s_lmtime == lmtime_ns {
+            let track = if !s_local_path.is_empty() && s_local_path != dest { s_local_path.clone() } else { dest.clone() }
+            let (tr_exists, tr_size, tr_mtime) = peer_file_stat_info(track)
+            if tr_exists && idx_opt is .Some(_) && s_remote_sig == remote_sig && s_lsize == tr_size && s_lmtime == tr_mtime {
                 continue
             }
+            let (exists, lsize, lmtime_ns) = peer_file_stat_info(dest.clone())
             let local_hash = "".clone()
             let local_hash_ok = false
             if exists && has_rhash {
@@ -1183,9 +1191,32 @@ fn peer_sync_sidecars(peer: PeerInfo, items: Vec<PeerItemDTO>) -> u64 needs { ht
                     .None => (),
                 }
             }
+            let equiv_path = "".clone()
+            let equiv_size = 0u64
+            let equiv_mtime = 0u64
+            if !exists && has_rhash {
+                let dest_low = std.text.ascii_lower_str(dest.clone())
+                for lsub in local_items[lidx].subs.clone() {
+                    if lsub.path.is_empty() { continue }
+                    if std.text.ascii_lower_str(lsub.path.clone()) == dest_low { continue }
+                    if !(std.sys.Fs.exists(lsub.path.clone()) ?? false) { continue }
+                    match peer_file_hash_hex(lsub.path.clone()) {
+                        .Some(h2) => {
+                            if h2 == rhash {
+                                equiv_path = lsub.path.clone()
+                                let (_e, esz, emt) = peer_file_stat_info(lsub.path.clone())
+                                equiv_size = esz
+                                equiv_mtime = emt
+                                break
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
             let need = false
             if !exists {
-                need = true
+                if equiv_path.is_empty() { need = true } else { need = false }
             } else if has_rhash && local_hash_ok {
                 if local_hash == rhash {
                     need = false
@@ -1222,7 +1253,7 @@ fn peer_sync_sidecars(peer: PeerInfo, items: Vec<PeerItemDTO>) -> u64 needs { ht
                             match (try std.sys.Fs.write_atomic(dest.clone(), bytes)) {
                                 .Ok(_) => {
                                     let (_e2, sz2, mt2) = peer_file_stat_info(dest.clone())
-                                    let (st2, ch2) = peer_sidecars_state_set(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone(), remote_sig.clone(), bh.clone(), sz2, mt2)
+                                    let (st2, ch2) = peer_sidecars_state_set(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone(), remote_sig.clone(), bh.clone(), sz2, mt2, dest.clone())
                                     states = st2
                                     if ch2 { states_changed = true }
                                     downloaded += 1u64
@@ -1233,9 +1264,13 @@ fn peer_sync_sidecars(peer: PeerInfo, items: Vec<PeerItemDTO>) -> u64 needs { ht
                     },
                     .Err(_) => (),
                 }
+            } else if !equiv_path.is_empty() {
+                let (st2, ch2) = peer_sidecars_state_set(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone(), remote_sig.clone(), rhash.clone(), equiv_size, equiv_mtime, equiv_path.clone())
+                states = st2
+                if ch2 { states_changed = true }
             } else if exists {
                 let record_hash = if local_hash_ok { local_hash.clone() } else { s_local_hash.clone() }
-                let (st2, ch2) = peer_sidecars_state_set(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone(), remote_sig.clone(), record_hash, lsize, lmtime_ns)
+                let (st2, ch2) = peer_sidecars_state_set(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone(), remote_sig.clone(), record_hash, lsize, lmtime_ns, dest.clone())
                 states = st2
                 if ch2 { states_changed = true }
             }

@@ -282,6 +282,7 @@ try {
         Start-Sleep -Milliseconds 400
     }
     Assert $sidecarOk "subtitle sidecar did not sync from A to B for matching item"
+    Assert (!(Test-Path (Join-Path $destDir 'Alpha (2024).en.srt'))) "equivalent sidecar content should not create a duplicate sidecar file"
     $bSubs = ''
     $deadline = [DateTime]::UtcNow.AddSeconds(12)
     while ([DateTime]::UtcNow -lt $deadline) {

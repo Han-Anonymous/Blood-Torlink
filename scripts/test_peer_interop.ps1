@@ -351,6 +351,67 @@ try {
     }
     Assert $reverseOk "subtitle sidecar did not sync from B back to A"
     Write-Host 'ok: matching subtitle sidecars synced both ways, including updates and library rescans'
+    # Subtitle deletion sync: deleting a track in A's subtitle manager writes the
+    # ignore marker + removes the sidecar; B must remove its copy and stop serving it.
+    $aIgnore = "$alphaA.torlink-ignored-subs"
+    $bIgnore = "$destVideo.torlink-ignored-subs"
+    [IO.File]::WriteAllText($aIgnore, ".en.tinyasr.srt`n")
+    Remove-Item -LiteralPath $tinyA -Force
+    [IO.File]::AppendAllText((Get-ProfileFile 'a' 'data\serve-control.txt'), "rescan`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $delOk = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (!(Test-Path $tinyB) -and (Test-Path $bIgnore)) {
+            $ig = Get-Content $bIgnore -Raw -ErrorAction SilentlyContinue
+            $bSubsNow = Get-Content (Get-ProfileFile 'b' 'data\serve-library-subs.tsv') -Raw -ErrorAction SilentlyContinue
+            if ($ig -match '\.en\.tinyasr\.srt' -and $bSubsNow -notmatch 'tinyasr') { $delOk = $true; break }
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $delOk "subtitle deletion did not propagate from A to B"
+    Write-Host 'ok: subtitle deletion propagated A -> B and updated B serve library'
+    # Re-adding the same suffix later must clear the propagated ignore marker and sync again.
+    Start-Sleep -Milliseconds 1300
+    Remove-Item -LiteralPath $aIgnore -Force -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText($tinyA, "1`r`n00:00:00,100 --> 00:00:04,000`r`nTinyASR restored subtitle`r`n")
+    [IO.File]::AppendAllText((Get-ProfileFile 'a' 'data\serve-control.txt'), "rescan`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $restoreOk = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (Test-Path $tinyB) {
+            $txt = Get-Content $tinyB -Raw -ErrorAction SilentlyContinue
+            if ($txt -match 'TinyASR restored subtitle') { $restoreOk = $true; break }
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $restoreOk "re-added subtitle did not sync from A to B"
+    $bIgnoreAfter = if (Test-Path $bIgnore) { Get-Content $bIgnore -Raw -ErrorAction SilentlyContinue } else { '' }
+    Assert ($bIgnoreAfter -notmatch '\.en\.tinyasr\.srt') "B kept stale ignore marker after subtitle was re-added on A"
+    $bSubsRestored = ''
+    $deadline = [DateTime]::UtcNow.AddSeconds(12)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $bSubsRestored = Get-Content (Get-ProfileFile 'b' 'data\serve-library-subs.tsv') -Raw -ErrorAction SilentlyContinue
+        if ($bSubsRestored -match 'tinyasr') { break }
+        Start-Sleep -Milliseconds 300
+    }
+    Assert ($bSubsRestored -match 'tinyasr') "restored sidecar was not rescanned into B serve library"
+    Write-Host 'ok: re-added subtitle cleared the ignore marker and synced again'
+    # Reverse deletion direction: deleting a B-origin track also removes it on A.
+    $frIgnoreB = "$destVideo.torlink-ignored-subs"
+    [IO.File]::WriteAllText($frIgnoreB, ".fr.srt`n")
+    Remove-Item -LiteralPath $frB -Force
+    [IO.File]::AppendAllText((Get-ProfileFile 'b' 'data\serve-control.txt'), "rescan`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $revDelOk = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (!(Test-Path $frA) -and (Test-Path "$alphaA.torlink-ignored-subs")) {
+            $igA = Get-Content "$alphaA.torlink-ignored-subs" -Raw -ErrorAction SilentlyContinue
+            if ($igA -match '\.fr\.srt') { $revDelOk = $true; break }
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $revDelOk "subtitle deletion did not propagate from B to A"
+    Write-Host 'ok: subtitle deletion propagated B -> A'
     # Active transfer cancel + resume: cancel mid-flight on 4 MB Omega, keep .part,
     # then retry and verify the resumed progress starts from the partial size.
     $omegaLine = (Get-Content (Get-ProfileFile 'b' 'data\peer-library.tsv') | Where-Object { $_ -match "`tOmega`t" } | Select-Object -First 1)

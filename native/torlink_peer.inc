@@ -535,6 +535,88 @@ static void peer_respond_me(Req *r, const PeerRec *who) {
     sb_free(&b);
 }
 
+typedef struct {
+    char suffix[256];
+    uint64_t deleted_at;
+} PeerIgnoredSub;
+
+static uint64_t peer_filetime_unix_secs(FILETIME ft) {
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return u.QuadPart >= 116444736000000000ULL
+        ? (uint64_t)((u.QuadPart - 116444736000000000ULL) / 10000000ULL) : 0ULL;
+}
+
+static int peer_ignored_suffix_valid(const char *s) {
+    size_t n = s ? strlen(s) : 0;
+    if (n < 2 || n > 200) return 0;
+    if (s[0] != '.') return 0;
+    if (strstr(s, "..")) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = s[i];
+        if (!(isalnum((unsigned char)c) || c == '.' || c == '-' || c == '_')) return 0;
+    }
+    const char *dot = strrchr(s, '.');
+    if (!dot || !dot[1]) return 0;
+    return streqi(dot + 1, "srt") || streqi(dot + 1, "vtt") || streqi(dot + 1, "ass") || streqi(dot + 1, "ssa");
+}
+
+static int peer_load_ignored_subs(const char *video_path, PeerIgnoredSub *out, int max) {
+    int count = 0;
+    if (!video_path || !video_path[0] || !out || max <= 0) return 0;
+    wchar_t *w = NULL;
+    if (!utf8_to_wide_alloc(video_path, &w)) return 0;
+    wchar_t marker[2200];
+    int mn = swprintf(marker, 2200, L"%ls.torlink-ignored-subs", w);
+    free(w);
+    if (mn <= 0) return 0;
+    HANDLE h = CreateFileW(marker, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    FILETIME ft;
+    uint64_t fallback = 0;
+    if (GetFileTime(h, NULL, NULL, &ft)) fallback = peer_filetime_unix_secs(ft);
+    char buf[16385];
+    DWORD rd = 0;
+    if (!ReadFile(h, buf, 16384, &rd, NULL)) rd = 0;
+    CloseHandle(h);
+    buf[rd] = 0;
+    char *save = NULL;
+    for (char *line = strtok_s(buf, "\r\n", &save); line; line = strtok_s(NULL, "\r\n", &save)) {
+        while (*line == ' ' || *line == '\t') line++;
+        size_t ll = strlen(line);
+        while (ll > 0 && (line[ll - 1] == ' ' || line[ll - 1] == '\t')) line[--ll] = 0;
+        if (!ll) continue;
+        char *tab = strchr(line, '\t');
+        uint64_t ts = fallback;
+        if (tab) {
+            *tab = 0;
+            size_t sl0 = strlen(line);
+            while (sl0 > 0 && line[sl0 - 1] == ' ') line[--sl0] = 0;
+            ts = (uint64_t)strtoull(tab + 1, NULL, 10);
+        }
+        char low[256];
+        size_t sl = strlen(line);
+        if (sl >= sizeof(low)) continue;
+        for (size_t i = 0; i < sl; i++) low[i] = (char)tolower((unsigned char)line[i]);
+        low[sl] = 0;
+        if (!peer_ignored_suffix_valid(low)) continue;
+        int found = -1;
+        for (int i = 0; i < count; i++) {
+            if (strcmp(out[i].suffix, low) == 0) { found = i; break; }
+        }
+        if (found >= 0) {
+            if (ts > out[found].deleted_at) out[found].deleted_at = ts;
+        } else if (count < max) {
+            copy_str(out[count].suffix, sizeof(out[count].suffix), low);
+            out[count].deleted_at = ts;
+            count++;
+        }
+    }
+    return count;
+}
+
 static void peer_respond_library(Req *r) {
     SB b;
     sb_init(&b);
@@ -554,6 +636,8 @@ static void peer_respond_library(Req *r) {
         first = 0;
         const char *title = it->meta_title[0] ? it->meta_title : it->name;
         int runtime = (int)(it->meta_runtime_ticks / 10000000LL);
+        PeerIgnoredSub ignored_subs[32];
+        int ignored_n = peer_load_ignored_subs(it->path_utf8, ignored_subs, 32);
         sb_ch(&b, '{');
         sb_kv_str(&b, "id", it->id, 0);
         sb_kv_str(&b, "kind", it->type == 0 ? "movie" : "episode", 1);
@@ -593,6 +677,15 @@ static void peer_respond_library(Req *r) {
             sb_kv_str(&b, "hash", g_subs[k].hash, 1);
             sb_ch(&b, '}');
             local++;
+        }
+        sb_ch(&b, ']');
+        sb_add(&b, ",\"ignored_subs\":[");
+        for (int gi = 0; gi < ignored_n; gi++) {
+            if (gi > 0) sb_ch(&b, ',');
+            sb_ch(&b, '{');
+            sb_kv_str(&b, "suffix", ignored_subs[gi].suffix, 0);
+            sb_kv_ll(&b, "deleted_at", (long long)ignored_subs[gi].deleted_at, 1);
+            sb_ch(&b, '}');
         }
         sb_ch(&b, ']');
         sb_ch(&b, '}');

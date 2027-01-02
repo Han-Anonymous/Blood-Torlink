@@ -780,3 +780,13 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] **Regression coverage:** added Blood tests for enhanced duplicate selection (enhanced-only, largest copy, same-size skip), suffix extraction/validation and marker path (80 tests total); extended `scripts/test_peer_interop.ps1` to propagate the enhanced flag A→B, overwrite B's simulated old local duplicate via `dest_path`, and assert the normalized file hash + enhanced marker. Isolated-profile UI checks verified Subtitles/Enhanced pills, subtitle manager overlay + remove/prune persistence, `Pull enhanced copy from Rtx-Azr` menu rendering and queued replace `dest_path`, and normalization marker creation.
 - [x] **Verification:** `blood check`, `blood test --offline` (80/80), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_favorites_interop.ps1`, `scripts/test_peer_interop.ps1` PASS.
 - Release version: **0.12.50**.
+
+---
+
+# v0.12.51 - sync subtitle deletions across paired PCs
+
+- [x] **Deletion markers in peer catalog:** subtitle-manager removals now store `<suffix>\t<deleted_at>` entries in `<video>.torlink-ignored-subs` (legacy plain suffix lines fall back to the marker file mtime). The native `/peer/v1/library` response publishes per-item `ignored_subs` (`suffix` + `deleted_at`) from the marker, and `PeerItemDTO`/`PeerDeletedSubDTO` decode it; `peer-library.tsv` stays unchanged.
+- [x] **Peer deletion apply:** `peer_sync_sidecars` processes remote `ignored_subs` even when an item has no active subs. For each ignored suffix it resolves candidates from the local destination and the recorded `peer-sidecars.tsv` mapping (handling equivalent mapped suffixes like `.und.ass` -> `.ass`), removes the sidecar, writes local ignore markers for both the local and remote suffix, removes stale sidecar state, and triggers prune + rescan. Active remote tracks that map to an ignored local suffix are skipped using timestamp comparison; newer remote files clear a stale ignore marker so re-added subtitles sync again.
+- [x] **Regression coverage:** extended `scripts/test_peer_interop.ps1` with A -> B deletion propagation + B serve library update, re-add clearing the propagated ignore marker and syncing again, and B -> A deletion propagation. Also verified end-to-end in an isolated pair pre-seeded with mapped `.und.ass` on A and `.ass` on B: deleting A's `.und.ass` removed B's `.ass`, wrote both ignore entries on B, and did not resurrect `.ass` on A.
+- [x] **Verification:** `blood check`, `blood test --offline` (80/80), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_favorites_interop.ps1`, `scripts/test_peer_interop.ps1` PASS.
+- Release version: **0.12.51**.

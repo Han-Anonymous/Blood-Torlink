@@ -5548,7 +5548,7 @@ fn handle_msg(
                         }
                         if allowed {
                             let suffix = local_sub_suffix_for_path(it.path.clone(), path.clone())
-                            if !suffix.is_empty() { let _ = local_ignore_sub(it.path.clone(), suffix) }
+                            if !suffix.is_empty() { let _ = local_ignore_sub_at(it.path.clone(), suffix, now_secs_now()) }
                             local_remove_quiet(path.clone())
                             local_rescan(mut s, false, false)
                             let (_, fname) = local_split_path(path.clone())

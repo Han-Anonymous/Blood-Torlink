@@ -759,6 +759,12 @@ struct PeerSubDTO {
 }
 
 @derive(std.Json)
+struct PeerDeletedSubDTO {
+    suffix: str = "",
+    deleted_at: u64 = 0u64,
+}
+
+@derive(std.Json)
 struct PeerItemDTO {
     id: str = "",
     kind: str = "",
@@ -780,6 +786,7 @@ struct PeerItemDTO {
     tmdb_id: str = "",
     enhanced_audio: bool = false,
     subs: Vec<PeerSubDTO> = [],
+    ignored_subs: Vec<PeerDeletedSubDTO> = [],
 }
 
 @derive(std.Json)
@@ -1031,6 +1038,25 @@ fn peer_sidecars_state_set(items: Vec<PeerSidecarState>, peer_id: str, key: str,
     }
 }
 
+fn peer_sidecars_state_remove(items: Vec<PeerSidecarState>, peer_id: str, key: str, suffix: str) -> (Vec<PeerSidecarState>, bool) {
+    let out: Vec<PeerSidecarState> = []
+    let removed = false
+    for s in items {
+        if s.peer_id == peer_id && s.key == key && s.suffix == suffix {
+            removed = true
+        } else {
+            out.push(s.clone())
+        }
+    }
+    if removed { (out, true) } else { (items.clone(), false) }
+}
+
+fn peer_file_mtime_secs(path: str) -> u64 needs { std.sys.Fs } {
+    let (exists, _size, mtime_ns) = peer_file_stat_info(path)
+    if !exists || mtime_ns == 0u64 { return 0u64 }
+    mtime_ns / 1_000_000_000u64
+}
+
 fn peer_sidecar_suffix_valid(suffix: str) -> bool {
     let s = suffix.trim().clone()
     if s.len() < 3u64 || s.len() > 200u64 { return false }
@@ -1140,9 +1166,9 @@ fn peer_sync_sidecars(peer: PeerInfo, items: Vec<PeerItemDTO>) -> u64 needs { ht
     let states0 = peer_sidecars_state_load()
     let states = states0.clone()
     let states_changed = false
-    let downloaded = 0u64
+    let changed_n = 0u64
     for d in items {
-        if d.subs.len() == 0u64 { continue }
+        if d.subs.len() == 0u64 && d.ignored_subs.len() == 0u64 { continue }
         let dtitle = if d.kind == "episode" { d.series_name.clone() } else if !d.title.is_empty() { d.title.clone() } else { d.name.clone() }
         let dkey = peer_canonical_key_fields(d.kind.clone(), d.tmdb_id.clone(), dtitle, d.year, d.season, d.episode)
         let lidx = 0u64
@@ -1158,10 +1184,111 @@ fn peer_sync_sidecars(peer: PeerInfo, items: Vec<PeerItemDTO>) -> u64 needs { ht
         let lpath = local_items[lidx].path.clone()
         if lpath.is_empty() || !(std.sys.Fs.exists(lpath.clone()) ?? false) { continue }
         let (folder, stem) = peer_media_path_stem(lpath.clone())
+        // Remote subtitle suffixes still active (used to avoid deleting a local
+        // sidecar that another non-deleted remote track still maps to).
+        let active_suffixes: Vec<str> = []
+        for sub in d.subs.clone() {
+            let sf = peer_sidecar_suffix_for(sub.clone())
+            if !sf.is_empty() && !active_suffixes.contains(sf.clone()) { active_suffixes.push(sf) }
+        }
+        let active_paths: Vec<str> = []
+        for sf in active_suffixes.clone() {
+            let direct_low = std.text.ascii_lower_str("${folder}\\${stem}${sf}".clone())
+            if !active_paths.contains(direct_low.clone()) { active_paths.push(direct_low) }
+            match peer_sidecars_state_find(states.clone(), peer.id.clone(), dkey.clone(), sf) {
+                .Some(si) => {
+                    let lp = states[si].local_path.clone()
+                    if !lp.is_empty() {
+                        let lp_low = std.text.ascii_lower_str(lp)
+                        if !active_paths.contains(lp_low.clone()) { active_paths.push(lp_low) }
+                    }
+                },
+                .None => (),
+            }
+        }
+        // Propagate subtitle deletions from the remote subtitle manager.
+        for del in d.ignored_subs.clone() {
+            let dsuffix = std.text.ascii_lower_str(del.suffix.trim().clone())
+            if !peer_sidecar_suffix_valid(dsuffix.clone()) { continue }
+            if active_suffixes.contains(dsuffix.clone()) { continue }
+            let del_at = del.deleted_at
+            let direct = "${folder}\\${stem}${dsuffix}".clone()
+            let state_local_path = "".clone()
+            let state_hash = "".clone()
+            match peer_sidecars_state_find(states.clone(), peer.id.clone(), dkey.clone(), dsuffix.clone()) {
+                .Some(si) => {
+                    state_local_path = states[si].local_path.clone()
+                    state_hash = states[si].local_hash.clone()
+                },
+                .None => (),
+            }
+            let candidates: Vec<str> = []
+            if std.sys.Fs.exists(direct.clone()) ?? false { candidates.push(direct.clone()) }
+            if !state_local_path.is_empty() && (std.sys.Fs.exists(state_local_path.clone()) ?? false) {
+                if !candidates.contains(state_local_path.clone()) { candidates.push(state_local_path.clone()) }
+            }
+            for cand in candidates {
+                let cand_low = std.text.ascii_lower_str(cand.clone())
+                if active_paths.contains(cand_low.clone()) { continue }
+                let from_peer = false
+                if !state_hash.is_empty() {
+                    let path_ok = if state_local_path.is_empty() {
+                        std.text.ascii_lower_str(direct.clone()) == cand_low.clone()
+                    } else {
+                        std.text.ascii_lower_str(state_local_path.clone()) == cand_low.clone()
+                    }
+                    if path_ok {
+                        match peer_file_hash_hex(cand.clone()) {
+                            .Some(ch) => if ch == state_hash { from_peer = true },
+                            .None => (),
+                        }
+                    }
+                }
+                if !from_peer && del_at > 0u64 {
+                    let cmtime = peer_file_mtime_secs(cand.clone())
+                    if cmtime > 0u64 && cmtime > del_at { continue }
+                }
+                match (try std.sys.Fs.remove(cand.clone())) {
+                    .Ok(_) => {
+                        changed_n += 1u64
+                        let local_suf = local_sub_suffix_for_path(lpath.clone(), cand.clone())
+                        if !local_suf.is_empty() { let _ = local_ignore_sub_at(lpath.clone(), local_suf, del_at) }
+                        let _ = local_ignore_sub_at(lpath.clone(), dsuffix.clone(), del_at)
+                    },
+                    .Err(_) => (),
+                }
+            }
+            let (st_rm, ch_rm) = peer_sidecars_state_remove(states.clone(), peer.id.clone(), dkey.clone(), dsuffix.clone())
+            states = st_rm
+            if ch_rm { states_changed = true }
+        }
         for sub in d.subs.clone() {
             let suffix = peer_sidecar_suffix_for(sub.clone())
             if suffix.is_empty() { continue }
-            if local_sub_ignored(lpath.clone(), suffix.clone()) { continue }
+            let mapped_suffix = "".clone()
+            match peer_sidecars_state_find(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone()) {
+                .Some(si) => {
+                    let lp = states[si].local_path.clone()
+                    if !lp.is_empty() {
+                        let ms = local_sub_suffix_for_path(lpath.clone(), lp)
+                        if !ms.is_empty() { mapped_suffix = ms }
+                    }
+                },
+                .None => (),
+            }
+            let ignore_suffix = if local_sub_ignored(lpath.clone(), suffix.clone()) {
+                suffix.clone()
+            } else if !mapped_suffix.is_empty() && local_sub_ignored(lpath.clone(), mapped_suffix.clone()) {
+                mapped_suffix.clone()
+            } else {
+                "".clone()
+            }
+            if !ignore_suffix.is_empty() {
+                let ign_at = local_sub_ignored_at(lpath.clone(), ignore_suffix.clone())
+                let remote_newer = sub.mtime > ign_at
+                if !remote_newer { continue }
+                local_unignore_sub(lpath.clone(), ignore_suffix.clone())
+            }
             let dest = "${folder}\\${stem}${suffix}".clone()
             let rhash = std.text.ascii_lower_str(sub.hash.trim().clone())
             let has_rhash = peer_hash_valid(rhash.clone())
@@ -1261,7 +1388,7 @@ fn peer_sync_sidecars(peer: PeerInfo, items: Vec<PeerItemDTO>) -> u64 needs { ht
                                     let (st2, ch2) = peer_sidecars_state_set(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone(), remote_sig.clone(), bh.clone(), sz2, mt2, dest.clone())
                                     states = st2
                                     if ch2 { states_changed = true }
-                                    downloaded += 1u64
+                                    changed_n += 1u64
                                 },
                                 .Err(_) => (),
                             }
@@ -1282,7 +1409,7 @@ fn peer_sync_sidecars(peer: PeerInfo, items: Vec<PeerItemDTO>) -> u64 needs { ht
         }
     }
     if states_changed { let _ = peer_sidecars_state_save(states) }
-    downloaded
+    changed_n
 }
 
 pub fn peer_refresh_library(peer: PeerInfo) -> (u64, u64) needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys, std.sys.Clock } {
@@ -3272,6 +3399,7 @@ pub fn peer_sync_tick_once_mode(trigger: str) needs { http.Client, std.sys.Env, 
     if subtitles_total > 0u64 {
         let cfg = load_config()
         let lib = serve_library_dir()
+        local_prune_ignored_subs()
         let _ = local_run_scan(cfg.download_dir, lib);
     }
     peer_transfer_tick()

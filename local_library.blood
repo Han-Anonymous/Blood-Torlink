@@ -13,6 +13,11 @@ pub struct LocalSub {
     pub suffix: str = "",
 }
 
+pub struct LocalIgnoredSub {
+    pub suffix: str = "",
+    pub deleted_at: u64 = 0u64,
+}
+
 pub struct LocalItem {
     pub id: str = "",
     pub kind: str = "", // movie / episode
@@ -222,18 +227,61 @@ pub fn local_sub_suffix_for_path(video_path: str, sub_path: str) -> str {
     if local_sub_suffix_valid(suffix.clone()) { suffix } else { "".clone() }
 }
 
-fn local_ignored_subs_read(video_path: str) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
+fn local_marker_mtime_secs(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path.clone())) {
+        .Ok(st) => {
+            let ns = st.modified.ns
+            if ns > 0i64 { ns.to_u64() / 1_000_000_000u64 } else { 0u64 }
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+/// Ignored subtitle suffixes with the time they were removed. Legacy marker
+/// lines without a timestamp inherit the marker file's mtime so deletions made
+/// before timestamped markers still propagate to peers.
+pub fn local_ignored_subs_entries(video_path: str) -> Vec<LocalIgnoredSub> needs { std.sys.Fs } {
+    let out: Vec<LocalIgnoredSub> = []
     if video_path.is_empty() { return out }
-    let text = match local_read_text(local_ignored_subs_path(video_path)) {
+    let marker = local_ignored_subs_path(video_path.clone())
+    let text = match local_read_text(marker.clone()) {
         .Some(t) => t,
         .None => return out,
     }
+    let fallback = local_marker_mtime_secs(marker)
     for line in text.lines() {
-        let s = std.text.ascii_lower_str(line.trim().clone())
-        if local_sub_suffix_valid(s.clone()) && !out.contains(s.clone()) { out.push(s) }
+        let raw = line.trim().clone()
+        if raw.is_empty() { continue }
+        let f = raw.split("\t")
+        let s = std.text.ascii_lower_str(f[0u64].trim().clone())
+        if !local_sub_suffix_valid(s.clone()) { continue }
+        let ts = if f.len() >= 2u64 { parse_u64_loose(f[1u64].trim().clone()) } else { fallback }
+        let found = false
+        for i in 0..out.len() {
+            if out[i].suffix == s {
+                if ts > out[i].deleted_at { out[i].deleted_at = ts }
+                found = true
+                break
+            }
+        }
+        if !found { out.push(LocalIgnoredSub { suffix: s, deleted_at: ts }) }
     }
     out
+}
+
+fn local_ignored_subs_read(video_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in local_ignored_subs_entries(video_path) { out.push(e.suffix.clone()) }
+    out
+}
+
+pub fn local_sub_ignored_at(video_path: str, suffix: str) -> u64 needs { std.sys.Fs } {
+    let s = std.text.ascii_lower_str(suffix.trim().clone())
+    if !local_sub_suffix_valid(s.clone()) { return 0u64 }
+    for e in local_ignored_subs_entries(video_path) {
+        if e.suffix == s { return e.deleted_at }
+    }
+    0u64
 }
 
 pub fn local_sub_ignored(video_path: str, suffix: str) -> bool needs { std.sys.Fs } {
@@ -245,26 +293,44 @@ pub fn local_sub_ignored(video_path: str, suffix: str) -> bool needs { std.sys.F
     false
 }
 
-pub fn local_ignore_sub(video_path: str, suffix: str) -> bool needs { std.sys.Fs } {
+pub fn local_ignore_sub_at(video_path: str, suffix: str, deleted_at: u64) -> bool needs { std.sys.Fs } {
     let s = std.text.ascii_lower_str(suffix.trim().clone())
     if video_path.is_empty() || !local_sub_suffix_valid(s.clone()) { return false }
-    let list = local_ignored_subs_read(video_path.clone())
-    if !list.contains(s.clone()) { list.push(s) }
+    let list = local_ignored_subs_entries(video_path.clone())
+    let found = false
+    for i in 0..list.len() {
+        if list[i].suffix == s {
+            if deleted_at > list[i].deleted_at { list[i].deleted_at = deleted_at }
+            found = true
+            break
+        }
+    }
+    if !found { list.push(LocalIgnoredSub { suffix: s, deleted_at }) }
     let text = ""
-    for x in list { text.push("${x}\n") }
+    for e in list { text.push("${e.suffix}\t${e.deleted_at}\n") }
     match (try std.sys.Fs.write(local_ignored_subs_path(video_path), std.bytes.of_str(text))) {
         .Ok(_) => true,
         .Err(_) => false,
     }
 }
 
+pub fn local_ignore_sub(video_path: str, suffix: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    let now = if ns > 0i64 { ns.to_u64() / 1_000_000_000u64 } else { 0u64 }
+    local_ignore_sub_at(video_path, suffix, now)
+}
+
 pub fn local_unignore_sub(video_path: str, suffix: str) needs { std.sys.Fs } {
     let s = std.text.ascii_lower_str(suffix.trim().clone())
     if video_path.is_empty() || !local_sub_suffix_valid(s.clone()) { return }
-    let old = local_ignored_subs_read(video_path.clone())
-    if !old.contains(s.clone()) { return }
+    let old = local_ignored_subs_entries(video_path.clone())
+    let present = false
+    for e in old.clone() { if e.suffix == s { present = true } }
+    if !present { return }
     let keep = ""
-    for x in old { if x != s { keep.push("${x}\n") } }
+    for e in old {
+        if e.suffix != s { keep.push("${e.suffix}\t${e.deleted_at}\n") }
+    }
     let path = local_ignored_subs_path(video_path)
     if keep.is_empty() {
         if std.sys.Fs.exists(path.clone()) ?? false {

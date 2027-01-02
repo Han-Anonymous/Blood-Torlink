@@ -151,6 +151,13 @@ static HWND find_main_window_any(void) {
     return h;
 }
 
+__declspec(dllexport) int32_t torlink_maximize_main(void) {
+    HWND h = find_main_window_any();
+    if (h == NULL || !IsWindow(h)) return 0;
+    ShowWindow(h, SW_MAXIMIZE);
+    return 1;
+}
+
 __declspec(dllexport) int32_t torlink_claim_single_instance(void) {
     if (!g_ui_mutex) {
         g_ui_mutex = CreateMutexW(NULL, TRUE, L"Local\\TorlinkMainUIInstance");
@@ -162,6 +169,7 @@ __declspec(dllexport) int32_t torlink_claim_single_instance(void) {
             if (h) {
                 ShowWindow(h, SW_SHOW);
                 ShowWindow(h, SW_RESTORE);
+                ShowWindow(h, SW_MAXIMIZE);
                 SetForegroundWindow(h);
                 break;
             }

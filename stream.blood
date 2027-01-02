@@ -14,6 +14,12 @@ pub const STREAM_VIEW_LOCAL: u64 = 8u64
 pub const STREAM_VIEW_NETFLIX: u64 = 9u64
 pub const STREAM_VIEW_PERSON: u64 = 10u64
 pub const STREAM_HERO_MAX: u64 = 8u64
+pub const STREAM_HOVER_DELAY_TICKS: u64 = 10u64
+
+/// Hover previews wait one second (10 x 100 ms app ticks) before appearing.
+pub fn stream_hover_delay_ready(since: u64, now: u64) -> bool {
+    now >= since + STREAM_HOVER_DELAY_TICKS
+}
 
 /// Number of trending movies rotated by the Discover hero carousel.
 pub fn stream_hero_count(total: u64) -> u64 {
@@ -2513,6 +2519,14 @@ test "ai resolved json roundtrip and suggestion dedupe" {
     assert all.len() == 2u64
     assert all[0u64].title == "Fight Club"
     assert all[1u64].title == "The Northman"
+}
+
+test "stream hover preview delay waits one second" {
+    assert STREAM_HOVER_DELAY_TICKS == 10u64
+    assert !stream_hover_delay_ready(100u64, 100u64)
+    assert !stream_hover_delay_ready(100u64, 109u64)
+    assert stream_hover_delay_ready(100u64, 110u64)
+    assert stream_hover_delay_ready(100u64, 250u64)
 }
 
 test "stream person credits flatten, dedupe and sort" {

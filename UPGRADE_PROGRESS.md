@@ -646,3 +646,14 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] **Tests:** added person credit flatten/dedupe/sort + sanitizer unit test; total tests 62/62. Live worker smoke test verified TMDB person load for Brad Pitt (movies + TV credits) and person cache peek.
 - Verification baseline: `blood check`, `blood test` (62/62), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
 - Release version: **0.12.38**.
+
+---
+
+# v0.12.39 - Maximized launch, delayed & larger hover preview popups
+
+- [x] **Launch maximized:** added native `torlink_maximize_main` (`ShowWindow(hwnd, SW_MAXIMIZE)`, exported through `AppSys.maximize_main`) and invoked it after window reconciliation in `run_ui_turn` with a Tick fallback until the window exists; single-instance activation also maximizes the existing window. Torlink now always starts maximized on the current monitor.
+- [x] **Hover preview 1s delay:** added `Msg.StreamCardHover(str)` from card `Move`/`Leave` input events, tracked hovered card key + `stream_hover_since` tick in `AppState`, and gated popups on `stream_hover_delay_ready` (10 × 100 ms ticks = 1 second). Moving to another card resets the timer; leaving hides immediately; navigation resets hover state. Applied to both movie/TV cards (`stream_hover_preview`) and AI rich cards (`ai_hover_preview`).
+- [x] **Bigger popup + content:** rich hover previews enlarged from 366×194 to **500×270** (AI **500×296**), poster from 108×162 to **148×222**, padding 14, radius 16, stronger shadow/rise, title 19pt, meta 12.5pt, genres 11.5pt, overview 12.5pt with 230/200-char excerpts, larger badges (10pt) and hints (10pt).
+- [x] **Tests:** added `stream_hover_delay_ready` timing unit test; total tests 63/63.
+- Verification baseline: `blood check`, `blood test` (63/63), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS; isolated-profile launch verified maximized window (`IsZoomed=true`), 600/850 ms hover shows no popup while 1050/1200 ms shows the larger popup, switching cards resets the delay, and leaving/re-entering hides then re-delays.
+- Release version: **0.12.39**.

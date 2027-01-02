@@ -1144,6 +1144,12 @@ fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std
     }
 }
 
+fn stream_hover_reset(mut s: AppState) {
+    s.stream_hover_key = "".clone()
+    s.stream_hover_popup_key = "".clone()
+    s.stream_hover_since = 0u64
+}
+
 fn maybe_resolve_kinopoisk(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
     if s.workspace != 1u64 || s.screen != CAT_STREAM || s.stream_view != STREAM_VIEW_DETAILS { return }
     if !s.stream_details_ok || s.stream_selected.media_type == "tv" { return }
@@ -2395,7 +2401,16 @@ fn handle_msg(
         Msg.Tick => {
             s.ticks += 1u64
             s.now_secs = now_secs_now()
+            if !s.window_maximized && s.ticks <= 50u64 {
+                if AppSys.maximize_main() == 1 { s.window_maximized = true }
+            }
             drain_events(mut s, evt_ch)
+            if s.stream_hover_key.is_empty() {
+                s.stream_hover_popup_key = "".clone()
+            } else if s.stream_hover_popup_key != s.stream_hover_key
+                && stream_hover_delay_ready(s.stream_hover_since, s.ticks) {
+                s.stream_hover_popup_key = s.stream_hover_key.clone()
+            }
             if s.movie_dl_result is .Some(r) {
                 let pick = r.clone()
                 s.movie_dl_result = Option.None
@@ -2960,6 +2975,7 @@ fn handle_msg(
             s.local_ctx_open = false
             s.palette_open = false
             s.stream_source_menu_open = false
+            stream_hover_reset(mut s)
             reset_stream_images(mut s)
             if w == 1u64 {
                 s.workspace = 1u64
@@ -2985,6 +3001,7 @@ fn handle_msg(
             s.local_ctx_open = false
             s.palette_open = false
             s.stream_source_menu_open = false
+            stream_hover_reset(mut s)
             s.workspace = 1u64
             s.screen = CAT_STREAM
             if view == STREAM_VIEW_LOCAL {
@@ -3067,6 +3084,7 @@ fn handle_msg(
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
             s.stream_source_menu_open = false
+            stream_hover_reset(mut s)
             s.workspace = 1u64
             s.screen = CAT_STREAM
             if s.stream_view != STREAM_VIEW_DETAILS { s.stream_return_view = s.stream_view }
@@ -3081,6 +3099,7 @@ fn handle_msg(
                 s.stream_ctx_open = false
                 s.ai_sug_ctx_open = false
                 s.stream_source_menu_open = false
+                stream_hover_reset(mut s)
                 s.workspace = 1u64
                 s.screen = CAT_STREAM
                 if s.stream_view != STREAM_VIEW_DETAILS { s.stream_return_view = s.stream_view }
@@ -3103,6 +3122,7 @@ fn handle_msg(
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
             s.stream_source_menu_open = false
+            stream_hover_reset(mut s)
             s.workspace = 1u64
             s.screen = CAT_STREAM
             if s.stream_view == STREAM_VIEW_DETAILS {
@@ -3138,6 +3158,7 @@ fn handle_msg(
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
             s.stream_source_menu_open = false
+            stream_hover_reset(mut s)
             if s.stream_view == STREAM_VIEW_PERSON {
                 s.stream_person_loading = false
                 let back = s.stream_person_return_view
@@ -3591,6 +3612,17 @@ fn handle_msg(
             s.stream_ctx_media = media
             s.stream_ctx_x = x
             s.stream_ctx_y = y
+        }
+        Msg.StreamCardHover(key) => {
+            if key.is_empty() {
+                s.stream_hover_key = "".clone()
+                s.stream_hover_popup_key = "".clone()
+                s.stream_hover_since = 0u64
+            } else if s.stream_hover_key != key {
+                s.stream_hover_key = key.clone()
+                s.stream_hover_popup_key = "".clone()
+                s.stream_hover_since = s.ticks
+            }
         }
         Msg.StreamContextClose => {
             s.stream_ctx_open = false
@@ -5039,6 +5071,7 @@ fn run_ui_turn(
             }
             if mode == 1u8 {
                 r.reconcile_windows()
+                if !state.window_maximized && AppSys.maximize_main() == 1 { state.window_maximized = true }
                 pump = r.begin_pre_shell()
             } else if mode == 3u8 {
                 pump = r.finish_shell_change(probe_slot, probe_info)

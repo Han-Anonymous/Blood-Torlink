@@ -307,6 +307,7 @@ pub extern service AppSys {
     fn clear_cache() -> i32 = "torlink_clear_cache"
     fn clear_tmdb_cache() -> i32 = "torlink_clear_tmdb_cache"
     fn claim_single_instance() -> i32 = "torlink_claim_single_instance"
+    fn maximize_main() -> i32 = "torlink_maximize_main"
     fn tray_configure(on: i32) -> i32 = "torlink_tray_configure"
     fn notify(title: [u8], body: [u8]) -> i32 = "torlink_notify"
     fn ffmpeg_available() -> i32 = "torlink_ffmpeg_available"

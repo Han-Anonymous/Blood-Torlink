@@ -1158,6 +1158,107 @@ fn stream_hover_reset(mut s: AppState) {
     s.stream_hover_media_opt = Option.None
 }
 
+fn stream_apply_local_favorite(mut s: AppState, media: StreamMedia, on: bool) -> bool needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let targets = stream_favorite_local_targets(s.local_items.clone(), media.clone())
+    if targets.is_empty() { return false }
+    for id in targets.clone() {
+        let _ = local_state_set_favorite(id.clone(), on, s.now_secs, s.serve_status.running)
+        for i in 0..s.local_items.len() {
+            if s.local_items[i].id == id {
+                s.local_items[i].favorite = on
+            }
+            if s.local_items[i].kind == "episode" && s.local_items[i].series_id == id {
+                s.local_items[i].series_favorite = on
+            }
+        }
+    }
+    s.local_state_stamp = local_state_stamp()
+    let _ = stats_refresh_collections(s.now_secs)
+    true
+}
+
+fn stream_mirror_set(mut s: AppState, media: StreamMedia, on: bool) needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    let present = stream_in_favorites(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
+    if present == on { return }
+    let _ = stream_toggle_favorites(mut s.stream_data, media)
+    let _ = save_stream_data(s.stream_data.clone())
+}
+
+fn stream_toggle_favorite_action(mut s: AppState, media: StreamMedia, from_context: bool) needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    if from_context { s.stream_ctx_open = false }
+    let title = media_title(media.clone())
+    let added = stream_toggle_favorites(mut s.stream_data, media.clone())
+    let _ = save_stream_data(s.stream_data.clone())
+    let matched = stream_apply_local_favorite(mut s, media.clone(), added)
+    if added {
+        if matched {
+            set_notice(mut s, "Added to Favorites (synced with Streamyfin/Android TV): ${truncate(title, 36u64)}", 1u64)
+        } else {
+            set_notice(mut s, "Saved in Torlink Favorites: ${truncate(title, 44u64)}", 1u64)
+        }
+    } else {
+        if matched {
+            set_notice(mut s, "Removed from Favorites (synced with Streamyfin/Android TV): ${truncate(title, 36u64)}", 0u64)
+        } else {
+            set_notice(mut s, "Removed from Torlink Favorites: ${truncate(title, 44u64)}", 0u64)
+        }
+    }
+}
+
+fn local_mirror_favorites_changed(mut s: AppState, old_items: Vec<LocalItem>) needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    // Movies: mirror the item favorite flag.
+    for i in 0..s.local_items.len() {
+        let it = s.local_items[i].clone()
+        if it.kind != "movie" { continue }
+        match local_item_by_id(old_items.clone(), it.id.clone()) {
+            .Some(prev) => {
+                if prev.favorite != it.favorite {
+                    match stream_media_from_local(it.clone()) {
+                        .Some(m) => stream_mirror_set(mut s, m, it.favorite),
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+    // TV: mirror series-level favorite derived on episodes.
+    let seen: Vec<str> = []
+    for i in 0..s.local_items.len() {
+        let it = s.local_items[i].clone()
+        if it.kind != "episode" || it.series_id.is_empty() { continue }
+        if seen.contains(it.series_id.clone()) { continue }
+        seen.push(it.series_id.clone())
+        let old_had = false
+        let old_fav = false
+        for oi in 0..old_items.len() {
+            let o = old_items[oi].clone()
+            if o.kind == "episode" && o.series_id == it.series_id {
+                old_had = true
+                if o.series_favorite { old_fav = true }
+            }
+        }
+        if old_had && old_fav != it.series_favorite {
+            match stream_media_from_local(it.clone()) {
+                .Some(m) => stream_mirror_set(mut s, m, it.series_favorite),
+                .None => (),
+            }
+        }
+    }
+}
+
+fn local_state_sync_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, SecretSys } {
+    if s.ticks % 10u64 != 0u64 { return }
+    let stamp = local_state_stamp()
+    if stamp == 0u64 || stamp == s.local_state_stamp { return }
+    s.local_state_stamp = stamp
+    if !s.local_loaded { return }
+    let old_items = s.local_items.clone()
+    s.local_items = local_library_with_peers()
+    local_mirror_favorites_changed(mut s, old_items)
+    let _ = stats_refresh_collections(s.now_secs)
+}
+
 fn maybe_resolve_kinopoisk(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
     if s.workspace != 1u64 || s.screen != CAT_STREAM || s.stream_view != STREAM_VIEW_DETAILS { return }
     if !s.stream_details_ok || s.stream_selected.media_type == "tv" { return }
@@ -1899,6 +2000,7 @@ fn peer_ui_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, SecretSys } {
     if s.ticks > 0u64 && s.ticks % 100u64 == 0u64 {
         s.local_items = local_library_with_peers()
         s.local_loaded = true
+        s.stream_data = load_stream_data()
     }
     if s.ticks > 0u64 && s.ticks % 300u64 == 0u64 {
         s.peer_candidates = tailscale_peer_candidates(s.serve_cfg.port)
@@ -2676,6 +2778,7 @@ fn handle_msg(
             peer_qr_sync(mut s)
             local_tick(mut s, stream_sink)
             peer_ui_tick(mut s)
+            local_state_sync_tick(mut s)
             let drop_buf: Vec<u8> = Vec.filled(2048u64, 0u8)
             let drop_dst = drop_buf.slice_mut(0u64, 2048u64)
             let drop_len = AppSys.drop_poll(mut drop_dst)
@@ -3512,6 +3615,11 @@ fn handle_msg(
                 set_notice(mut s, "Removed from My Library: ${truncate(media_title(media), 44u64)}", 0u64)
             }
         }
+        Msg.StreamToggleFavorite => {
+            if s.stream_selected.id == 0u64 { return }
+            let media = s.stream_selected.clone()
+            stream_toggle_favorite_action(mut s, media, false)
+        }
         Msg.StreamToggleWatched { season, episode } => {
             if s.stream_selected.id == 0u64 { return }
             let media = s.stream_selected.clone()
@@ -3895,6 +4003,9 @@ fn handle_msg(
             } else {
                 set_notice(mut s, "Removed from Playlist: ${truncate(media_title(media), 44u64)}", 0u64)
             }
+        }
+        Msg.StreamMediaFavorite(media) => {
+            stream_toggle_favorite_action(mut s, media, true)
         }
         Msg.StreamMediaTorrents(media) => {
             s.stream_ctx_open = false
@@ -4962,8 +5073,15 @@ fn handle_msg(
             for i in 0..s.local_items.len() {
                 if s.local_items[i].id == it.id { s.local_items[i].favorite = new_fav; break }
             }
+            s.local_state_stamp = local_state_stamp()
+            if it.kind == "movie" {
+                match stream_media_from_local(it.clone()) {
+                    .Some(m) => stream_mirror_set(mut s, m, new_fav),
+                    .None => (),
+                }
+            }
             let _ = stats_refresh_collections(s.now_secs)
-            if new_fav { set_notice(mut s, "Added to favorites (shared with Streamyfin).", 1u64) }
+            if new_fav { set_notice(mut s, "Added to favorites (shared with Streamyfin & Android TV).", 1u64) }
             else { set_notice(mut s, "Removed from favorites.", 0u64) }
         }
         Msg.LocalFilterChanged(text) => {
@@ -5143,11 +5261,11 @@ fn handle_msg(
         }
         Msg.LocalChip(chip) => {
             s.local_chip = chip
-            if chip == 4u64 { s.local_shuffle += 1u64 }
+            if chip == 5u64 { s.local_shuffle += 1u64 }
         }
         Msg.LocalSurprise => {
             s.local_shuffle += 1u64
-            s.local_chip = 4u64
+            s.local_chip = 5u64
         }
         Msg.LocalTonight => {
             let evs = if s.stats_loaded { s.stats_events.clone() } else { watch_history_load() }
@@ -5483,6 +5601,7 @@ pub fn main() -> u8 {
             state.workspace = 1u64
             state.screen = CAT_SETTINGS
         }
+        state.local_state_stamp = local_state_stamp()
         state.webview_ready = WebPlayer.available() != 0
         state.local_mpv = Mpv.available() != 0
         state.installed_app = AppSys.is_installed() != 0

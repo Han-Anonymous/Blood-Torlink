@@ -75,6 +75,7 @@ pub enum Msg {
     StreamPlayMenu { kind: u64, season: u64, episode: u64, x: f32, y: f32 },
     StreamPlayMenuClose,
     StreamToggleWatchlist,
+    StreamToggleFavorite,
     StreamToggleWatched { season: u64, episode: u64 },
     StreamFindTorrents,
     StreamDownloadMovie,
@@ -113,6 +114,7 @@ pub enum Msg {
     StreamContextClose,
     StreamMediaWatchlist(StreamMedia),
     StreamMediaPlaylist(StreamMedia),
+    StreamMediaFavorite(StreamMedia),
     StreamMediaTorrents(StreamMedia),
     StreamCopyTitle(StreamMedia),
     StreamMediaQr(StreamMedia),
@@ -608,6 +610,7 @@ pub struct AppState {
     pub stats_coll_tick: u64 = 0u64,
     pub local_chip: u64 = 0u64,
     pub local_shuffle: u64 = 0u64,
+    pub local_state_stamp: u64 = 0u64,
     pub local_tonight: RecommendItem = RecommendItem {},
     pub ai_chat: Vec<AiChatTurn> = [],
     pub seerr_requests: Vec<SeerrRequestRow> = [],
@@ -773,6 +776,73 @@ pub fn local_library_match_movie(items: Vec<LocalItem>, media: StreamMedia) -> O
             && (year == 0u64 || it.year == 0u64 || it.year == year) {
             return .Some(it.clone())
         }
+    }
+    .None
+}
+
+/// Returns local (non-remote) episode items belonging to a Stream TV show.
+pub fn local_library_match_series(items: Vec<LocalItem>, media: StreamMedia) -> Vec<LocalItem> {
+    let out: Vec<LocalItem> = []
+    let want = search_norm_text(media_title(media.clone()))
+    let year = parse_u64_loose(media_year(media.clone()))
+    let tmdb = "${media.id}"
+    for it in items.clone() {
+        if it.remote || it.kind != "episode" { continue }
+        let hit = if media.id > 0u64 && !it.tmdb_id.is_empty() && it.tmdb_id == tmdb {
+            true
+        } else {
+            !want.is_empty() && search_norm_text(it.series_name.clone()) == want
+                && (year == 0u64 || it.year == 0u64 || it.year == year)
+        }
+        if hit {
+            let dup = false
+            for prev in out.clone() { if prev.id == it.id { dup = true; break } }
+            if dup { continue }
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+/// Maps a Stream favorite to local server state IDs: movie item ID or series ID.
+pub fn stream_favorite_local_targets(items: Vec<LocalItem>, media: StreamMedia) -> Vec<str> {
+    let out: Vec<str> = []
+    if media.media_type == "tv" {
+        let eps = local_library_match_series(items, media.clone())
+        let sid = if eps.len() > 0u64 { eps[0u64].series_id.clone() } else { "".clone() }
+        let target = if !sid.is_empty() { sid } else if eps.len() > 0u64 { eps[0u64].id.clone() } else { "".clone() }
+        if !target.is_empty() { out.push(target) }
+    } else {
+        match local_library_match_movie(items, media.clone()) {
+            .Some(it) => if !it.id.is_empty() { out.push(it.id.clone()) },
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Builds a minimal StreamMedia identity from a local movie or episode's TV series.
+pub fn stream_media_from_local(it: LocalItem) -> Option<StreamMedia> {
+    let tmdb = parse_u64_loose(it.tmdb_id.clone())
+    if tmdb == 0u64 { return .None }
+    if it.kind == "movie" {
+        let title = if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+        return .Some(StreamMedia {
+            id: tmdb,
+            media_type: "movie".clone(),
+            title,
+            overview: it.overview.clone(),
+            release_date: if it.year > 0u64 { "${it.year}-01-01".clone() } else { "".clone() },
+        })
+    }
+    if it.kind == "episode" && !it.series_name.is_empty() {
+        return .Some(StreamMedia {
+            id: tmdb,
+            media_type: "tv".clone(),
+            name: it.series_name.clone(),
+            overview: it.overview.clone(),
+            first_air_date: if it.year > 0u64 { "${it.year}-01-01".clone() } else { "".clone() },
+        })
     }
     .None
 }
@@ -1179,6 +1249,41 @@ test "rebuild_visible filters by category and follows selected hash" {
     assert s.visible.len() == 1u64
     assert s.visible[0u64].info_hash == "t1"
     assert s.selected == 0u64
+}
+
+test "favorites mapping bridges local and stream identities" {
+    let movie = LocalItem {
+        id: "11111111111111111111111111111111".clone(),
+        kind: "movie".clone(),
+        title: "Fight Club".clone(),
+        year: 1999u64,
+        tmdb_id: "550".clone(),
+        rating_text: "8.4".clone(),
+    }
+    let media = StreamMedia { id: 550u64, media_type: "movie".clone(), title: "Fight Club".clone(), release_date: "1999-10-15".clone() }
+    let targets = stream_favorite_local_targets([movie.clone()], media.clone())
+    assert targets.len() == 1u64 && targets[0u64] == movie.id
+    let back = stream_media_from_local(movie.clone())
+    assert back is .Some(_)
+    match back {
+        .Some(m) => assert m.id == 550u64 && m.media_type == "movie" && media_title(m) == "Fight Club",
+        .None => assert false,
+    }
+    let ep = LocalItem {
+        id: "22222222222222222222222222222222".clone(),
+        kind: "episode".clone(),
+        series_id: "33333333333333333333333333333333".clone(),
+        series_name: "Breaking Bad".clone(),
+        year: 2008u64,
+        tmdb_id: "1396".clone(),
+    }
+    let tv = StreamMedia { id: 1396u64, media_type: "tv".clone(), name: "Breaking Bad".clone(), first_air_date: "2008-01-20".clone() }
+    let tvt = stream_favorite_local_targets([ep.clone()], tv.clone())
+    assert tvt.len() == 1u64 && tvt[0u64] == "33333333333333333333333333333333"
+    let ep2 = LocalItem { id: "44444444444444444444444444444444".clone(), kind: "episode".clone(), series_id: "33333333333333333333333333333333".clone(), series_name: "Breaking Bad".clone(), tmdb_id: "1396".clone() }
+    let tvt2 = stream_favorite_local_targets([ep, ep2], tv.clone())
+    assert tvt2.len() == 1u64
+    assert stream_media_from_local(LocalItem { kind: "movie".clone(), title: "No TMDB".clone() }) is .None
 }
 
 test "local library match finds downloaded movie by tmdb or title" {

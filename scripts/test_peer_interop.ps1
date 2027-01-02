@@ -349,10 +349,23 @@ try {
         Start-Sleep -Milliseconds 300
     }
     Assert $stateSynced "progress/favorite state did not sync from A to B"
+    [IO.File]::AppendAllText((Get-ProfileFile 'a' 'data\serve-state.tsv'), "$alphaItemA`t4200000`t0`t0`t1798825001`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(12)
+    $stateUnfav = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $statePathB = Get-ProfileFile 'b' 'data\serve-state.tsv'
+        if (Test-Path $statePathB) {
+            $row = Select-String -Path $statePathB -Pattern "^$alphaItemA\b" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($row -and $row.Line -match '4200000\t0\t0') { $stateUnfav = $true; break }
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $stateUnfav "favorite removal state did not sync from A to B"
     # Concurrent offline watchlist edits: A adds 101+404, B adds 202; remove 101 on A.
-    function Write-Watchlist([string]$prof, [int[]]$ids) {
+    function Write-Watchlist([string]$prof, [int[]]$ids, [int[]]$favIds = @()) {
         $wl = @(); foreach ($id in $ids) { $wl += [ordered]@{ id = $id; media_type = 'movie'; title = "Movie $id" } }
-        $obj = [ordered]@{ api_key = ''; api_key_protected = ''; os_api_key = ''; os_api_key_protected = ''; lang = 'en-US'; source = 'vidrift'; watchlist = $wl; playlist = @(); history = @(); watched = @(); recent_searches = @(); not_interested_movies = @() }
+        $fv = @(); foreach ($id in $favIds) { $fv += [ordered]@{ id = $id; media_type = 'movie'; title = "Favorite $id" } }
+        $obj = [ordered]@{ api_key = ''; api_key_protected = ''; os_api_key = ''; os_api_key_protected = ''; lang = 'en-US'; source = 'vidrift'; watchlist = $wl; playlist = @(); favorites = $fv; history = @(); watched = @(); recent_searches = @(); not_interested_movies = @() }
         [IO.File]::WriteAllText((Get-ProfileFile $prof 'data\stream.json'), ($obj | ConvertTo-Json -Depth 6 -Compress))
     }
     Write-Watchlist 'a' @(101, 404)
@@ -385,6 +398,38 @@ try {
         Start-Sleep -Milliseconds 300
     }
     Assert $wlDeleted "watchlist deletion tombstone did not converge"
+    # Stream favorites: concurrent additions merge, then deletion tombstone converges.
+    Start-Sleep -Milliseconds 800
+    Write-Watchlist 'a' @(202, 404) @(303)
+    Write-Watchlist 'b' @(202, 404) @(404)
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $favMerged = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+            $ja = Get-Content (Get-ProfileFile 'a' 'data\stream.json') -Raw | ConvertFrom-Json
+            $jb = Get-Content (Get-ProfileFile 'b' 'data\stream.json') -Raw | ConvertFrom-Json
+            $fa = @($ja.favorites | ForEach-Object { $_.id } | Sort-Object) -join ','
+            $fb = @($jb.favorites | ForEach-Object { $_.id } | Sort-Object) -join ','
+            if ($fa -eq '303,404' -and $fb -eq '303,404') { $favMerged = $true; break }
+        } catch {}
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $favMerged "favorites additions did not converge across A and B"
+    Start-Sleep -Milliseconds 800
+    Write-Watchlist 'a' @(202, 404) @(404)
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $favDeleted = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+            $ja = Get-Content (Get-ProfileFile 'a' 'data\stream.json') -Raw | ConvertFrom-Json
+            $jb = Get-Content (Get-ProfileFile 'b' 'data\stream.json') -Raw | ConvertFrom-Json
+            $fa = @($ja.favorites | ForEach-Object { $_.id } | Sort-Object) -join ','
+            $fb = @($jb.favorites | ForEach-Object { $_.id } | Sort-Object) -join ','
+            if ($fa -eq '404' -and $fb -eq '404') { $favDeleted = $true; break }
+        } catch {}
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $favDeleted "favorites deletion tombstone did not converge"
     # Saved searches + aliases + search history use additive merge with tombstones.
     [IO.File]::WriteAllText((Get-ProfileFile 'a' 'data\search-saved.tsv'), "alpha query`ngamma query`n")
     [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\search-saved.tsv'), "beta query`ngamma query`n")

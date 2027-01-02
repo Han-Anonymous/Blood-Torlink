@@ -881,6 +881,15 @@ pub fn peer_load_remote_items() -> Vec<LocalItem> needs { std.sys.Env, std.sys.F
                 }
             }
         }
+        for line in st.lines() {
+            let f = line.split("\t")
+            if f.len() < 4u64 { continue }
+            let id = f[0u64].clone()
+            let fav = local_parse_bool(f[3u64].clone())
+            for i in 0..out.len() {
+                if out[i].kind == "episode" && out[i].series_id == id { out[i].series_favorite = fav }
+            }
+        }
     }
     out
 }
@@ -1577,7 +1586,7 @@ fn peer_sync_rec_value(recs: Vec<PeerSyncRec>, key: str) -> str {
 }
 
 fn peer_is_collection_key(key: str) -> bool {
-    key == "stream:watchlist" || key == "stream:playlist" || key == "stream:watched"
+    key == "stream:watchlist" || key == "stream:playlist" || key == "stream:favorites" || key == "stream:watched"
         || key == "stream:recent" || key == "stream:not_interested"
         || key == "search:saved" || key == "search:aliases" || key == "search:history"
 }
@@ -1970,6 +1979,10 @@ fn peer_sync_snapshot_local(recs: Vec<PeerSyncRec>, origin: str, now_ms: u64) ->
     out = r_pl
     baseline = b_pl
     if ch_pl { changed = true }
+    let (r_fv, b_fv, ch_fv) = peer_snapshot_media_coll(out.clone(), baseline.clone(), "stream:favorites".clone(), sd.favorites.clone(), origin.clone(), now_ms)
+    out = r_fv
+    baseline = b_fv
+    if ch_fv { changed = true }
     let (r_wa, b_wa, ch_wa) = peer_snapshot_str_coll(out.clone(), baseline.clone(), "stream:watched".clone(), sd.watched.clone(), origin.clone(), now_ms)
     out = r_wa
     baseline = b_wa
@@ -2070,6 +2083,7 @@ fn peer_sync_apply_local(recs: Vec<PeerSyncRec>, origin: str, now: u64) needs { 
     // Apply remote records to local state/files. The local baseline records
     // what was last applied so incoming changes are not misread as local edits.
     let state_cmds = ""
+    let state_changed = false
     let local_states = peer_read_local_state_rows()
     let stream_local = load_stream_data()
     let sd = stream_local.clone()
@@ -2100,6 +2114,7 @@ fn peer_sync_apply_local(recs: Vec<PeerSyncRec>, origin: str, now: u64) needs { 
                 if !same {
                     state_cmds.push("state\t${id}\t${pos}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${lastp}\n")
                     peer_state_file_upsert(id.clone(), pos, played, fav, lastp)
+                    state_changed = true
                 }
             }
         } else if key == "stream:watchlist" {
@@ -2116,6 +2131,14 @@ fn peer_sync_apply_local(recs: Vec<PeerSyncRec>, origin: str, now: u64) needs { 
             let merged_val = std.json.encode<Vec<StreamMedia>>(merged.clone())
             if merged_val != std.json.encode<Vec<StreamMedia>>(sd.playlist.clone()) {
                 sd.playlist = merged
+                stream_dirty = true
+            }
+        } else if key == "stream:favorites" {
+            let rec_items = peer_media_decode(val.clone())
+            let merged = peer_media_union(sd.favorites.clone(), rec_items, recs.clone(), key.clone())
+            let merged_val = std.json.encode<Vec<StreamMedia>>(merged.clone())
+            if merged_val != std.json.encode<Vec<StreamMedia>>(sd.favorites.clone()) {
+                sd.favorites = merged
                 stream_dirty = true
             }
         } else if key == "stream:watched" {
@@ -2223,6 +2246,8 @@ fn peer_sync_apply_local(recs: Vec<PeerSyncRec>, origin: str, now: u64) needs { 
     if std.json.encode<Vec<StreamMedia>>(wl_f.clone()) != std.json.encode<Vec<StreamMedia>>(sd.watchlist.clone()) { sd.watchlist = wl_f; stream_dirty = true }
     let pl_f = peer_media_filter_dead(sd.playlist.clone(), recs.clone(), "stream:playlist".clone())
     if std.json.encode<Vec<StreamMedia>>(pl_f.clone()) != std.json.encode<Vec<StreamMedia>>(sd.playlist.clone()) { sd.playlist = pl_f; stream_dirty = true }
+    let fv_f = peer_media_filter_dead(sd.favorites.clone(), recs.clone(), "stream:favorites".clone())
+    if std.json.encode<Vec<StreamMedia>>(fv_f.clone()) != std.json.encode<Vec<StreamMedia>>(sd.favorites.clone()) { sd.favorites = fv_f; stream_dirty = true }
     let wa_f = peer_str_filter_dead(sd.watched.clone(), recs.clone(), "stream:watched".clone())
     if std.json.encode<Vec<str>>(wa_f.clone()) != std.json.encode<Vec<str>>(sd.watched.clone()) { sd.watched = wa_f; stream_dirty = true }
     let re_f = peer_str_filter_dead(sd.recent_searches.clone(), recs.clone(), "stream:recent".clone())
@@ -2252,7 +2277,10 @@ fn peer_sync_apply_local(recs: Vec<PeerSyncRec>, origin: str, now: u64) needs { 
         let _ = save_config(cfg_new)
     }
     let _ = peer_baseline_save(baseline);
-    let _ = origin; let _ = now;
+    if stream_dirty || state_changed {
+        let _ = stats_refresh_collections(now);
+    }
+    let _ = origin;
 }
 fn peer_state_cur(rows: Vec<(str, u64, bool, bool, u64)>, id: str) -> Option<(u64, bool, bool, u64)> {
     for r in rows {
@@ -2940,6 +2968,30 @@ test "peer watchlist additive merge tracks deletions with tombstones" {
     assert ch4
     assert !peer_tomb_dead(r4.clone(), "stream:watchlist".clone(), peer_media_key(a.clone()))
     let merged3 = peer_media_union([], [a, b], r4, "stream:watchlist".clone())
+    assert merged3.len() == 2u64
+}
+
+test "peer favorites additive merge tracks deletions with tombstones" {
+    assert peer_is_collection_key("stream:favorites".clone())
+    let a = StreamMedia { id: 101u64, media_type: "movie".clone(), title: "One".clone() }
+    let b = StreamMedia { id: 202u64, media_type: "tv".clone(), name: "Two".clone() }
+    let recs: Vec<PeerSyncRec> = []
+    let base: Vec<PeerBaseline> = []
+    let (r1, b1, ch1) = peer_snapshot_media_coll(recs.clone(), base.clone(), "stream:favorites".clone(), [a.clone()], "aaa".clone(), 100u64)
+    assert ch1
+    let (r2, _b2, ch2) = peer_snapshot_media_coll(r1.clone(), base.clone(), "stream:favorites".clone(), [b.clone()], "bbb".clone(), 200u64)
+    assert ch2
+    let merged = peer_media_decode(peer_sync_rec_value(r2.clone(), "stream:favorites".clone()))
+    assert merged.len() == 2u64
+    let (r3, b3, ch3) = peer_snapshot_media_coll(r2.clone(), b1.clone(), "stream:favorites".clone(), [b.clone()], "aaa".clone(), 300u64)
+    assert ch3
+    assert peer_tomb_dead(r3.clone(), "stream:favorites".clone(), peer_media_key(a.clone()))
+    let merged2 = peer_media_union([a.clone()], [b.clone()], r3.clone(), "stream:favorites".clone())
+    assert merged2.len() == 1u64 && merged2[0u64].id == 202u64
+    let (r4, _b4, ch4) = peer_snapshot_media_coll(r3.clone(), b3.clone(), "stream:favorites".clone(), [a.clone(), b.clone()], "aaa".clone(), 400u64)
+    assert ch4
+    assert !peer_tomb_dead(r4.clone(), "stream:favorites".clone(), peer_media_key(a.clone()))
+    let merged3 = peer_media_union([], [a, b], r4, "stream:favorites".clone())
     assert merged3.len() == 2u64
 }
 

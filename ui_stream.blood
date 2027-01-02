@@ -244,6 +244,45 @@ fn poster_badge(mut v: ui.View<Msg>, key: str, symbol: str, label: str, tone: ui
     }
 }
 
+/// Small clickable star/favorite toggle used on poster cards.
+fn fav_star_button_local(mut v: ui.View<Msg>, key: str, active: bool, it: LocalItem) {
+    let tone = c_warn()
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(8u8, 7u8, 14u8, 0.78)),
+        hover_bg: .Some(ui.Color.over_srgb(c_card(), tone, 0.34)),
+        pressed_bg: .Some(ui.Color.over_srgb(c_card(), tone, 0.46)),
+        border_w: 1.0,
+        border: .Some(tone.scale_alpha(if active { 0.78 } else { 0.40 })),
+        hover_border: .Some(tone.scale_alpha(0.82)),
+        corners: .Circle,
+        animate: true,
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(Msg.LocalToggleFavorite(it.clone()))
+        v.system_symbol("ic", if active { "star.fill" } else { "star" }, 13.0, 10.5, 1u8, ui.IconTint.Color { color: if active { tone } else { c_text() } })
+    }
+    v.describe_click_label(if active { "Remove from favorites" } else { "Add to favorites" })
+}
+
+fn fav_star_button_stream(mut v: ui.View<Msg>, key: str, active: bool, media: StreamMedia) {
+    let tone = c_warn()
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(8u8, 7u8, 14u8, 0.78)),
+        hover_bg: .Some(ui.Color.over_srgb(c_card(), tone, 0.34)),
+        pressed_bg: .Some(ui.Color.over_srgb(c_card(), tone, 0.46)),
+        border_w: 1.0,
+        border: .Some(tone.scale_alpha(if active { 0.78 } else { 0.40 })),
+        hover_border: .Some(tone.scale_alpha(0.82)),
+        corners: .Circle,
+        animate: true,
+    })
+    v.row(key, ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(Msg.StreamMediaFavorite(media.clone()))
+        v.system_symbol("ic", if active { "star.fill" } else { "star" }, 13.0, 10.5, 1u8, ui.IconTint.Color { color: if active { tone } else { c_text() } })
+    }
+    v.describe_click_label(if active { "Remove from Favorites" } else { "Add to Favorites" })
+}
+
 /// Rich hover preview panel shown over a hovered card (anchored by the card stack).
 fn stream_hover_preview(s: AppState, item: StreamMedia, key: str, mut v: ui.View<Msg>) {
     let tone = media_accent(item.clone())
@@ -253,6 +292,7 @@ fn stream_hover_preview(s: AppState, item: StreamMedia, key: str, mut v: ui.View
     let overview = truncate(clean_text(item.overview.clone()), 230u64)
     let in_wl = stream_in_watchlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
     let in_pl = stream_in_playlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
+    let in_fav = stream_in_favorites(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
     let top = ui.Color.over_srgb(c_panel(), tone, 0.17)
     let panel_st = v.style(ui.Style {
         overlay: true,
@@ -302,17 +342,20 @@ fn stream_hover_preview(s: AppState, item: StreamMedia, key: str, mut v: ui.View
             let wl_c = ui.Color.srgb(251u8, 191u8, 36u8, 1.0)
             let pl_c = ui.Color.srgb(56u8, 189u8, 248u8, 1.0)
             v.row("${key}_hbadges", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                if in_fav {
+                    icon_pill(mut v, "${key}_hfavp", "star.fill", "Favorite", c_warn(), 10.0)
+                }
                 if in_wl {
-                    icon_pill(mut v, "${key}_hwlp", "star.fill", "In Watch Later", wl_c, 10.0)
+                    icon_pill(mut v, "${key}_hwlp", "clock", "In Watch Later", wl_c, 10.0)
                 }
                 if in_pl {
                     icon_pill(mut v, "${key}_hplp", "checkmark.circle.fill", "In Playlist", pl_c, 10.0)
                 }
-                if !in_wl && !in_pl {
+                if !in_fav && !in_wl && !in_pl {
                     icon_pill(mut v, "${key}_hready", "play.fill", "Ready to watch", tone, 10.0)
                 }
             }
-            v.text("${key}_hhint", "Right-click: Watch Later, Playlist, Not interested & more".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+            v.text("${key}_hhint", "Right-click: Favorite, Watch Later, Playlist, Not interested & more".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
         }
     }
 }
@@ -326,6 +369,7 @@ fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, popup_left:
     let yr = media_year(item.clone())
     let genres = media_genres_text(item.clone())
     let is_blocked = stream_not_interested_blocks_media(s.stream_data.clone(), item.clone())
+    let in_fav = stream_in_favorites(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
     let pw = width - 12.0
     let ph = pw * 1.5
     let root_style = v.style(ui.Style {
@@ -362,10 +406,12 @@ fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, popup_left:
                         poster_badge(mut v, "type", if media_is_tv(item.clone()) { "display" } else { "video.fill" }, media_type_label(item.clone()), tone)
                     }
                     v.space()
-                    if is_blocked {
-                        v.row("${key}_pbot", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    v.row("${key}_pbot", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                        if is_blocked {
                             poster_badge(mut v, "blocked", "eye.slash", "Not interested", c_warn())
                         }
+                        v.space()
+                        fav_star_button_stream(mut v, "${key}_favbtn", in_fav, item.clone())
                     }
                 }
             }
@@ -648,6 +694,7 @@ fn draw_stream_hero(s: AppState, mut v: ui.View<Msg>) {
     let genres = media_genres_text(item.clone())
     let in_wl = stream_in_watchlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
     let in_pl = stream_in_playlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
+    let in_fav = stream_in_favorites(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
     let top = ui.Color.over_srgb(c_panel(), tone, 0.15)
     let hero_st = v.style(ui.Style {
         gradient: .Some(ui.Gradient { from: top, to: c_panel(), vertical: false, rim_alpha: 0.38 }),
@@ -700,7 +747,8 @@ fn draw_stream_hero(s: AppState, mut v: ui.View<Msg>) {
             v.space()
             v.row("hero_actions", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                 action_button(mut v, "hero_watch", "play.fill", if media_is_tv(item.clone()) { "Open episodes" } else { "Watch now" }, .Hug, 36.0, 0u64, .StreamOpenDetails(item.clone()))
-                action_button(mut v, "hero_wl", if in_wl { "checkmark.circle.fill" } else { "star.fill" }, if in_wl { "In Watch Later" } else { "Watch Later" }, .Hug, 34.0, if in_wl { 4u64 } else { 1u64 }, .StreamMediaWatchlist(item.clone()))
+                action_button(mut v, "hero_fav", if in_fav { "star.fill" } else { "star" }, if in_fav { "Favorited" } else { "Favorite" }, .Hug, 34.0, if in_fav { 4u64 } else { 1u64 }, .StreamMediaFavorite(item.clone()))
+                action_button(mut v, "hero_wl", if in_wl { "checkmark.circle.fill" } else { "clock" }, if in_wl { "In Watch Later" } else { "Watch Later" }, .Hug, 34.0, if in_wl { 4u64 } else { 1u64 }, .StreamMediaWatchlist(item.clone()))
                 action_button(mut v, "hero_pl", if in_pl { "checkmark.circle.fill" } else { "plus.circle" }, if in_pl { "In Playlist" } else { "Playlist" }, .Hug, 34.0, if in_pl { 4u64 } else { 1u64 }, .StreamMediaPlaylist(item.clone()))
             }
             v.row("hero_carousel", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
@@ -1234,6 +1282,13 @@ fn local_card(s: AppState, it: LocalItem, width: f32, key: str, mut v: ui.View<M
                     if it.subs.len() > 0u64 {
                         poster_badge(mut v, "subs", "captions.bubble", "${it.subs.len()}", c_accent2())
                     }
+                    if it.favorite {
+                        poster_badge(mut v, "fav", "star.fill", "Favorite", c_warn())
+                    } else if it.series_favorite {
+                        poster_badge(mut v, "sfav", "star.fill", "Series favorite", c_warn())
+                    }
+                    v.space()
+                    fav_star_button_local(mut v, "${key}_favbtn", it.favorite, it.clone())
                 }
             }
         }
@@ -1335,7 +1390,7 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
                     let played_lbl = if it.played { "Mark as unwatched".clone() } else { "Mark as watched".clone() }
                     ctx_item(mut v, "lctx_played", "checkmark.circle", c_good(), played_lbl, "Shared with Streamyfin".clone(), .LocalTogglePlayed(it.clone()))
                     let fav_lbl = if it.favorite { "Remove from favorites".clone() } else { "Add to favorites".clone() }
-                    ctx_item(mut v, "lctx_fav", "star.fill", c_warn(), fav_lbl, "Shared with Streamyfin".clone(), .LocalToggleFavorite(it.clone()))
+                    ctx_item(mut v, "lctx_fav", if it.favorite { "star.fill" } else { "star" }, c_warn(), fav_lbl, "Shared with Streamyfin & Android TV".clone(), .LocalToggleFavorite(it.clone()))
                 }
             }
         }
@@ -1370,10 +1425,15 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
     let machine_items = peer_filter_machine(s.local_items.clone(), s.local_machine.clone())
     let filtered = local_apply_chip_with(machine_items, s.local_filter.clone(), s.search_aliases.clone(), s.local_chip, s.local_shuffle)
+    let fav_count = 0u64
+    for fi in 0..s.local_items.len() {
+        if s.local_items[fi].favorite || s.local_items[fi].series_favorite { fav_count += 1u64 }
+    }
+    let fav_sub = if fav_count > 0u64 { "  -  ${fav_count} favorites".clone() } else { "".clone() }
     let sub = if s.local_items.len() == 0u64 {
         "No Torlink library items yet - only files downloaded by Torlink and organized into the private app library appear here".clone()
     } else {
-        "${filtered.len()} of ${s.local_items.len()} items  -  ${s.local_last_scan}".clone()
+        "${filtered.len()} of ${s.local_items.len()} items${fav_sub}  -  ${s.local_last_scan}".clone()
     }
     v.col("local_library", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
         v.row("ll_head", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
@@ -1439,8 +1499,8 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         v.row("ll_chips", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(20.0, 3.0) }) { mut v =>
-            let chip_names = ["All".clone(), "Unwatched".clone(), "In progress".clone(), "Watched".clone(), "Random".clone()]
-            for ci in 0..5u64 {
+            let chip_names = ["All".clone(), "Unwatched".clone(), "In progress".clone(), "Watched".clone(), "Favorites".clone(), "Random".clone()]
+            for ci in 0..6u64 {
                 let active = s.local_chip == ci
                 let chip_bg = if active { ui.Color.over_srgb(c_card(), c_accent2(), 0.18) } else { c_card() }
                 let chip_border = if active { c_accent2().scale_alpha(0.55) } else { c_border() }
@@ -1461,6 +1521,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
             action_button(mut v, "ll_tonight", "sparkles", "Tonight (under 120m)", .Hug, 30.0, 1u64, .LocalTonight)
             action_button(mut v, "ll_surprise", "arrow.clockwise", "Surprise me", .Hug, 30.0, 1u64, .LocalSurprise)
             if s.local_chip == 1u64 { icon_pill(mut v, "ll_chip_hint", "info.circle", "Never started".clone(), c_warn(), 9.0) }
+            if s.local_chip == 4u64 { icon_pill(mut v, "ll_chip_fav", "star.fill", "Favorites and series favorites".clone(), c_warn(), 9.0) }
         }
         if !s.local_tonight.item.id.is_empty()
             && !stream_not_interested_blocks_local(s.stream_data.clone(), s.local_tonight.item.clone()) {
@@ -1721,7 +1782,7 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
     let ni_n = s.stream_data.not_interested_movies.len()
     let ni_sub = if ni_n > 0u64 { "  ·  ${ni_n} hidden" } else { "" }
-    let sub = "${s.stream_data.history.len()} in history  ·  ${s.stream_data.watchlist.len()} in watch later  ·  ${s.stream_data.playlist.len()} in playlist  ·  ${s.stream_data.watched.len()} watched${ni_sub}".clone()
+    let sub = "${s.stream_data.history.len()} in history  ·  ${s.stream_data.favorites.len()} favorites  ·  ${s.stream_data.watchlist.len()} in watch later  ·  ${s.stream_data.playlist.len()} in playlist  ·  ${s.stream_data.watched.len()} watched${ni_sub}".clone()
     v.col("stream_library", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
         v.row("sl_head", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
             icon_tile(mut v, "sl_ic", "clock.arrow.circlepath", c_accent().scale_alpha(0.13), c_accent2(), 38.0, 10.0)
@@ -1735,14 +1796,14 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         v.scroll("sl_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
-            if s.stream_data.history.len() == 0u64 && s.stream_data.watchlist.len() == 0u64
+            if s.stream_data.history.len() == 0u64 && s.stream_data.favorites.len() == 0u64 && s.stream_data.watchlist.len() == 0u64
                 && s.stream_data.playlist.len() == 0u64 && s.stream_data.not_interested_movies.len() == 0u64 {
                 let ec = card_style(mut v)
                 v.col("sl_empty", ui.Box { h: .Hug, gap: 10.0, align: .Center, style: ec }) { mut v =>
                     v.spacer("sp", .Fill, .Fixed { pt: 8.0 })
                     icon_tile(mut v, "sl_empty_ic", "star.fill", c_accent().scale_alpha(0.13), c_accent2(), 48.0, 13.0)
                     v.text("sl_empty_t", "Your library is empty", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
-                    v.text("sl_empty_m", "Open any movie or series and add it to Watch Later or Playlist, or press Watch now to start something.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
+                    v.text("sl_empty_m", "Open any movie or series and add it to Favorites, Watch Later or Playlist, or press Watch now to start something.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
                     v.spacer("sp2", .Fill, .Fixed { pt: 8.0 })
                 }
             }
@@ -1789,8 +1850,12 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
             }
+            if s.stream_data.favorites.len() > 0u64 {
+                stream_section_title(mut v, "sl_fav_title", "star.fill", "Favorites".clone(), "${s.stream_data.favorites.len()} favorites".clone())
+                stream_grid(s, s.stream_data.favorites.clone(), "favorites", 32u64, mut v)
+            }
             if s.stream_data.watchlist.len() > 0u64 {
-                stream_section_title(mut v, "sl_wl_title", "star.fill", "Watch Later".clone(), "${s.stream_data.watchlist.len()} saved".clone())
+                stream_section_title(mut v, "sl_wl_title", "clock", "Watch Later".clone(), "${s.stream_data.watchlist.len()} saved".clone())
                 stream_grid(s, s.stream_data.watchlist.clone(), "watchlist", 32u64, mut v)
             }
             if s.stream_data.playlist.len() > 0u64 {
@@ -1972,6 +2037,7 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                 let genres = stream_genres_text(d.clone())
                 let overview = truncate(clean_text(d.overview.clone()), 520u64)
                 let in_wl = stream_in_watchlist(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
+                let in_fav = stream_in_favorites(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
                 let ni_idx = stream_not_interested_index_for_media(s.stream_data.clone(), media.clone())
                 let ni_blocked = ni_idx is .Some(_)
                 let wl_label = if in_wl { "In Watch Later" } else { "Add to Watch Later" }
@@ -2032,7 +2098,8 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                             icon_action_button(mut v, "sd_watch_new", "arrow.up.right.square", "Watch in a standalone window (Ctrl+click)", 34.0, c_accent2(), false, .StreamWatchMode { season: watch_season, episode: watch_ep, standalone: true })
                             icon_action_button(mut v, "sd_src_gear", "gearshape.fill", "Change stream source", 34.0, c_accent2(), s.stream_source_menu_open, .StreamSourceMenu)
                             dual_action_button(mut v, "sd_trailer", "play.circle", "Trailer", .Hug, 34.0, 1u64, 2u64, 0u64, 0u64, "Play trailer in Torlink (Ctrl+click for standalone window, right-click for options)")
-                            action_button(mut v, "sd_wl", if in_wl { "checkmark.circle.fill" } else { "star.fill" }, wl_label, .Hug, 34.0, if in_wl { 4u64 } else { 1u64 }, .StreamToggleWatchlist)
+                            action_button(mut v, "sd_wl", if in_wl { "checkmark.circle.fill" } else { "clock" }, wl_label, .Hug, 34.0, if in_wl { 4u64 } else { 1u64 }, .StreamToggleWatchlist)
+                            action_button(mut v, "sd_fav", if in_fav { "star.fill" } else { "star" }, if in_fav { "Favorited" } else { "Favorite" }, .Hug, 34.0, if in_fav { 4u64 } else { 1u64 }, .StreamToggleFavorite)
                             action_button(mut v, "sd_copy_btn", "doc.on.doc", "Copy link", .Hug, 34.0, 1u64, .StreamCopyLink { season: watch_season, episode: watch_ep })
                         }
                         v.row("sd_actions_b", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
@@ -2256,6 +2323,17 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                 v.text("pl_sub", sub_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             }
             v.space()
+            if !s.player_trailer {
+                if !s.player_local_id.is_empty() {
+                    match local_item_by_id(s.local_items.clone(), s.player_local_id.clone()) {
+                        .Some(li) => action_button(mut v, "pl_fav_local", if li.favorite { "star.fill" } else { "star" }, if li.favorite { "Favorited" } else { "Favorite" }, .Hug, 32.0, if li.favorite { 4u64 } else { 1u64 }, .LocalToggleFavorite(li)),
+                        .None => (),
+                    }
+                } else if s.stream_selected.id != 0u64 {
+                    let pfav = stream_in_favorites(s.stream_data.clone(), s.stream_selected.media_type.clone(), s.stream_selected.id) is .Some(_)
+                    action_button(mut v, "pl_fav_stream", if pfav { "star.fill" } else { "star" }, if pfav { "Favorited" } else { "Favorite" }, .Hug, 32.0, if pfav { 4u64 } else { 1u64 }, .StreamToggleFavorite)
+                }
+            }
             if !s.player_local_id.is_empty() && !s.player_trailer {
                 action_button(mut v, "pl_subs", "captions.bubble", "Subtitles", .Hug, 32.0, 1u64, .StreamPlayerPickSubtitle)
             }
@@ -3110,11 +3188,12 @@ pub fn draw_stream_overlay(s: AppState, mut v: ui.View<Msg>) {
     let typ = media_type_label(media.clone())
     let in_wl = stream_in_watchlist(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
     let in_pl = stream_in_playlist(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
+    let in_fav = stream_in_favorites(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
     let movie = !media_is_tv(media.clone())
     let ni_idx = stream_not_interested_index_for_media(s.stream_data.clone(), media.clone())
     let vp = v.vp()
     let menu_w = 268.0
-    let est_h = if movie { 372.0 } else { 334.0 }
+    let est_h = if movie { 410.0 } else { 372.0 }
     let max_x = if vp.w - menu_w - 10.0 > 10.0 { vp.w - menu_w - 10.0 } else { 10.0 }
     let max_y = if vp.h - est_h - 10.0 > 10.0 { vp.h - est_h - 10.0 } else { 10.0 }
     let mx = s.stream_ctx_x.clamp(10.0, max_x)
@@ -3157,7 +3236,8 @@ pub fn draw_stream_overlay(s: AppState, mut v: ui.View<Msg>) {
                     let sep_st = v.style(ui.Style { bg: .Some(c_border()) })
                     v.rect("ctx_sep1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
                     ctx_item(mut v, "ctx_open", "play.circle", c_accent2(), "View details", "".clone(), .StreamOpenDetails(media.clone()))
-                    ctx_item(mut v, "ctx_wl", if in_wl { "checkmark.circle.fill" } else { "star.fill" }, ui.Color.srgb(251u8, 191u8, 36u8, 1.0), if in_wl { "Remove from Watch Later" } else { "Add to Watch Later" }, if in_wl { "Saved" } else { "".clone() }, .StreamMediaWatchlist(media.clone()))
+                    ctx_item(mut v, "ctx_fav", if in_fav { "star.fill" } else { "star" }, c_warn(), if in_fav { "Remove from Favorites" } else { "Add to Favorites" }, if in_fav { "Favorite".clone() } else { "".clone() }, .StreamMediaFavorite(media.clone()))
+                    ctx_item(mut v, "ctx_wl", if in_wl { "checkmark.circle.fill" } else { "clock" }, ui.Color.srgb(251u8, 191u8, 36u8, 1.0), if in_wl { "Remove from Watch Later" } else { "Add to Watch Later" }, if in_wl { "Saved" } else { "".clone() }, .StreamMediaWatchlist(media.clone()))
                     ctx_item(mut v, "ctx_pl", if in_pl { "checkmark.circle.fill" } else { "plus.circle" }, ui.Color.srgb(56u8, 189u8, 248u8, 1.0), if in_pl { "Remove from Playlist" } else { "Add to Playlist" }, if in_pl { "Saved" } else { "".clone() }, .StreamMediaPlaylist(media.clone()))
                     if movie {
                         if ni_idx is .Some(ni_at) {

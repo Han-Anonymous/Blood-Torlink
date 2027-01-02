@@ -1749,10 +1749,10 @@ fn stats_map_ai_suggestion_strict(items: Vec<LocalItem>, title: str, media_type:
 }
 
 pub fn stats_build_collections(events: Vec<WatchEvent>, items: Vec<LocalItem>, ai_cols: Vec<AiCollection>, now: u64) -> Vec<ServeCollection> {
-    stats_build_collections_full(events, items, ai_cols, [], now)
+    stats_build_collections_full(events, items, ai_cols, [], [], now)
 }
 
-pub fn stats_build_collections_full(events: Vec<WatchEvent>, items: Vec<LocalItem>, ai_cols: Vec<AiCollection>, watchlist: Vec<StreamMedia>, now: u64) -> Vec<ServeCollection> {
+pub fn stats_build_collections_full(events: Vec<WatchEvent>, items: Vec<LocalItem>, ai_cols: Vec<AiCollection>, watchlist: Vec<StreamMedia>, favorites: Vec<StreamMedia>, now: u64) -> Vec<ServeCollection> {
     let out: Vec<ServeCollection> = []
     let recs = stats_recommendations(events.clone(), items.clone(), 10u64, 0u64, "".clone())
     let pick_ids = stats_collection_ids(recs.clone(), 10u64)
@@ -1838,13 +1838,27 @@ pub fn stats_build_collections_full(events: Vec<WatchEvent>, items: Vec<LocalIte
     }
     let fav_ids: Vec<str> = []
     for it in items.clone() {
-        if it.favorite && fav_ids.len() < 20u64 { fav_ids.push(it.id.clone()) }
+        let target = if it.favorite {
+            it.id.clone()
+        } else if it.series_favorite {
+            if it.kind == "episode" && !it.series_id.is_empty() { it.series_id.clone() } else { it.id.clone() }
+        } else {
+            continue
+        }
+        if fav_ids.len() < 50u64 && !fav_ids.contains(target.clone()) {
+            fav_ids.push(target)
+        }
+    }
+    for media in favorites.clone() {
+        for target in stream_favorite_local_targets(items.clone(), media.clone()) {
+            if fav_ids.len() < 50u64 && !fav_ids.contains(target.clone()) { fav_ids.push(target.clone()) }
+        }
     }
     if !fav_ids.is_empty() {
         out.push(ServeCollection {
             id: stats_hash32("collection:my-favorites".clone()),
             name: "My Favorites".clone(),
-            overview: "Favorites from your Torlink Local Library".clone(),
+            overview: "Favorites from your Torlink Local Library and Stream".clone(),
             item_ids: fav_ids,
         })
     }
@@ -1867,8 +1881,8 @@ pub fn stats_collections_text(list: Vec<ServeCollection>) -> str {
     out
 }
 
-pub fn stats_write_collections(events: Vec<WatchEvent>, items: Vec<LocalItem>, ai_cols: Vec<AiCollection>, watchlist: Vec<StreamMedia>, now: u64) -> (u64, bool) needs { std.sys.Env, std.sys.Fs } {
-    let list = stats_build_collections_full(events, items, ai_cols, watchlist, now)
+pub fn stats_write_collections(events: Vec<WatchEvent>, items: Vec<LocalItem>, ai_cols: Vec<AiCollection>, watchlist: Vec<StreamMedia>, favorites: Vec<StreamMedia>, now: u64) -> (u64, bool) needs { std.sys.Env, std.sys.Fs } {
+    let list = stats_build_collections_full(events, items, ai_cols, watchlist, favorites, now)
     let text = stats_collections_text(list.clone())
     let path = stats_collections_path()
     match stats_read_text(path.clone()) {
@@ -1892,8 +1906,8 @@ pub fn stats_refresh_collections(now: u64) -> (u64, bool) needs { std.sys.Env, s
     let items = load_local_library()
     let events = watch_history_load()
     let cols = ai_load_collections()
-    let watchlist = load_stream_data().watchlist
-    stats_write_collections(events, items, cols, watchlist, now)
+    let sd = load_stream_data()
+    stats_write_collections(events, items, cols, sd.watchlist, sd.favorites, now)
 }
 
 // ---------------- tests ----------------
@@ -1959,4 +1973,54 @@ test "watch history import CSV and JSON" {
     assert stats_parse_timestamp("2026-01-02 10:00:00".clone()) == 1767348000u64
     assert stats_extract_runtime("under 90 minutes".clone()) == 90u64
     assert stats_extract_runtime("under 2 hours".clone()) == 120u64
+}
+
+test "favorites collections include local and mapped stream favorites" {
+    let movie_a = LocalItem {
+        id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(),
+        kind: "movie".clone(),
+        title: "Fight Club".clone(),
+        year: 1999u64,
+        tmdb_id: "550".clone(),
+    }
+    let movie_b = LocalItem {
+        id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(),
+        kind: "movie".clone(),
+        title: "Other".clone(),
+        favorite: true,
+    }
+    let ep = LocalItem {
+        id: "dddddddddddddddddddddddddddddddd".clone(),
+        kind: "episode".clone(),
+        series_id: "cccccccccccccccccccccccccccccccc".clone(),
+        series_name: "Gamma Show".clone(),
+        tmdb_id: "200001".clone(),
+        series_favorite: true,
+    }
+    let ep2 = LocalItem {
+        id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".clone(),
+        kind: "episode".clone(),
+        series_id: "cccccccccccccccccccccccccccccccc".clone(),
+        series_name: "Gamma Show".clone(),
+        tmdb_id: "200001".clone(),
+        series_favorite: true,
+    }
+    let stream_fav = StreamMedia { id: 550u64, media_type: "movie".clone(), title: "Fight Club".clone() }
+    let stream_tv = StreamMedia { id: 200001u64, media_type: "tv".clone(), title: "Gamma Show".clone(), first_air_date: "2024-01-01".clone() }
+    let cols = stats_build_collections_full([], [movie_a.clone(), movie_b.clone(), ep.clone(), ep2.clone()], [], [], [stream_fav, stream_tv], 0u64)
+    let fav = 0u64
+    let found = false
+    for i in 0..cols.len() {
+        if cols[i].name == "My Favorites" {
+            fav = i
+            found = true
+            break
+        }
+    }
+    assert found
+    assert cols[fav].item_ids.len() == 3u64
+    assert cols[fav].item_ids.contains(movie_a.id.clone())
+    assert cols[fav].item_ids.contains(movie_b.id.clone())
+    assert cols[fav].item_ids.contains(ep.series_id.clone())
+    assert !cols[fav].item_ids.contains(ep.id.clone())
 }

@@ -702,6 +702,14 @@ static UserState *state_find_or_add(const char *item_id, int *is_new) {
     return st;
 }
 
+static int state_favorite_locked(const char *item_id) {
+    if (!item_id || !item_id[0]) return 0;
+    for (int i = 0; i < g_state_count; i++) {
+        if (strcmp(g_states[i].item_id, item_id) == 0) return g_states[i].favorite ? 1 : 0;
+    }
+    return 0;
+}
+
 static void save_states_locked(void) {
     SB b;
     sb_init(&b);
@@ -1546,47 +1554,89 @@ static void history_append_item(const Item *it, const char *event, const Session
     if (n > 0) history_append_raw(line);
 }
 
+static Collection *collections_add_locked(int *cap) {
+    if (g_collection_count >= *cap) {
+        int nc = *cap ? *cap * 2 : 16;
+        Collection *ncol = (Collection *)realloc(g_collections, (size_t)nc * sizeof(Collection));
+        if (!ncol) return NULL;
+        g_collections = ncol;
+        *cap = nc;
+    }
+    Collection *c = &g_collections[g_collection_count++];
+    memset(c, 0, sizeof(*c));
+    return c;
+}
+
 static void load_collections_locked(void) {
     if (g_collections) { free(g_collections); g_collections = NULL; }
     g_collection_count = 0;
-    char *txt = NULL;
-    if (!read_file_utf8(g_collections_path, &txt, NULL)) return;
+    char fav_id[33];
+    hash32("collection:my-favorites", fav_id);
     int cap = 0;
-    char *save = NULL;
-    char *line = strtok_s(txt, "\r\n", &save);
-    while (line) {
-        if (line[0]) {
-            char *f[4] = {0};
-            int nf = split_tabs(line, f, 4);
-            if (nf >= 4 && strlen(f[0]) == 32 && f[1][0]) {
-                if (g_collection_count >= cap) {
-                    int nc = cap ? cap * 2 : 16;
-                    Collection *ncol = (Collection *)realloc(g_collections, (size_t)nc * sizeof(Collection));
-                    if (!ncol) break;
-                    g_collections = ncol;
-                    cap = nc;
+    char *txt = NULL;
+    if (read_file_utf8(g_collections_path, &txt, NULL)) {
+        char *save = NULL;
+        char *line = strtok_s(txt, "\r\n", &save);
+        while (line) {
+            if (line[0]) {
+                char *f[4] = {0};
+                int nf = split_tabs(line, f, 4);
+                if (nf >= 4 && strlen(f[0]) == 32 && f[1][0]) {
+                    if (!streqi(f[0], fav_id) && !streqi(f[1], "My Favorites")) {
+                        Collection *c = collections_add_locked(&cap);
+                        if (!c) break;
+                        copy_str(c->id, sizeof(c->id), f[0]);
+                        copy_str(c->name, sizeof(c->name), f[1]);
+                        copy_str(c->overview, sizeof(c->overview), f[2]);
+                        copy_str(c->items, sizeof(c->items), f[3]);
+                        int cnt = 0;
+                        const char *q = c->items;
+                        while (q && *q) {
+                            const char *bar = strchr(q, '|');
+                            size_t ln = bar ? (size_t)(bar - q) : strlen(q);
+                            if (ln == 32) cnt++;
+                            if (!bar) break;
+                            q = bar + 1;
+                        }
+                        c->item_count = cnt;
+                    }
                 }
-                Collection *c = &g_collections[g_collection_count++];
-                memset(c, 0, sizeof(*c));
-                copy_str(c->id, sizeof(c->id), f[0]);
-                copy_str(c->name, sizeof(c->name), f[1]);
-                copy_str(c->overview, sizeof(c->overview), f[2]);
-                copy_str(c->items, sizeof(c->items), f[3]);
-                int cnt = 0;
-                const char *q = c->items;
-                while (q && *q) {
-                    const char *bar = strchr(q, '|');
-                    size_t ln = bar ? (size_t)(bar - q) : strlen(q);
-                    if (ln == 32) cnt++;
-                    if (!bar) break;
-                    q = bar + 1;
-                }
-                c->item_count = cnt;
             }
+            line = strtok_s(NULL, "\r\n", &save);
         }
-        line = strtok_s(NULL, "\r\n", &save);
+        free(txt);
     }
-    free(txt);
+    /* Live "My Favorites" collection: synthesized from the shared Jellyfin
+       user-state favorite flags so it stays current even while the UI is closed
+       and Streamyfin / Android TV toggles favorites directly. */
+    char fav_ids[4096];
+    fav_ids[0] = 0;
+    size_t fpos = 0;
+    int fcount = 0;
+    for (int s = 0; s < g_state_count && fcount < 80; s++) {
+        if (!g_states[s].favorite || strlen(g_states[s].item_id) != 32) continue;
+        int exists = 0;
+        for (int i = 0; i < g_item_count; i++) {
+            if (streqi(g_items[i].id, g_states[s].item_id)) { exists = 1; break; }
+        }
+        if (!exists) continue;
+        if (fpos + 34u >= sizeof(fav_ids)) break;
+        if (fcount) fav_ids[fpos++] = '|';
+        memcpy(fav_ids + fpos, g_states[s].item_id, 32u);
+        fpos += 32u;
+        fav_ids[fpos] = 0;
+        fcount++;
+    }
+    if (fcount > 0) {
+        Collection *c = collections_add_locked(&cap);
+        if (c) {
+            copy_str(c->id, sizeof(c->id), fav_id);
+            copy_str(c->name, sizeof(c->name), "My Favorites");
+            copy_str(c->overview, sizeof(c->overview), "Favorites from your Local Library");
+            copy_str(c->items, sizeof(c->items), fav_ids);
+            c->item_count = fcount;
+        }
+    }
 }
 
 static Collection *collection_find_locked(const char *id) {
@@ -3685,7 +3735,13 @@ static void collection_dto_json(SB *b, const Collection *c) {
     sb_kv_ll(b, "ChildCount", c->item_count, 1);
     sb_kv_ll(b, "RecursiveItemCount", c->item_count, 1);
     sb_add(b, ",\"ImageTags\":{\"Primary\":\"tl1\"},\"PrimaryImageTag\":\"tl1\",\"BackdropImageTags\":[]");
-    sb_add(b, ",\"UserData\":{\"PlaybackPositionTicks\":0,\"PlayCount\":0,\"IsPlayed\":false,\"Played\":false,\"IsFavorite\":false,\"Key\":");
+    int fav = 0;
+    for (int i = 0; i < g_state_count; i++) {
+        if (strcmp(g_states[i].item_id, c->id) == 0) { fav = g_states[i].favorite ? 1 : 0; break; }
+    }
+    sb_add(b, ",\"UserData\":{\"PlaybackPositionTicks\":0,\"PlayCount\":0,\"IsPlayed\":false,\"Played\":false,\"IsFavorite\":");
+    sb_add(b, fav ? "true" : "false");
+    sb_add(b, ",\"Key\":");
     json_escape(b, c->id);
     sb_add(b, ",\"ItemId\":");
     json_escape(b, c->id);
@@ -3808,8 +3864,15 @@ static void parse_item_query(const Req *r, ItemQuery *q) {
     if (req_query(r, "isFavorite", buf, sizeof(buf))) { q->has_is_favorite = 1; q->is_favorite = streqi(buf, "true"); }
 }
 
-static int type_allowed(const ItemQuery *q, int type) {
+static int type_token_matches(const char *tok, int type) {
     const char *name = type == 0 ? "Movie" : (type == 1 ? "Series" : (type == 2 ? "Season" : "Episode"));
+    if (streqi(tok, name)) return 1;
+    if (streqi(tok, "Video") && (type == 0 || type == 3)) return 1;
+    if (streqi(tok, "Folder") && (type == 1 || type == 2)) return 1;
+    return 0;
+}
+
+static int type_allowed(const ItemQuery *q, int type) {
     if (q->include_types[0]) {
         int found = 0;
         char copy[256];
@@ -3817,7 +3880,7 @@ static int type_allowed(const ItemQuery *q, int type) {
         char *save = NULL;
         for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
             while (*tok == ' ') tok++;
-            if (streqi(tok, name)) { found = 1; break; }
+            if (type_token_matches(tok, type)) { found = 1; break; }
         }
         if (!found) return 0;
     }
@@ -3827,7 +3890,7 @@ static int type_allowed(const ItemQuery *q, int type) {
         char *save = NULL;
         for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
             while (*tok == ' ') tok++;
-            if (streqi(tok, name)) return 0;
+            if (type_token_matches(tok, type)) return 0;
         }
     }
     return 1;
@@ -3895,6 +3958,48 @@ static int item_matches_parent(const Item *it, const ItemQuery *q) {
 
 static int item_query_has_type(const ItemQuery *q, const char *type_name);
 static int item_query_excludes_type(const ItemQuery *q, const char *type_name);
+static int item_passes_filters_locked(const Item *it, const ItemQuery *q);
+
+static int collection_passes_filters_locked(const Collection *c, const ItemQuery *q) {
+    if (!c) return 0;
+    int fav = state_favorite_locked(c->id);
+    if (q->has_is_favorite && (fav ? 1 : 0) != (q->is_favorite ? 1 : 0)) return 0;
+    if (q->filters[0]) {
+        char copy[512];
+        copy_str(copy, sizeof(copy), q->filters);
+        char *save = NULL;
+        for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+            while (*tok == ' ') tok++;
+            if ((streqi(tok, "IsFavorite") || streqi(tok, "IsFavoriteOrLikes")) && !fav) return 0;
+            if (streqi(tok, "IsPlayed") || streqi(tok, "IsUnplayed") || streqi(tok, "IsResumable")) return 0;
+            if (streqi(tok, "IsNotFolder")) return 0;
+        }
+    }
+    if (q->ids[0]) {
+        int idok = 0;
+        char copy[2048];
+        copy_str(copy, sizeof(copy), q->ids);
+        char *save = NULL;
+        for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+            while (*tok == ' ') tok++;
+            if (streqi(tok, c->id)) { idok = 1; break; }
+        }
+        if (!idok) return 0;
+    }
+    if (q->exclude_ids[0]) {
+        char copy[2048];
+        copy_str(copy, sizeof(copy), q->exclude_ids);
+        char *save = NULL;
+        for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
+            while (*tok == ' ') tok++;
+            if (streqi(tok, c->id)) return 0;
+        }
+    }
+    if (q->has_search && q->search[0]) {
+        if (!contains_i(c->name, q->search) && !contains_i(c->overview, q->search)) return 0;
+    }
+    return 1;
+}
 
 static void respond_items_by_ids(Req *r, const ItemQuery *q) {
     int person_allowed = 1;
@@ -3921,14 +4026,14 @@ static void respond_items_by_ids(Req *r, const ItemQuery *q) {
         Item it;
         int added = 0;
         if (copy_item_locked(tok, &it)) {
-            if (type_allowed(q, it.type)) {
+            if (type_allowed(q, it.type) && item_passes_filters_locked(&it, q)) {
                 if (emitted) sb_ch(&b, ',');
                 item_dto_json(&b, &it, 0);
                 added = 1;
             }
         } else if (boxset_allowed) {
             Collection *c = collection_find_locked(tok);
-            if (c) {
+            if (c && collection_passes_filters_locked(c, q)) {
                 if (emitted) sb_ch(&b, ',');
                 collection_dto_json(&b, c);
                 added = 1;
@@ -3967,6 +4072,13 @@ static void respond_items_by_ids(Req *r, const ItemQuery *q) {
     sb_free(&b);
 }
 
+static int item_query_type_token_matches(const char *tok, const char *type_name) {
+    if (streqi(tok, type_name)) return 1;
+    if (streqi(tok, "Video") && (streqi(type_name, "Movie") || streqi(type_name, "Episode"))) return 1;
+    if (streqi(tok, "Folder") && (streqi(type_name, "Series") || streqi(type_name, "Season"))) return 1;
+    return 0;
+}
+
 static int item_query_has_type(const ItemQuery *q, const char *type_name) {
     if (!q->include_types[0]) return 0;
     char copy[256];
@@ -3974,7 +4086,7 @@ static int item_query_has_type(const ItemQuery *q, const char *type_name) {
     char *save = NULL;
     for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
         while (*tok == ' ') tok++;
-        if (streqi(tok, type_name)) return 1;
+        if (item_query_type_token_matches(tok, type_name)) return 1;
     }
     return 0;
 }
@@ -3986,7 +4098,7 @@ static int item_query_excludes_type(const ItemQuery *q, const char *type_name) {
     char *save = NULL;
     for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
         while (*tok == ' ') tok++;
-        if (streqi(tok, type_name)) return 1;
+        if (item_query_type_token_matches(tok, type_name)) return 1;
     }
     return 0;
 }
@@ -4007,19 +4119,7 @@ static void respond_collections_query(Req *r, const ItemQuery *q) {
     EnterCriticalSection(&g_lock);
     for (int i = 0; i < g_collection_count && mcount < 256; i++) {
         Collection *c = &g_collections[i];
-        if (q->ids[0]) {
-            int idok = 0;
-            char copy[2048];
-            copy_str(copy, sizeof(copy), q->ids);
-            char *save = NULL;
-            for (char *tok = strtok_s(copy, ",", &save); tok; tok = strtok_s(NULL, ",", &save)) {
-                if (streqi(tok, c->id)) { idok = 1; break; }
-            }
-            if (!idok) continue;
-        }
-        if (q->has_search && q->search[0]) {
-            if (!contains_i(c->name, q->search) && !contains_i(c->overview, q->search)) continue;
-        }
+        if (!collection_passes_filters_locked(c, q)) continue;
         matched[mcount++] = i;
     }
     int total = mcount;
@@ -4062,8 +4162,27 @@ static void respond_collection_children(Req *r, const ItemQuery *q, const char *
         char *save = NULL;
         for (char *tok = strtok_s(copy, "|", &save); tok; tok = strtok_s(NULL, "|", &save)) {
             if (strlen(tok) != 32) continue;
+            if (q->ids[0]) {
+                int idok = 0;
+                char idcopy[2048];
+                copy_str(idcopy, sizeof(idcopy), q->ids);
+                char *isave = NULL;
+                for (char *itok = strtok_s(idcopy, ",", &isave); itok; itok = strtok_s(NULL, ",", &isave)) {
+                    while (*itok == ' ') itok++;
+                    if (streqi(itok, tok)) { idok = 1; break; }
+                }
+                if (!idok) continue;
+            }
             for (int i = 0; i < g_item_count; i++) {
                 if (streqi(g_items[i].id, tok)) {
+                    if (!type_allowed(q, g_items[i].type)) break;
+                    if (!item_passes_filters_locked(&g_items[i], q)) break;
+                    if (q->has_search && q->search[0]
+                        && !contains_i(g_items[i].name, q->search)
+                        && !contains_i(g_items[i].meta_title, q->search)
+                        && !contains_i(g_items[i].series_name, q->search)
+                        && !contains_i(g_items[i].overview, q->search)
+                        && !contains_i(g_items[i].meta_overview, q->search)) break;
                     int dup = 0;
                     for (int k = 0; k < n; k++) if (list[k] == &g_items[i]) { dup = 1; break; }
                     if (!dup) list[n++] = &g_items[i];
@@ -4147,6 +4266,7 @@ static int item_passes_filters_locked(const Item *it, const ItemQuery *q) {
             if (streqi(tok, "IsUnplayed") && played) return 0;
             if (streqi(tok, "IsPlayed") && !played) return 0;
             if (streqi(tok, "IsFavorite") && !fav) return 0;
+            if (streqi(tok, "IsFavoriteOrLikes") && !fav) return 0;
             if (streqi(tok, "IsResumable") && !(pos > 0 && !played)) return 0;
             if (streqi(tok, "IsFolder") && !(it->type == 1 || it->type == 2)) return 0;
             if (streqi(tok, "IsNotFolder") && (it->type == 1 || it->type == 2)) return 0;
@@ -7161,20 +7281,26 @@ static void handle_auth_login(Req *r) {
 static void handle_played_favorite(Req *r, const char *item_id, int favorite_op, int delete_op) {
     Item it;
     int exists;
+    int is_collection = 0;
     EnterCriticalSection(&g_lock);
     exists = copy_item_locked(item_id, &it);
+    if (!exists && favorite_op) {
+        is_collection = collection_find_locked(item_id) != NULL;
+        exists = is_collection;
+    }
     if (exists) {
         int is_new = 0;
         UserState *st = state_find_or_add(item_id, &is_new);
         if (st) {
             if (favorite_op) st->favorite = delete_op ? 0 : 1;
-            else {
+            else if (!is_collection) {
                 st->played = delete_op ? 0 : 1;
                 if (!delete_op) st->position_ticks = 0;
                 st->last_played = (int64_t)time(NULL);
                 if (!delete_op) history_append_item(&it, "played", NULL, 0, 0, 1);
             }
             save_states_locked();
+            if (favorite_op) load_collections_locked();
         }
     }
     LeaveCriticalSection(&g_lock);
@@ -7185,8 +7311,13 @@ static void handle_played_favorite(Req *r, const char *item_id, int favorite_op,
 static void handle_item_user_data_update(Req *r, const char *item_id) {
     Item it;
     int exists;
+    int is_collection = 0;
     EnterCriticalSection(&g_lock);
     exists = copy_item_locked(item_id, &it);
+    if (!exists) {
+        is_collection = collection_find_locked(item_id) != NULL;
+        exists = is_collection;
+    }
     if (exists) {
         int is_new = 0;
         UserState *st = state_find_or_add(item_id, &is_new);
@@ -7201,6 +7332,7 @@ static void handle_item_user_data_update(Req *r, const char *item_id) {
                 st->last_played = (int64_t)time(NULL);
             }
             save_states_locked();
+            if (is_collection) load_collections_locked();
         }
     }
     LeaveCriticalSection(&g_lock);
@@ -7598,6 +7730,7 @@ static void route_request(Req *r) {
     char segs[TSERVER_MAX_SEGS][256];
     int nseg = 0;
     split_path(r->path, segs, &nseg);
+    for (int si = 0; si < nseg; si++) normalize_uuids_in_place(segs[si]);
 
     /* WebSocket upgrade: /socket?ApiKey=...&deviceId=... */
     if (streqi(r->path, "/socket") || streqi(r->path, "/socket/")) {
@@ -8174,6 +8307,12 @@ static void process_control_file(void) {
                 else if (strcmp(op, "resume") == 0) send_session_command(sf[1], "Unpause", 0);
                 else if (strcmp(op, "seek") == 0) send_session_command(sf[1], "Seek", seek);
             }
+        } else if (strcmp(line, "reload_states") == 0) {
+            EnterCriticalSection(&g_lock);
+            load_states_locked();
+            load_collections_locked();
+            LeaveCriticalSection(&g_lock);
+            changed = 1;
         } else if (strncmp(line, "state", 5) == 0 && line[5] == '\t') {
             char *sf[6] = {0};
             int snf = split_tabs(line, sf, 6);
@@ -8187,6 +8326,7 @@ static void process_control_file(void) {
                     st->favorite = atoi(sf[4]);
                     st->last_played = snf > 5 ? (int64_t)strtoll(sf[5], NULL, 10) : (int64_t)time(NULL);
                     save_states_locked();
+                    load_collections_locked();
                 }
                 LeaveCriticalSection(&g_lock);
             }

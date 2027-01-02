@@ -36,6 +36,7 @@ pub struct LocalItem {
     pub progress_ticks: u64 = 0u64,
     pub played: bool = false,
     pub favorite: bool = false,
+    pub series_favorite: bool = false,
     pub last_played: u64 = 0u64,
     pub tmdb_id: str = "",
     pub people: str = "",
@@ -297,6 +298,12 @@ pub fn load_local_library() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } 
             }
             .None => (),
         }
+        if it.kind == "episode" && !it.series_id.is_empty() {
+            match local_find_state(states.clone(), it.series_id.clone()) {
+                .Some(si) => { it.series_favorite = states[si].fav }
+                .None => (),
+            }
+        }
         for sr in sub_rows {
             if sr.item_id != it.id { continue }
             it.subs.push(LocalSub { lang: sr.lang.clone(), codec: sr.codec.clone(), title: sr.title.clone(), path: sr.path.clone() })
@@ -348,22 +355,12 @@ pub fn local_organize_downloads(media_dir: str, library_dir: str) -> u64 needs {
     if n < 0 { 0u64 } else { n.to_u64() }
 }
 
-/// Writes progress to the shared Streamyfin state. When the server process is
-/// running it consumes a control-file command (so its in-memory cache updates);
-/// otherwise serve-state.tsv is edited directly for the next server start.
+/// Writes progress to the shared Streamyfin state. serve-state.tsv is updated
+/// immediately so Torlink reads fresh state and collections right away; when
+/// the server process is running it also consumes a control-file command so
+/// its in-memory cache adopts the same values instead of clobbering them.
 priv fn local_state_apply(item_id: str, pos_ticks: u64, played: bool, fav: bool, now: u64, server_running: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
     if item_id.is_empty() { return false }
-    if server_running {
-        let path = serve_control_path()
-        let prev = match local_read_text(path.clone()) { .Some(v) => v, .None => "".clone() }
-        let line = "state\t${item_id}\t${pos_ticks}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${now}\n".clone()
-        let ok = match (try std.sys.write_text(path, "${prev}${line}".clone())) {
-            .Ok(_) => true,
-            .Err(_) => false,
-        }
-        if ok { peer_request_sync() }
-        return ok
-    }
     match (try std.sys.Fs.make_dir_all(data_dir())) {
         .Ok(_) => (),
         .Err(_) => return false,
@@ -388,8 +385,61 @@ priv fn local_state_apply(item_id: str, pos_ticks: u64, played: bool, fav: bool,
         .Ok(_) => true,
         .Err(_) => false,
     }
-    if ok { peer_request_sync() }
-    ok
+    if !ok { return false }
+    if server_running {
+        let path = serve_control_path()
+        let prev = match local_read_text(path.clone()) { .Some(v) => v, .None => "".clone() }
+        let line = "state\t${item_id}\t${pos_ticks}\t${if played { "1" } else { "0" }}\t${if fav { "1" } else { "0" }}\t${now}\n".clone()
+        let _ = match (try std.sys.write_text(path, "${prev}${line}".clone())) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+    peer_request_sync()
+    true
+}
+
+/// Returns the modified stamp (ns) of serve-state.tsv, or 0 when missing.
+/// Used to detect favorites/state changed by the server from Streamyfin/Android TV.
+pub fn local_state_stamp() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.stat(local_state_tsv_path())) {
+        .Ok(st) => {
+            let ns = st.modified.ns
+            if ns > 0i64 { ns.to_u64() } else { 0u64 }
+        }
+        .Err(_) => 0u64,
+    }
+}
+
+/// Reads the favorite flag for an arbitrary 32-hex item/series/collection ID.
+pub fn local_state_is_favorite(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if id.is_empty() { return false }
+    let text = match local_read_text(local_state_tsv_path()) { .Some(v) => v, .None => return false }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() >= 4u64 && f[0u64] == id { return local_parse_bool(f[3u64].clone()) }
+    }
+    false
+}
+
+/// Updates only the favorite flag for a state row, preserving progress/played.
+priv fn local_state_set_favorite(item_id: str, fav: bool, now: u64, server_running: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if item_id.is_empty() { return false }
+    let pos = 0u64
+    let played = false
+    let last = now
+    let text = match local_read_text(local_state_tsv_path()) { .Some(v) => v, .None => "".clone() }
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() >= 4u64 && f[0u64] == item_id {
+            pos = parse_u64_loose(f[1u64].clone())
+            played = local_parse_bool(f[2u64].clone())
+            if f.len() > 4u64 { last = parse_u64_loose(f[4u64].clone()) }
+            break
+        }
+    }
+    if fav && last == 0u64 { last = now }
+    local_state_apply(item_id, pos, played, fav, last, server_running)
 }
 
 pub fn local_split_path(path: str) -> (str, str) {
@@ -766,6 +816,7 @@ fn local_chip_filter(items: Vec<LocalItem>, chip: u64) -> Vec<LocalItem> {
         let keep = if chip == 1u64 { !it.played && it.progress_ticks == 0u64 }
             else if chip == 2u64 { !it.played && it.progress_ticks > 0u64 }
             else if chip == 3u64 { it.played }
+            else if chip == 4u64 { it.favorite || it.series_favorite }
             else { true }
         if keep { out.push(it.clone()) }
     }
@@ -797,7 +848,7 @@ fn local_sort_random(items: Vec<LocalItem>, seed: u64) -> Vec<LocalItem> {
 pub fn local_apply_chip_with(items: Vec<LocalItem>, q: str, aliases: Vec<SearchAlias>, chip: u64, shuffle_seed: u64) -> Vec<LocalItem> {
     let base_items = local_filter_items_with(items, q, aliases)
     let filt = local_chip_filter(base_items, chip)
-    if chip == 4u64 { local_sort_random(filt, shuffle_seed) } else { filt }
+    if chip == 5u64 { local_sort_random(filt, shuffle_seed) } else { filt }
 }
 
 pub fn local_apply_chip(items: Vec<LocalItem>, q: str, chip: u64, shuffle_seed: u64) -> Vec<LocalItem> {
@@ -1230,6 +1281,17 @@ test "local search filters, aliases and folded names" {
         overview: "A desert planet".clone(),
     }
     assert local_filter_items([scifi.clone()], "scifi".clone()).len() == 1u64
+}
+
+test "local favorites chip includes favorites and series favorites" {
+    let movie = LocalItem { id: "m1".clone(), kind: "movie".clone(), title: "A".clone(), favorite: true }
+    let ep = LocalItem { id: "e1".clone(), kind: "episode".clone(), series_name: "Show".clone(), series_id: "s1".clone(), series_favorite: true }
+    let plain = LocalItem { id: "p1".clone(), kind: "movie".clone(), title: "B".clone() }
+    let favs = local_chip_filter([movie.clone(), ep.clone(), plain.clone()], 4u64)
+    assert favs.len() == 2u64
+    assert favs[0u64].id == "m1" && favs[1u64].id == "e1"
+    let all = local_apply_chip_with([movie, ep, plain], "".clone(), [], 4u64, 0u64)
+    assert all.len() == 2u64
 }
 
 test "local duplicate detection and series gaps" {

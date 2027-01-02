@@ -312,6 +312,7 @@ pub struct StreamData {
     pub source: str = "vidrift",
     pub watchlist: Vec<StreamMedia> = [],
     pub playlist: Vec<StreamMedia> = [],
+    pub favorites: Vec<StreamMedia> = [],
     pub history: Vec<StreamHistory> = [],
     pub watched: Vec<str> = [],
     pub recent_searches: Vec<str> = [],
@@ -736,6 +737,33 @@ pub fn stream_toggle_playlist(mut data: StreamData, media: StreamMedia) -> bool 
             let saved: Vec<StreamMedia> = [media.clone()]
             for old in data.playlist { saved.push(old.clone()) }
             data.playlist = saved
+            true
+        }
+    }
+}
+
+pub fn stream_in_favorites(data: StreamData, media_type: str, id: u64) -> Option<u64> {
+    for i in 0..data.favorites.len() {
+        let m = data.favorites[i].clone()
+        if m.id == id && m.media_type == media_type { return .Some(i) }
+    }
+    .None
+}
+
+pub fn stream_toggle_favorites(mut data: StreamData, media: StreamMedia) -> bool {
+    match stream_in_favorites(data.clone(), media.media_type.clone(), media.id) {
+        .Some(i) => {
+            let kept: Vec<StreamMedia> = []
+            for k in 0..data.favorites.len() {
+                if k != i { kept.push(data.favorites[k].clone()) }
+            }
+            data.favorites = kept
+            false
+        }
+        .None => {
+            let saved: Vec<StreamMedia> = [media.clone()]
+            for old in data.favorites { saved.push(old.clone()) }
+            data.favorites = saved
             true
         }
     }
@@ -2503,6 +2531,11 @@ test "stream library helpers toggle watchlist and history" {
     assert stream_in_playlist(data.clone(), "movie".clone(), 550u64) is .Some(_)
     assert !stream_toggle_playlist(mut data, movie.clone())
     assert stream_in_playlist(data.clone(), "movie".clone(), 550u64) is .None
+    assert stream_toggle_favorites(mut data, movie.clone())
+    assert stream_in_favorites(data.clone(), "movie".clone(), 550u64) is .Some(_)
+    assert stream_in_watchlist(data.clone(), "movie".clone(), 550u64) is .None
+    assert !stream_toggle_favorites(mut data, movie.clone())
+    assert stream_in_favorites(data.clone(), "movie".clone(), 550u64) is .None
     let key = stream_history_add(mut data, movie.clone(), 0u64, 0u64, "".clone(), 100u64)
     assert key == "movie_550" && data.history.len() == 1u64
     stream_history_add(mut data, movie.clone(), 0u64, 0u64, "".clone(), 200u64)
@@ -2688,6 +2721,7 @@ test "not interested movies match, dedupe, filter and roundtrip" {
     assert unresolved.not_interested_movies.len() == 0u64
     let old: StreamData = std.json.decode<StreamData>("{\"lang\":\"en-US\"}") ?? StreamData {}
     assert old.not_interested_movies.len() == 0u64
+    assert old.favorites.len() == 0u64
     let saved = StreamData {}
     assert stream_not_interested_add(mut saved, stream_not_interested_from_suggestion("The Northman".clone(), 2022u64, 42u64))
     let enc = std.json.encode<StreamData>(saved.clone())

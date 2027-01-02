@@ -2731,8 +2731,8 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                     if q.is_empty() || local_contains_ci("Stream workspace movies tv".clone(), q.clone()) {
                         palette_row(mut v, "pal_stream", "play.circle", "Stream workspace".clone(), "TMDB discover, Movies, TV and Anime".clone(), c_accent2(), Msg.SetWorkspace(1u64))
                     }
-                    if q.is_empty() || local_contains_ci("My Library history watchlist".clone(), q.clone()) {
-                        palette_row(mut v, "pal_mylib", "clock.arrow.circlepath", "My Library".clone(), "History, Watch Later and Playlist".clone(), ui.Color.srgb(52u8, 211u8, 153u8, 1.0), Msg.PickStreamView(STREAM_VIEW_LIBRARY))
+                    if q.is_empty() || local_contains_ci("My Library history favorites watchlist".clone(), q.clone()) {
+                        palette_row(mut v, "pal_mylib", "clock.arrow.circlepath", "My Library".clone(), "History, Favorites, Watch Later and Playlist".clone(), ui.Color.srgb(52u8, 211u8, 153u8, 1.0), Msg.PickStreamView(STREAM_VIEW_LIBRARY))
                     }
                     if q.is_empty() || local_contains_ci("Settings preferences".clone(), q.clone()) {
                         palette_row(mut v, "pal_settings", "gearshape", "Settings".clone(), "Server, streaming, organizer, FFmpeg and OpenSubtitles".clone(), c_muted(), Msg.PickNav(CAT_SETTINGS))

@@ -664,6 +664,30 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 }
             }
         }
+        AppEvent.NetflixTop10Loaded { ok, data, error } => {
+            s.netflix_loading = false
+            let on_view = s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_NETFLIX
+            if ok {
+                s.netflix_data = data.clone()
+                s.netflix_loaded = true
+                if data.error.is_empty() {
+                    s.netflix_error = "".clone()
+                    if on_view && !data.week.is_empty() {
+                        set_notice(mut s, "Netflix Top 10 updated - week ${data.week}", 1u64)
+                    }
+                } else {
+                    s.netflix_error = data.error.clone()
+                    if on_view {
+                        set_notice(mut s, "Netflix Top 10: ${truncate(data.error.clone(), 70u64)}", 2u64)
+                    }
+                }
+            } else {
+                s.netflix_error = if error.is_empty() { "Could not load Netflix Top 10".clone() } else { error.clone() }
+                if on_view {
+                    set_notice(mut s, "Netflix Top 10 failed: ${truncate(s.netflix_error.clone(), 64u64)}", 3u64)
+                }
+            }
+        }
         AppEvent.StreamAiResolved { ok, items, error } => {
         s.ai_media_busy = false
         if ok {
@@ -986,6 +1010,13 @@ fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) 
         let hits = local_filter_items_with(s.local_items.clone(), s.stream_submitted.clone(), s.search_aliases.clone())
         need_local_list_posters(mut s, thumb_sink, hits, 24u64)
     }
+    if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_NETFLIX {
+        for it in netflix_all_items(s.netflix_data.clone()) {
+            if it.tmdb_matched && it.tmdb.id > 0u64 {
+                need_stream_poster(mut s, thumb_sink, it.tmdb.poster_path.clone())
+            }
+        }
+    }
     if s.workspace != 1u64 || s.screen != CAT_STREAM || s.stream_data.api_key.is_empty() { return }
     if s.stream_view == STREAM_VIEW_HOME {
         let vis_movies = stream_filter_not_interested(s.stream_data.clone(), s.stream_trending_movies.clone())
@@ -1042,6 +1073,22 @@ fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std
             .Ok(ev) => apply_event(mut s, ev),
             .Err(_) => break,
         }
+    }
+}
+
+fn begin_netflix_top10(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, force: bool) {
+    if s.netflix_loading { return }
+    s.netflix_loading = true
+    s.netflix_refresh_tick = s.ticks
+    if force || !s.netflix_loaded { s.netflix_error = "".clone() }
+    let sent = stream_sink.try_send(StreamReq.LoadNetflix {
+        key: s.stream_data.api_key.clone(),
+        lang: s.stream_data.lang.clone(),
+        force,
+    })
+    if sent is .Err(_) {
+        s.netflix_loading = false
+        s.netflix_error = "stream worker unavailable".clone()
     }
 }
 
@@ -2301,6 +2348,16 @@ fn handle_msg(
                 s.stream_home_pending = false
                 begin_stream_home(mut s, stream_sink)
             }
+            // Keep the weekly Netflix Top 10 cache fresh in the background and
+            // preload it once so opening the Top 10 view is instant.
+            if s.workspace == 1u64 && s.screen == CAT_STREAM && !s.netflix_loading
+                && (s.netflix_refresh_tick == 0u64 || s.ticks - s.netflix_refresh_tick >= 18000u64) {
+                if !s.netflix_loaded || netflix_cache_stale(s.netflix_data.clone(), s.now_secs) {
+                    begin_netflix_top10(mut s, stream_sink, false)
+                } else {
+                    s.netflix_refresh_tick = s.ticks
+                }
+            }
             schedule_stream_images(mut s, thumb_sink)
             if s.ticks % 10u64 == 0u64 {
                 maybe_request_ai_media(mut s, stream_sink)
@@ -2786,6 +2843,10 @@ fn handle_msg(
                 s.stream_view = STREAM_VIEW_LOCAL
                 reset_stream_images(mut s)
                 local_rescan(mut s, true, false)
+            } else if view == STREAM_VIEW_NETFLIX {
+                s.stream_view = STREAM_VIEW_NETFLIX
+                reset_stream_images(mut s)
+                begin_netflix_top10(mut s, stream_sink, false)
             } else if s.stream_data.api_key.is_empty() {
                 s.stream_view = STREAM_VIEW_HOME
             } else if view == STREAM_VIEW_HOME {
@@ -2824,6 +2885,19 @@ fn handle_msg(
                 set_notice(mut s, "Refreshing TMDB discover feed...", 2u64)
             }
         }
+        Msg.StreamRefreshNetflix => {
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            s.workspace = 1u64
+            s.screen = CAT_STREAM
+            s.stream_view = STREAM_VIEW_NETFLIX
+            if s.netflix_loading {
+                set_notice(mut s, "Netflix Top 10 refresh already in progress...", 0u64)
+            } else {
+                begin_netflix_top10(mut s, stream_sink, true)
+                set_notice(mut s, "Refreshing Netflix Top 10...", 2u64)
+            }
+        }
         Msg.StreamRetryBrowse => {
             let kind = if s.stream_browse_kind != 0u64 { s.stream_browse_kind } else { s.stream_view }
             begin_stream_browse(mut s, stream_sink, kind)
@@ -2849,6 +2923,24 @@ fn handle_msg(
             s.stream_selected = media
             reset_stream_images(mut s)
             begin_stream_details(mut s, stream_sink)
+        }
+        Msg.StreamOpenNetflixItem(item) => {
+            if item.tmdb_matched && item.tmdb.id > 0u64 {
+                stop_stream_player(mut s)
+                s.stream_ctx_open = false
+                s.ai_sug_ctx_open = false
+                s.workspace = 1u64
+                s.screen = CAT_STREAM
+                if s.stream_view != STREAM_VIEW_DETAILS { s.stream_return_view = s.stream_view }
+                s.stream_view = STREAM_VIEW_DETAILS
+                s.stream_selected = item.tmdb.clone()
+                reset_stream_images(mut s)
+                begin_stream_details(mut s, stream_sink)
+            } else if !s.stream_data.api_key.is_empty() {
+                begin_stream_search(mut s, stream_sink, item.title.clone())
+            } else {
+                set_notice(mut s, "Add a free TMDB API key in Settings for details and artwork.", 2u64)
+            }
         }
         Msg.StreamBack => {
             stop_stream_player(mut s)

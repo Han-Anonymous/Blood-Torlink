@@ -11,6 +11,7 @@ pub const STREAM_VIEW_LIBRARY: u64 = 5u64
 pub const STREAM_VIEW_DETAILS: u64 = 6u64
 pub const STREAM_VIEW_PLAYER: u64 = 7u64
 pub const STREAM_VIEW_LOCAL: u64 = 8u64
+pub const STREAM_VIEW_NETFLIX: u64 = 9u64
 pub const STREAM_HERO_MAX: u64 = 8u64
 
 /// Number of trending movies rotated by the Discover hero carousel.
@@ -1571,10 +1572,73 @@ pub fn resolve_ai_media(key: str, lang: str, suggestions: Vec<AiSuggestion>, met
     items
 }
 
+@derive(std.Json)
+struct NetflixTmdbCache {
+    found: bool = false,
+    media: StreamMedia = StreamMedia {},
+}
+
+/// Resolves one Netflix Top 10 title against TMDB using an exact normalized
+/// title match. Results (including negative matches) are cached separately
+/// from the weekly Netflix dataset so weekly refreshes only query new titles.
+pub fn netflix_tmdb_lookup(title: str, kind: str, key: str, meta_dir: str) -> Result<Option<StreamMedia>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let norm = search_norm_text(title.clone())
+    if norm.is_empty() || key.trim().is_empty() { return .Ok(Option.None) }
+    let cache_key = "${kind}|${norm}".clone()
+    let now = cache_clock_now()
+    let (body, expiry) = meta_cache_read(meta_dir.clone(), "netflix-tmdb", cache_key.clone())
+    if !body.is_empty() && expiry > now {
+        match (try std.json.decode<NetflixTmdbCache>(body)) {
+            .Ok(c) => {
+                if c.found && c.media.id > 0u64 { return .Ok(Option.Some(c.media)) }
+                return .Ok(Option.None)
+            },
+            .Err(_) => (),
+        }
+    }
+    let path = if kind == "tv" {
+        "/search/tv?query=${url_encode(title)}&include_adult=false&page=1".clone()
+    } else {
+        "/search/movie?query=${url_encode(title)}&include_adult=false&page=1".clone()
+    }
+    let page = match tmdb_get<TmdbPage>(path, key, "en-US".clone(), meta_dir.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let best = StreamMedia {}
+    let found = false
+    let best_score = 0u64
+    let best_pop = 0.0f64
+    for it in page.results {
+        let m = it.clone()
+        if m.id == 0u64 { continue }
+        let got = search_norm_text(media_title(m.clone()))
+        if got != norm { continue }
+        m.media_type = kind.clone()
+        let vc = if m.vote_count > 5000u64 { 5000u64 } else { m.vote_count }
+        let sc = 1000u64 + vc
+        if !found || sc > best_score || (sc == best_score && m.popularity > best_pop) {
+            best = m.clone()
+            best_score = sc
+            best_pop = m.popularity
+            found = true
+        }
+    }
+    if found {
+        let cached = NetflixTmdbCache { found: true, media: best.clone() }
+        meta_cache_write(meta_dir, "netflix-tmdb", cache_key, std.json.encode<NetflixTmdbCache>(cached), now + 2_592_000u64)
+        return .Ok(Option.Some(best))
+    }
+    let missing = NetflixTmdbCache { found: false, media: StreamMedia {} }
+    meta_cache_write(meta_dir, "netflix-tmdb", cache_key, std.json.encode<NetflixTmdbCache>(missing), now + 21_600u64)
+    .Ok(Option.None)
+}
+
 pub enum StreamReq {
     ValidateKey { key: str, context: u64 },
     LoadHome { key: str, lang: str, history: Vec<StreamHistory> },
     LoadBrowse { key: str, lang: str, kind: u64 },
+    LoadNetflix { key: str, lang: str, force: bool },
     Search { key: str, lang: str, query: str },
     LoadDetails { key: str, lang: str, media: StreamMedia },
     LoadSeason { key: str, lang: str, tv_id: u64, season: u64 },
@@ -1623,6 +1687,12 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
                 match fetch_stream_browse(key.clone(), lang.clone(), kind, meta_dir.clone()) {
                     .Ok(items) => { let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: true, kind, items, error: "".clone() }) }
                     .Err(error) => { let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: false, kind, items: [], error }) }
+                }
+            }
+            StreamReq.LoadNetflix { key, lang, force } => {
+                match fetch_netflix_top10(key.clone(), lang.clone(), force, meta_dir.clone(), data_dir_path.clone()) {
+                    .Ok(data) => { let _ = evts.send(AppEvent.NetflixTop10Loaded { ok: true, data, error: "".clone() }) }
+                    .Err(error) => { let _ = evts.send(AppEvent.NetflixTop10Loaded { ok: false, data: NetflixTop10Data {}, error }) }
                 }
             }
             StreamReq.Search { key, lang, query } => {

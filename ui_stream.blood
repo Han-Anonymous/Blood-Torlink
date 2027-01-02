@@ -1876,6 +1876,255 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+// ---------------- Netflix Top 10 ----------------
+
+fn netflix_tone() -> ui.Color {
+    ui.Color.srgb(229u8, 9u8, 20u8, 1.0)
+}
+
+fn netflix_updated_text(fetched_at: u64, now: u64) -> str {
+    if fetched_at == 0u64 { return "".clone() }
+    let age = if now > fetched_at { now - fetched_at } else { 0u64 }
+    if age < 60u64 { return "just now".clone() }
+    if age < 3600u64 { return "${age / 60u64}m ago".clone() }
+    if age < 86400u64 { return "${age / 3600u64}h ago".clone() }
+    "${age / 86400u64}d ago".clone()
+}
+
+fn netflix_item_subtitle(item: NetflixTopItem, is_tv: bool) -> str {
+    if !item.season_title.is_empty() { return item.season_title.clone() }
+    if item.tmdb_matched {
+        let yr = media_year(item.tmdb.clone())
+        if !yr.is_empty() {
+            if is_tv { return "TV Series - ${yr}".clone() }
+            return "Movie - ${yr}".clone()
+        }
+    }
+    if is_tv { "TV Series".clone() } else { "Movie".clone() }
+}
+
+fn netflix_item_metric(item: NetflixTopItem, is_tv: bool) -> str {
+    if item.views > 0u64 {
+        let v = netflix_format_count(item.views)
+        if item.hours_viewed > 0u64 {
+            let h = netflix_format_count(item.hours_viewed)
+            return "${v} views - ${h} hrs".clone()
+        }
+        return "${v} views".clone()
+    }
+    if item.hours_viewed > 0u64 {
+        return "${netflix_format_count(item.hours_viewed)} hrs watched".clone()
+    }
+    if item.weeks_in_top10 > 0u64 {
+        if item.weeks_in_top10 == 1u64 { return "1 week in Top 10".clone() }
+        return "${item.weeks_in_top10} weeks in Top 10".clone()
+    }
+    if is_tv { "Malaysia TV chart".clone() } else { "Malaysia film chart".clone() }
+}
+
+fn netflix_chart_card(s: AppState, item: NetflixTopItem, is_tv: bool, width: f32, tone: ui.Color, key: str, mut v: ui.View<Msg>) {
+    let pw = width - 12.0
+    let ph = pw * 1.5
+    let card_h = ph + 68.0
+    let card_id = v.scope_id().child(key)
+    let hovered = v.hover_within(card_id)
+    let content_bg = if hovered { ui.Color.over_srgb(c_card(), tone, 0.11) } else { c_card() }
+    let content_st = v.style(ui.Style {
+        bg: .Some(content_bg),
+        hover_bg: .Some(content_bg),
+        border_w: 1.0,
+        border: .Some(if hovered { tone.scale_alpha(0.85) } else { c_border() }),
+        radius: 12.0,
+        pad: ui.Insets.xy(6.0, 6.0),
+        shadow_blur: if hovered { 16.0 } else { 0.0 },
+        shadow_dy: if hovered { 5.0 } else { 0.0 },
+        shadow_alpha: if hovered { 0.30 } else { 0.0 },
+        scale: if hovered { 1.03 } else { 1.0 },
+        anchor_x: 0.5,
+        anchor_y: 0.5,
+        fade_enter: true,
+        enter_dy: 4.0,
+        animate: true,
+    })
+    let title = item.title.clone()
+    let sub = netflix_item_subtitle(item.clone(), is_tv)
+    let metric = netflix_item_metric(item.clone(), is_tv)
+    let poster_path = if item.tmdb_matched { item.tmdb.poster_path.clone() } else { "".clone() }
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: card_h }, gap: 4.0, style: content_st }) { mut v =>
+        v.on_click(Msg.StreamOpenNetflixItem(item.clone()))
+        v.describe_click_label("Open ${truncate(title.clone(), 32u64)}")
+        v.stack("${key}_poster_wrap", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph } }) { mut v =>
+            stream_poster_box(s, poster_path.clone(), pw, ph, 8.0, "${key}_img", mut v)
+            v.col("${key}_badges", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
+                v.row("${key}_top", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    poster_badge(mut v, "rank", "", "#${item.rank}", tone)
+                    v.space()
+                    if item.tmdb_matched && item.tmdb.id > 0u64 {
+                        poster_badge(mut v, "type", if is_tv { "display" } else { "video.fill" }, media_type_label(item.tmdb.clone()), tone)
+                    }
+                }
+                v.space()
+                v.row("${key}_bot", ui.Box { h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                    if item.weeks_in_top10 > 0u64 {
+                        let wk = if item.weeks_in_top10 == 1u64 { "1 wk".clone() } else { "${item.weeks_in_top10} wks".clone() }
+                        poster_badge(mut v, "weeks", "clock", wk, c_warn())
+                    }
+                    v.space()
+                    if item.tmdb_matched && item.tmdb.vote_average > 0.0 {
+                        poster_badge(mut v, "score", "star.fill", format_score(item.tmdb.vote_average), tone)
+                    }
+                }
+            }
+        }
+        v.text("${key}_title", truncate(title, 28u64), ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text()))
+        v.text("${key}_sub", truncate(sub, 30u64), ts(mut v, 9.8, ui.FACE_REGULAR, c_faint()))
+        v.text("${key}_metric", truncate(metric, 28u64), ts(mut v, 10.0, ui.FACE_MEDIUM, ui.Color.mix_srgb(tone, c_text(), 0.35)))
+    }
+}
+
+fn netflix_chart_grid(s: AppState, items: Vec<NetflixTopItem>, prefix: str, is_tv: bool, tone: ui.Color, mut v: ui.View<Msg>) {
+    let n = items.len()
+    if n == 0u64 { return }
+    let vp_w = v.vp().w
+    let usable = vp_w - 194.0 - 64.0
+    let min_w = 124.0
+    let gap = 10.0
+    let fit_f = (usable + gap) / (min_w + gap)
+    let fit = if fit_f < 2.0 { 2u64 } else if fit_f > 5.0 { 5u64 } else { fit_f.to_u64() }
+    let cols = if n < fit { n } else { fit }
+    let spread = (usable - (cols - 1u64).to_f32() * gap) / cols.to_f32()
+    let card_w = if spread < 112.0 { 112.0 } else if spread > 172.0 { 172.0 } else { spread }
+    let rows = (n + cols - 1u64) / cols
+    for r in 0..rows {
+        v.row("${prefix}_r${r}", ui.Box { h: .Hug, gap: gap }) { mut v =>
+            for c in 0..cols {
+                let idx = r * cols + c
+                if idx >= n { break }
+                let item = items[idx].clone()
+                netflix_chart_card(s, item, is_tv, card_w, tone, "${prefix}_${idx}", mut v)
+            }
+        }
+    }
+}
+
+fn netflix_chart_section(s: AppState, key: str, title: str, sub: str, symbol: str, items: Vec<NetflixTopItem>, is_tv: bool, tone: ui.Color, mut v: ui.View<Msg>) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 14.0,
+        pad: ui.Insets.xy(10.0, 10.0),
+        fade_enter: true,
+        enter_dy: 4.0,
+        animate: true,
+    })
+    v.col("${key}_section", ui.Box { h: .Hug, gap: 9.0, style: panel_st }) { mut v =>
+        v.row("${key}_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_tile(mut v, "${key}_ic", symbol, tone.scale_alpha(0.14), ui.Color.mix_srgb(tone, c_text(), 0.28), 32.0, 9.0)
+            v.col("${key}_titles", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("${key}_t", title, ts(mut v, 15.0, ui.FACE_SEMIBOLD, c_text()))
+                if !sub.is_empty() {
+                    v.text("${key}_s", truncate(sub, 102u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                }
+            }
+            v.space()
+            icon_pill(mut v, "${key}_count", "chart.bar.fill", "${items.len()} titles", tone, 9.5)
+        }
+        if items.is_empty() {
+            v.text("${key}_empty", "This chart is unavailable right now. Press Refresh to try again.", ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
+        } else {
+            netflix_chart_grid(s, items, key, is_tv, tone, mut v)
+        }
+    }
+}
+
+fn draw_stream_netflix(s: AppState, mut v: ui.View<Msg>) {
+    let screen_st = screen_style(mut v)
+    let tone = netflix_tone()
+    let d = s.netflix_data.clone()
+    let has_data = d.movies_worldwide.len() > 0u64 || d.tv_worldwide.len() > 0u64
+        || d.movies_malaysia.len() > 0u64 || d.tv_malaysia.len() > 0u64
+    let updated = netflix_updated_text(d.fetched_at, s.now_secs)
+    let sub = if s.netflix_loading && !s.netflix_loaded {
+        "Fetching official Netflix Tudum weekly charts...".clone()
+    } else if has_data {
+        let up = if updated.is_empty() { "".clone() } else { "  -  updated ${updated}" }
+        let ww = if d.week.is_empty() { "latest".clone() } else { d.week.clone() }
+        let my = if d.malaysia_week.is_empty() { "latest".clone() } else { d.malaysia_week.clone() }
+        "Official Netflix weekly charts  -  Worldwide ${ww}  -  Malaysia ${my}${up}".clone()
+    } else {
+        "Official Netflix weekly charts  -  movies and TV, worldwide and Malaysia".clone()
+    }
+    v.col("stream_netflix", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
+        v.row("nf_head", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
+            icon_tile(mut v, "nf_ic", "chart.bar.fill", tone.scale_alpha(0.14), ui.Color.mix_srgb(tone, c_text(), 0.32), 38.0, 10.0)
+            v.col("nf_titles", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("nf_t", "Netflix Top 10", ts(mut v, 20.0, ui.FACE_SEMIBOLD, c_text()))
+                v.text("nf_s", truncate(sub, 118u64), ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
+            }
+            v.space()
+            if s.netflix_loading {
+                ui.kit.spinner(mut v, "nf_spin", 18.0, tone)
+            }
+            if s.stream_data.api_key.is_empty() {
+                action_button(mut v, "nf_key", "link", "TMDB key", .Hug, 34.0, 1u64, .PickNav(CAT_SETTINGS))
+            }
+            action_button(mut v, "nf_refresh", "arrow.clockwise", "Refresh", .Hug, 34.0, 1u64, .StreamRefreshNetflix)
+        }
+        if s.netflix_loading && !s.netflix_loaded && !has_data {
+            v.col("nf_loading", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+                ui.kit.spinner(mut v, "nf_load_spin", 28.0, tone)
+                v.text("nf_load_txt", "Loading Netflix Top 10 charts...", ts(mut v, 13.0, ui.FACE_MEDIUM, c_muted()))
+                v.text("nf_load_sub", "Official Tudum TSV datasets for worldwide and Malaysia, cached locally for offline use.", ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
+            }
+        } else if !has_data {
+            let msg = if !s.netflix_error.is_empty() { s.netflix_error.clone() } else if !d.error.is_empty() { d.error.clone() } else { "Could not load Netflix Top 10".clone() }
+            v.col("nf_error", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(40.0, 20.0) }) { mut v =>
+                icon_tile(mut v, "nf_err_ic", "exclamationmark.triangle.fill", c_warn().scale_alpha(0.13), c_warn(), 48.0, 13.0)
+                v.text("nf_err_t", "Netflix Top 10 is unavailable", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
+                v.text("nf_err_m", truncate(msg, 120u64), ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
+                action_button(mut v, "nf_retry", "arrow.clockwise", "Retry", .Hug, 36.0, 0u64, .StreamRefreshNetflix)
+            }
+        } else {
+            v.scroll("nf_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                if !s.netflix_error.is_empty() {
+                    let banner = v.style(ui.Style {
+                        bg: .Some(c_warn().scale_alpha(0.10)),
+                        border_w: 1.0,
+                        border: .Some(c_warn().scale_alpha(0.35)),
+                        radius: 10.0,
+                        pad: ui.Insets.xy(10.0, 7.0),
+                    })
+                    v.row("nf_warn", ui.Box { h: .Hug, align: .Center, gap: 8.0, style: banner }) { mut v =>
+                        v.system_symbol("nf_warn_ic", "exclamationmark.triangle.fill", 15.0, 12.0, 1u8, ui.IconTint.Color { color: c_warn() })
+                        v.text("nf_warn_t", truncate(s.netflix_error.clone(), 130u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_warn()))
+                        v.space()
+                        action_button(mut v, "nf_warn_refresh", "arrow.clockwise", "Retry", .Hug, 28.0, 1u64, .StreamRefreshNetflix)
+                    }
+                }
+                let movies_tone = netflix_tone()
+                let tv_tone = ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+                let ww_week = if d.week.is_empty() { "latest".clone() } else { d.week.clone() }
+                let my_week = if d.malaysia_week.is_empty() { "latest".clone() } else { d.malaysia_week.clone() }
+                netflix_chart_section(s, "nf_ww_movies", "Movies - Worldwide", "Global films merged from English and Non-English charts by weekly views  -  week ${ww_week}", "video.fill", d.movies_worldwide.clone(), false, movies_tone, mut v)
+                netflix_chart_section(s, "nf_ww_tv", "TV Series - Worldwide", "Global series merged from English and Non-English charts by weekly views  -  week ${ww_week}", "display", d.tv_worldwide.clone(), true, tv_tone, mut v)
+                netflix_chart_section(s, "nf_my_movies", "Movies - Malaysia", "Malaysia country chart  -  week ${my_week}", "video.fill", d.movies_malaysia.clone(), false, movies_tone, mut v)
+                netflix_chart_section(s, "nf_my_tv", "TV Series - Malaysia", "Malaysia country chart  -  week ${my_week}", "display", d.tv_malaysia.clone(), true, tv_tone, mut v)
+                let note = "Source: official Netflix Tudum Top 10 TSV (all-weeks-global.tsv and all-weeks-countries.tsv; the countries file is mirrored on GitHub for faster downloads). Zero API cost. Charts auto-refresh every 12 hours and fall back to the local cache offline. Posters and metadata are enriched from TMDB when a free API key is set.".clone()
+                v.text("nf_note", note, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                if s.stream_data.api_key.is_empty() {
+                    v.row("nf_nokey", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        v.system_symbol("nf_nokey_ic", "info.circle", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_muted() })
+                        v.text("nf_nokey_t", "Add a free TMDB API key to show posters, ratings and open title details. The charts themselves work without a key.", ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+                        action_button(mut v, "nf_nokey_btn", "link", "Open settings", .Hug, 28.0, 1u64, .PickNav(CAT_SETTINGS))
+                    }
+                }
+                v.spacer("nf_bottom", .Fill, .Fixed { pt: 10.0 })
+            }
+        }
+    }
+}
+
 // ---------------- main dispatch ----------------
 
 pub fn draw_stream_app(s: AppState, mut v: ui.View<Msg>) {
@@ -1885,6 +2134,10 @@ pub fn draw_stream_app(s: AppState, mut v: ui.View<Msg>) {
     }
     if s.stream_view == STREAM_VIEW_PLAYER {
         draw_stream_player(s, mut v)
+        return
+    }
+    if s.stream_view == STREAM_VIEW_NETFLIX {
+        draw_stream_netflix(s, mut v)
         return
     }
     if s.stream_data.api_key.is_empty() {

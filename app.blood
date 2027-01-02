@@ -60,6 +60,7 @@ pub enum Msg {
     StreamSearchSubmit,
     StreamSearchRecent(str),
     StreamOpenDetails(StreamMedia),
+    StreamOpenNetflixItem(NetflixTopItem),
     StreamBack,
     StreamPickSeason(u64),
     StreamPickSource(str),
@@ -71,6 +72,7 @@ pub enum Msg {
     StreamFindTorrents,
     StreamDownloadMovie,
     StreamRefreshHome,
+    StreamRefreshNetflix,
     StreamRetryBrowse,
     StreamRetryDetails,
     StreamSetupKeyChanged(str),
@@ -335,6 +337,12 @@ pub struct AppState {
     pub stream_trending_tv: Vec<StreamMedia> = [],
     pub stream_top_rated: Vec<StreamMedia> = [],
     pub stream_recommended: Vec<StreamMedia> = [],
+    // Netflix Top 10 weekly charts (official Tudum TSV datasets, cached locally).
+    pub netflix_data: NetflixTop10Data = NetflixTop10Data {},
+    pub netflix_loading: bool = false,
+    pub netflix_loaded: bool = false,
+    pub netflix_error: str = "",
+    pub netflix_refresh_tick: u64 = 0u64,
     pub stream_hero_idx: u64 = 0u64,
     pub stream_hero_next_tick: u64 = 0u64,
     pub stream_ctx_open: bool = false,
@@ -649,6 +657,8 @@ pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs, SecretSys } {
     }
     let sdata = load_stream_data()
     let has_stream_key = !sdata.api_key.is_empty()
+    let netflix_cached = netflix_cache_load(data_dir())
+    let has_netflix = netflix_cached.movies_worldwide.len() > 0u64 || netflix_cached.movies_malaysia.len() > 0u64
     // Stream is the default workspace on every launch; Torrents loads lazily when opened.
     let state = AppState {
         workspace: 1u64,
@@ -668,6 +678,8 @@ pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs, SecretSys } {
         stream_home_pending: has_stream_key,
         stream_settings_key: sdata.api_key.clone(),
         stream_data: sdata,
+        netflix_data: netflix_cached,
+        netflix_loaded: has_netflix,
         ai_chat: ai_load_chat(),
     }
     state

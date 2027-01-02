@@ -242,6 +242,7 @@ fn stream_view_color(view: u64) -> ui.Color {
         STREAM_VIEW_SEARCH => ui.Color.srgb(34u8, 211u8, 238u8, 1.0),
         STREAM_VIEW_DETAILS => ui.Color.srgb(196u8, 181u8, 253u8, 1.0),
         STREAM_VIEW_PLAYER => ui.Color.srgb(74u8, 222u8, 128u8, 1.0),
+        STREAM_VIEW_NETFLIX => ui.Color.srgb(229u8, 9u8, 20u8, 1.0),
         _ => c_accent(),
     }
 }
@@ -631,6 +632,7 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
             v.text("browse_lbl", "STREAM", section_st)
             let in_stream = s.screen == CAT_STREAM
             stream_nav_item(mut v, "nav_discover", "Discover", "sparkles", STREAM_VIEW_HOME, in_stream && s.stream_view == STREAM_VIEW_HOME, 0u64)
+            stream_nav_item(mut v, "nav_netflix", "Netflix Top 10", "chart.bar.fill", STREAM_VIEW_NETFLIX, in_stream && s.stream_view == STREAM_VIEW_NETFLIX, 0u64)
             stream_nav_item(mut v, "nav_str_movies", "Movies", "video.fill", STREAM_VIEW_MOVIES, in_stream && s.stream_view == STREAM_VIEW_MOVIES, 0u64)
             stream_nav_item(mut v, "nav_str_tv", "TV shows", "display", STREAM_VIEW_TV, in_stream && s.stream_view == STREAM_VIEW_TV, 0u64)
             stream_nav_item(mut v, "nav_str_anime", "Anime", "star.fill", STREAM_VIEW_ANIME, in_stream && s.stream_view == STREAM_VIEW_ANIME, 0u64)
@@ -2679,6 +2681,9 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                     if q.is_empty() || local_contains_ci("Discover".clone(), q.clone()) {
                         palette_row(mut v, "pal_home", "sparkles", "Discover".clone(), "TMDB trending movies and shows".clone(), ui.Color.srgb(251u8, 191u8, 36u8, 1.0), Msg.PickStreamView(STREAM_VIEW_HOME))
                     }
+                    if q.is_empty() || local_contains_ci("Netflix Top 10".clone(), q.clone()) {
+                        palette_row(mut v, "pal_netflix", "chart.bar.fill", "Netflix Top 10".clone(), "Weekly movies and TV charts - worldwide and Malaysia".clone(), ui.Color.srgb(229u8, 9u8, 20u8, 1.0), Msg.PickStreamView(STREAM_VIEW_NETFLIX))
+                    }
                     if q.is_empty() || local_contains_ci("Local Library".clone(), q.clone()) {
                         palette_row(mut v, "pal_local", "folder", "Local Library".clone(), "Movies, episodes and theater playback".clone(), c_good(), Msg.PickStreamView(STREAM_VIEW_LOCAL))
                     }
@@ -2704,7 +2709,7 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                         palette_row(mut v, "pal_settings", "gearshape", "Settings".clone(), "Server, streaming, organizer, FFmpeg and OpenSubtitles".clone(), c_muted(), Msg.PickNav(CAT_SETTINGS))
                     }
                     if local_hits.len() == 0u64 && !natural_shown && !q.is_empty()
-                        && !local_contains_ci("Discover Local Library Rescan Downloads Seeding Torrents Stream My Library Settings".clone(), q.clone()) {
+                        && !local_contains_ci("Discover Netflix Top 10 Local Library Rescan Downloads Seeding Torrents Stream My Library Settings".clone(), q.clone()) {
                         v.text("pal_none", "No matching actions or local titles. Try \"play next episode\", \"find a comedy under 2 hours\", \"library gaps\" or \"ai <question>\".".clone(), ts(mut v, 12.0, ui.FACE_REGULAR, c_faint()))
                     }
                     v.spacer("pal_bottom", .Fill, .Fixed { pt: 4.0 })

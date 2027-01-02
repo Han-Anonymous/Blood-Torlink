@@ -1,0 +1,773 @@
+/// Netflix Top 10 weekly charts from the official Tudum TSV datasets
+/// (all-weeks-global.tsv + all-weeks-countries.tsv) with a zero-cost
+/// GitHub mirror fallback for the 34 MB countries file.
+namespace torlink
+
+pub const NETFLIX_CACHE_TTL: u64 = 43200u64
+pub const NETFLIX_PARTIAL_TTL: u64 = 1800u64
+
+@derive(std.Json)
+pub struct NetflixTopItem {
+    pub rank: u64 = 0u64,
+    pub title: str = "",
+    pub season_title: str = "",
+    pub source_category: str = "",
+    pub source_rank: u64 = 0u64,
+    pub views: u64 = 0u64,
+    pub hours_viewed: u64 = 0u64,
+    pub weeks_in_top10: u64 = 0u64,
+    pub tmdb: StreamMedia = StreamMedia {},
+    pub tmdb_matched: bool = false,
+}
+
+@derive(std.Json)
+pub struct NetflixTop10Data {
+    pub week: str = "",
+    pub malaysia_week: str = "",
+    pub movies_worldwide: Vec<NetflixTopItem> = [],
+    pub tv_worldwide: Vec<NetflixTopItem> = [],
+    pub movies_malaysia: Vec<NetflixTopItem> = [],
+    pub tv_malaysia: Vec<NetflixTopItem> = [],
+    pub fetched_at: u64 = 0u64,
+    pub source_global: str = "",
+    pub source_malaysia: str = "",
+    pub partial: bool = false,
+    pub tmdb_checked: bool = false,
+    pub error: str = "",
+}
+
+struct NetflixRow {
+    week: str = "",
+    category: str = "",
+    rank: u64 = 0u64,
+    title: str = "",
+    season: str = "",
+    hours: u64 = 0u64,
+    views: u64 = 0u64,
+    weeks: u64 = 0u64,
+}
+
+// ---------------- formatting helpers ----------------
+
+pub fn netflix_format_count(n: u64) -> str {
+    if n >= 1_000_000_000u64 {
+        let tenths = n / 100_000_000u64
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        if frac == 0u64 { return "${whole}B".clone() }
+        return "${whole}.${frac}B".clone()
+    }
+    if n >= 1_000_000u64 {
+        let tenths = n / 100_000u64
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        if frac == 0u64 { return "${whole}M".clone() }
+        return "${whole}.${frac}M".clone()
+    }
+    if n >= 1_000u64 {
+        let tenths = n / 100u64
+        let whole = tenths / 10u64
+        let frac = tenths % 10u64
+        if frac == 0u64 { return "${whole}K".clone() }
+        return "${whole}.${frac}K".clone()
+    }
+    "${n}".clone()
+}
+
+pub fn netflix_item_metric_text(item: NetflixTopItem) -> str {
+    if item.views > 0u64 || item.hours_viewed > 0u64 {
+        let v = netflix_format_count(item.views)
+        let h = netflix_format_count(item.hours_viewed)
+        return "${v} views - ${h} hrs".clone()
+    }
+    if item.weeks_in_top10 > 0u64 {
+        if item.weeks_in_top10 == 1u64 { return "1 week in Top 10".clone() }
+        return "${item.weeks_in_top10} weeks in Top 10".clone()
+    }
+    if !item.season_title.is_empty() { return item.season_title.clone() }
+    "Netflix Top 10".clone()
+}
+
+pub fn netflix_all_items(data: NetflixTop10Data) -> Vec<NetflixTopItem> {
+    let out: Vec<NetflixTopItem> = []
+    for it in data.movies_worldwide { out.push(it.clone()) }
+    for it in data.tv_worldwide { out.push(it.clone()) }
+    for it in data.movies_malaysia { out.push(it.clone()) }
+    for it in data.tv_malaysia { out.push(it.clone()) }
+    out
+}
+
+// ---------------- TSV parsing ----------------
+
+fn netflix_now_secs() -> u64 needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let ns = wall.ns
+    if ns <= 0i64 { 0u64 } else { ns.to_u64() / 1_000_000_000u64 }
+}
+
+fn netflix_clean(s: str) -> str {
+    let t = s.trim().clone()
+    if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
+        return t[1u64..t.len() - 1u64].trim().clone()
+    }
+    t
+}
+
+fn netflix_na_empty(s: str) -> str {
+    if s == "N/A" || s == "n/a" || s == "NA" || s == "N/a" { "".clone() } else { s }
+}
+
+fn netflix_valid_week(w: str) -> bool {
+    if w.len() != 10u64 { return false }
+    if w.byte(4u64) != '-' || w.byte(7u64) != '-' { return false }
+    for i in [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64] {
+        let b = w.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn netflix_cat_lower(c: str) -> str {
+    std.text.ascii_lower_str(c.trim().clone())
+}
+
+fn netflix_is_global_film_cat(low: str) -> bool {
+    low.starts_with("films (") || low.starts_with("film (")
+}
+
+fn netflix_is_global_tv_cat(low: str) -> bool {
+    low.starts_with("tv (") || low.starts_with("tv series (")
+}
+
+fn netflix_is_any_film_cat(low: str) -> bool {
+    low.starts_with("films") || low == "film" || low == "movie" || low == "movies"
+}
+
+fn netflix_is_any_tv_cat(low: str) -> bool {
+    low.starts_with("tv") || low == "series" || low == "tv series"
+}
+
+fn netflix_valid_header(line: str, global: bool) -> bool {
+    let h = netflix_clean(line.clone())
+    if global {
+        return h.starts_with("week") && h.contains("category") && h.contains("weekly_rank") && h.contains("show_title")
+            && h.contains("weekly_hours_viewed") && h.contains("weekly_views")
+    }
+    h.starts_with("country_name") && h.contains("country_iso2") && h.contains("week")
+        && h.contains("category") && h.contains("weekly_rank") && h.contains("show_title")
+}
+
+fn netflix_parse_global_rows(text: str) -> Result<(str, Vec<NetflixRow>), str> {
+    if text.trim().is_empty() { return .Err("Empty global Netflix dataset".clone()) }
+    let latest = "".clone()
+    let rows: Vec<NetflixRow> = []
+    let saw_header = false
+    let data_lines = 0u64
+    for line in text.lines() {
+        let trimmed = line.trim().clone()
+        if trimmed.is_empty() { continue }
+        if !saw_header {
+            if !netflix_valid_header(trimmed.clone(), true) {
+                return .Err("Unexpected Netflix global TSV header (HTML/blocked response?)".clone())
+            }
+            saw_header = true
+            continue
+        }
+        data_lines += 1u64
+        let f = line.split("\t")
+        if f.len() < 9u64 { continue }
+        let cat = netflix_clean(f[1u64].clone())
+        let low = netflix_cat_lower(cat.clone())
+        if !netflix_is_global_film_cat(low.clone()) && !netflix_is_global_tv_cat(low.clone()) { continue }
+        let week = netflix_clean(f[0u64].clone())
+        if !netflix_valid_week(week.clone()) { continue }
+        let rank = parse_u64_loose(f[2u64].clone())
+        if rank == 0u64 || rank > 10u64 { continue }
+        let title = netflix_clean(f[3u64].clone())
+        if title.is_empty() { continue }
+        let season = netflix_na_empty(netflix_clean(f[4u64].clone()))
+        let hours = parse_u64_loose(f[5u64].clone())
+        let views = parse_u64_loose(f[7u64].clone())
+        let weeks = parse_u64_loose(f[8u64].clone())
+        if week > latest {
+            latest = week.clone()
+            rows = []
+        }
+        if week == latest {
+            rows.push(NetflixRow {
+                week: week, category: cat, rank, title, season,
+                hours, views, weeks,
+            })
+        }
+    }
+    if !saw_header { return .Err("Netflix global dataset had no header".clone()) }
+    if data_lines == 0u64 { return .Err("Netflix global dataset had no rows".clone()) }
+    if latest.is_empty() || rows.is_empty() { return .Err("Netflix global dataset had no valid weekly rows".clone()) }
+    .Ok((latest.clone(), rows))
+}
+
+fn netflix_parse_malaysia_rows(text: str) -> Result<(str, Vec<NetflixRow>), str> {
+    if text.trim().is_empty() { return .Err("Empty Netflix countries dataset".clone()) }
+    let latest = "".clone()
+    let rows: Vec<NetflixRow> = []
+    let saw_header = false
+    let data_lines = 0u64
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        if !saw_header {
+            if !netflix_valid_header(line.clone(), false) {
+                return .Err("Unexpected Netflix countries TSV header (HTML/blocked response?)".clone())
+            }
+            saw_header = true
+            continue
+        }
+        data_lines += 1u64
+        // Fast path: ignore 530k+ rows for other countries before splitting.
+        if !line.starts_with("Malaysia\tMY\t") { continue }
+        let f = line.split("\t")
+        if f.len() < 8u64 { continue }
+        let week = netflix_clean(f[2u64].clone())
+        if !netflix_valid_week(week.clone()) { continue }
+        let cat = netflix_clean(f[3u64].clone())
+        let low = netflix_cat_lower(cat.clone())
+        if !netflix_is_any_film_cat(low.clone()) && !netflix_is_any_tv_cat(low.clone()) { continue }
+        let rank = parse_u64_loose(f[4u64].clone())
+        if rank == 0u64 || rank > 10u64 { continue }
+        let title = netflix_clean(f[5u64].clone())
+        if title.is_empty() { continue }
+        let season = netflix_na_empty(netflix_clean(f[6u64].clone()))
+        let weeks = parse_u64_loose(f[7u64].clone())
+        if week > latest {
+            latest = week.clone()
+            rows = []
+        }
+        if week == latest {
+            rows.push(NetflixRow {
+                week: week, category: cat, rank, title, season,
+                hours: 0u64, views: 0u64, weeks,
+            })
+        }
+    }
+    if !saw_header { return .Err("Netflix countries dataset had no header".clone()) }
+    if data_lines == 0u64 { return .Err("Netflix countries dataset had no rows".clone()) }
+    if latest.is_empty() || rows.is_empty() { return .Err("Netflix countries dataset had no Malaysia weekly rows".clone()) }
+    .Ok((latest.clone(), rows))
+}
+
+fn netflix_row_before(a: NetflixRow, b: NetflixRow, by_views: bool) -> bool {
+    if by_views {
+        if a.views != b.views { return a.views > b.views }
+        if a.hours != b.hours { return a.hours > b.hours }
+        if a.rank != b.rank { return a.rank < b.rank }
+        return a.title < b.title
+    }
+    if a.rank != b.rank { return a.rank < b.rank }
+    a.title < b.title
+}
+
+fn netflix_join(parts: Vec<str>, sep: str) -> str {
+    let out = "".clone()
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push(sep.clone()) }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+fn netflix_sort_rows(rows: Vec<NetflixRow>, by_views: bool) -> Vec<NetflixRow> {
+    let out: Vec<NetflixRow> = []
+    for r in rows {
+        let next: Vec<NetflixRow> = []
+        let placed = false
+        for x in out {
+            if !placed && netflix_row_before(r.clone(), x.clone(), by_views) {
+                next.push(r.clone())
+                placed = true
+            }
+            next.push(x.clone())
+        }
+        if !placed { next.push(r.clone()) }
+        out = next
+    }
+    out
+}
+
+fn netflix_rows_to_items(rows: Vec<NetflixRow>, max: u64) -> Vec<NetflixTopItem> {
+    let out: Vec<NetflixTopItem> = []
+    for i in 0..rows.len() {
+        if i >= max { break }
+        let r = rows[i].clone()
+        out.push(NetflixTopItem {
+            rank: i + 1u64,
+            title: r.title.clone(),
+            season_title: r.season.clone(),
+            source_category: r.category.clone(),
+            source_rank: r.rank,
+            views: r.views,
+            hours_viewed: r.hours,
+            weeks_in_top10: r.weeks,
+            tmdb: StreamMedia {},
+            tmdb_matched: false,
+        })
+    }
+    out
+}
+
+fn netflix_build_global(week: str, rows: Vec<NetflixRow>) -> Result<(Vec<NetflixTopItem>, Vec<NetflixTopItem>), str> {
+    let films: Vec<NetflixRow> = []
+    let tvs: Vec<NetflixRow> = []
+    let fe = 0u64
+    let fne = 0u64
+    let te = 0u64
+    let tne = 0u64
+    for r in rows {
+        let low = netflix_cat_lower(r.category.clone())
+        if low == "films (english)" || low == "film (english)" {
+            fe += 1u64
+            films.push(r.clone())
+        } else if low == "films (non-english)" || low == "film (non-english)" {
+            fne += 1u64
+            films.push(r.clone())
+        } else if low == "tv (english)" || low == "tv series (english)" {
+            te += 1u64
+            tvs.push(r.clone())
+        } else if low == "tv (non-english)" || low == "tv series (non-english)" {
+            tne += 1u64
+            tvs.push(r.clone())
+        }
+    }
+    if fe < 10u64 || fne < 10u64 || te < 10u64 || tne < 10u64 {
+        return .Err("Netflix global week ${week} is incomplete (need 10 rows in each of the 4 categories)".clone())
+    }
+    let films_sorted = netflix_sort_rows(films, true)
+    let tvs_sorted = netflix_sort_rows(tvs, true)
+    let movies = netflix_rows_to_items(films_sorted, 10u64)
+    let shows = netflix_rows_to_items(tvs_sorted, 10u64)
+    if movies.len() != 10u64 || shows.len() != 10u64 {
+        return .Err("Netflix global Top 10 validation failed".clone())
+    }
+    .Ok((movies, shows))
+}
+
+fn netflix_build_malaysia(week: str, rows: Vec<NetflixRow>) -> Result<(Vec<NetflixTopItem>, Vec<NetflixTopItem>), str> {
+    let exact_films: Vec<NetflixRow> = []
+    let exact_tvs: Vec<NetflixRow> = []
+    let all_films: Vec<NetflixRow> = []
+    let all_tvs: Vec<NetflixRow> = []
+    for r in rows.clone() {
+        let low = netflix_cat_lower(r.category.clone())
+        if netflix_is_any_film_cat(low.clone()) {
+            all_films.push(r.clone())
+            if low == "films" || low == "film" || low == "movie" || low == "movies" { exact_films.push(r.clone()) }
+        } else if netflix_is_any_tv_cat(low.clone()) {
+            all_tvs.push(r.clone())
+            if low == "tv" || low == "tv series" || low == "series" { exact_tvs.push(r.clone()) }
+        }
+    }
+    let films = if exact_films.len() >= 10u64 { exact_films } else { all_films }
+    let tvs = if exact_tvs.len() >= 10u64 { exact_tvs } else { all_tvs }
+    if films.len() < 10u64 || tvs.len() < 10u64 {
+        return .Err("Netflix Malaysia week ${week} is incomplete (need 10 film + 10 TV rows)".clone())
+    }
+    let movies = netflix_rows_to_items(netflix_sort_rows(films, false), 10u64)
+    let shows = netflix_rows_to_items(netflix_sort_rows(tvs, false), 10u64)
+    if movies.len() != 10u64 || shows.len() != 10u64 {
+        return .Err("Netflix Malaysia Top 10 validation failed".clone())
+    }
+    .Ok((movies, shows))
+}
+
+pub fn netflix_parse_global_tsv(text: str) -> Result<NetflixTop10Data, str> {
+    let (week, rows) = netflix_parse_global_rows(text)?
+    let (movies, shows) = netflix_build_global(week.clone(), rows)?
+    .Ok(NetflixTop10Data {
+        week, movies_worldwide: movies, tv_worldwide: shows, ..NetflixTop10Data {}
+    })
+}
+
+pub fn netflix_parse_malaysia_tsv(text: str) -> Result<NetflixTop10Data, str> {
+    let (week, rows) = netflix_parse_malaysia_rows(text)?
+    let (movies, shows) = netflix_build_malaysia(week.clone(), rows)?
+    .Ok(NetflixTop10Data {
+        malaysia_week: week, movies_malaysia: movies, tv_malaysia: shows, ..NetflixTop10Data {}
+    })
+}
+
+// ---------------- HTTP + cache ----------------
+
+pub fn netflix_global_urls() -> Vec<str> {
+    let out: Vec<str> = []
+    // Official Top 10 host first (fast, no browser challenge), then Tudum host, then the open-source mirror.
+    out.push("https://top10.netflix.com/data/all-weeks-global.tsv".clone())
+    out.push("https://www.netflix.com/tudum/top10/data/all-weeks-global.tsv".clone())
+    out.push("https://raw.githubusercontent.com/dbready/netflix_top10/main/all-weeks-global.tsv".clone())
+    out
+}
+
+pub fn netflix_countries_urls() -> Vec<str> {
+    let out: Vec<str> = []
+    // The countries file is ~34 MB. The dbready GitHub mirror is byte-identical
+    // to the official TSV and much faster; official Tudum remains the fallback.
+    out.push("https://raw.githubusercontent.com/dbready/netflix_top10/main/all-weeks-countries.tsv".clone())
+    out.push("https://top10.netflix.com/data/all-weeks-countries.tsv".clone())
+    out.push("https://www.netflix.com/tudum/top10/data/all-weeks-countries.tsv".clone())
+    out
+}
+
+fn netflix_http_get(url: str) -> Result<str, str> needs { http.Client } {
+    let raw = http.ClientRequest.get(url)
+    let h1 = match (try raw.with_header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header".clone()),
+    }
+    let h2 = match (try h1.with_header("Accept", "text/tab-separated-values,text/plain,*/*")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header".clone()),
+    }
+    let h3 = match (try h2.with_header("Accept-Language", "en-US,en;q=0.9")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header".clone()),
+    }
+    let req = h3
+        .with_timeout(http.ClientTimeout { total_ms: 90_000u64, connect_ms: 12_000u64, headers_ms: 25_000u64, idle_ms: 40_000u64 })
+        .with_max_response_bytes(64u64 * 1024u64 * 1024u64)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 { return .Err("HTTP ${resp.status}".clone()) }
+    let text = match (try resp.text()) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(http_error_text(e)),
+    }
+    if text.len() < 16u64 { return .Err("empty response".clone()) }
+    let head_len = if text.len() > 160u64 { 160u64 } else { text.len() }
+    let low_head = std.text.ascii_lower_str(text[0u64..head_len].clone())
+    if low_head.trim().starts_with("<!doctype") || low_head.trim().starts_with("<html") || low_head.contains("<head") {
+        return .Err("data host returned an HTML page instead of TSV".clone())
+    }
+    .Ok(text)
+}
+
+fn netflix_fetch_first(urls: Vec<str>) -> Result<(str, str), str> needs { http.Client } {
+    let last_err = "no data source configured".clone()
+    for url in urls {
+        match netflix_http_get(url.clone()) {
+            .Ok(text) => return .Ok((text, url.clone())),
+            .Err(e) => last_err = e,
+        }
+    }
+    .Err(last_err)
+}
+
+pub fn netflix_cache_path(data_dir_path: str) -> str {
+    "${data_dir_path}\\netflix-top10.json".clone()
+}
+
+pub fn netflix_cache_load(data_dir_path: str) -> NetflixTop10Data needs { std.sys.Fs } {
+    let path = netflix_cache_path(data_dir_path)
+    let text = match netflix_read_text(path) { .Some(t) => t, .None => return NetflixTop10Data {} }
+    let d = match (try std.json.decode<NetflixTop10Data>(text)) {
+        .Ok(v) => v,
+        .Err(_) => return NetflixTop10Data {},
+    }
+    if d.movies_worldwide.len() == 0u64 && d.tv_worldwide.len() == 0u64
+        && d.movies_malaysia.len() == 0u64 && d.tv_malaysia.len() == 0u64 {
+        return NetflixTop10Data {}
+    }
+    d
+}
+
+pub fn netflix_cache_stale(d: NetflixTop10Data, now: u64) -> bool {
+    if d.fetched_at == 0u64 { return true }
+    if d.movies_worldwide.len() == 0u64 && d.movies_malaysia.len() == 0u64 { return true }
+    let age = if now > d.fetched_at { now - d.fetched_at } else { 0u64 }
+    if d.partial || !d.error.is_empty() { return age >= NETFLIX_PARTIAL_TTL }
+    age >= NETFLIX_CACHE_TTL
+}
+
+fn netflix_cache_save(data_dir_path: str, d: NetflixTop10Data) needs { std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir_path.clone())) {
+        .Ok(_) => (),
+        .Err(_) => return,
+    }
+    let text = std.json.encode<NetflixTop10Data>(d)
+    let _ = netflix_write_text(netflix_cache_path(data_dir_path), text)
+}
+
+fn netflix_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn netflix_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.write_text(path, text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+// ---------------- TMDB enrichment ----------------
+
+fn netflix_find_old_media(old: NetflixTop10Data, kind: str, title: str) -> Option<StreamMedia> {
+    let want = search_norm_text(title.clone())
+    for it in netflix_all_items(old) {
+        if !it.tmdb_matched || it.tmdb.id == 0u64 { continue }
+        if it.tmdb.media_type != kind { continue }
+        if search_norm_text(it.title.clone()) == want { return .Some(it.tmdb.clone()) }
+    }
+    .None
+}
+
+fn netflix_enrich_list(items: Vec<NetflixTopItem>, old: NetflixTop10Data, kind: str, key: str, meta_dir: str, stop_in: bool) -> (Vec<NetflixTopItem>, bool) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<NetflixTopItem> = []
+    let stop = stop_in
+    for item in items {
+        let it = item.clone()
+        let matched = it.tmdb_matched && it.tmdb.id > 0u64
+        if !matched {
+            let old_media = netflix_find_old_media(old.clone(), kind.clone(), it.title.clone())
+            if old_media is .Some(m) {
+                it.tmdb = m
+                it.tmdb_matched = true
+                matched = true
+            }
+        }
+        if !matched && !key.trim().is_empty() && !stop {
+            match netflix_tmdb_lookup(it.title.clone(), kind.clone(), key.clone(), meta_dir.clone()) {
+                .Ok(.Some(m)) => {
+                    it.tmdb = m
+                    it.tmdb_matched = true
+                    matched = true
+                },
+                .Ok(.None) => (),
+                .Err(_) => stop = true,
+            }
+        }
+        out.push(it)
+    }
+    (out, stop)
+}
+
+fn netflix_enrich(data: NetflixTop10Data, old: NetflixTop10Data, key: str, meta_dir: str) -> NetflixTop10Data needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let out = data.clone()
+    let stop = false
+    let r1 = netflix_enrich_list(data.movies_worldwide, old.clone(), "movie".clone(), key.clone(), meta_dir.clone(), stop)
+    out.movies_worldwide = r1.0
+    stop = r1.1
+    let r2 = netflix_enrich_list(data.tv_worldwide, old.clone(), "tv".clone(), key.clone(), meta_dir.clone(), stop)
+    out.tv_worldwide = r2.0
+    stop = r2.1
+    let r3 = netflix_enrich_list(data.movies_malaysia, old.clone(), "movie".clone(), key.clone(), meta_dir.clone(), stop)
+    out.movies_malaysia = r3.0
+    stop = r3.1
+    let r4 = netflix_enrich_list(data.tv_malaysia, old.clone(), "tv".clone(), key.clone(), meta_dir.clone(), stop)
+    out.tv_malaysia = r4.0
+    out
+}
+
+// ---------------- main fetch ----------------
+
+pub fn fetch_netflix_top10(key: str, lang: str, force: bool, meta_dir: str, data_dir_path: str) -> Result<NetflixTop10Data, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let _ = lang
+    let now = netflix_now_secs()
+    let cached = netflix_cache_load(data_dir_path.clone())
+    let has_cache = cached.movies_worldwide.len() > 0u64 || cached.movies_malaysia.len() > 0u64
+    if !force && has_cache && !netflix_cache_stale(cached.clone(), now) {
+        let c = cached.clone()
+        if !key.trim().is_empty() && !c.tmdb_checked {
+            let enriched = netflix_enrich(c.clone(), c.clone(), key.clone(), meta_dir.clone())
+            enriched.tmdb_checked = true
+            netflix_cache_save(data_dir_path, enriched.clone())
+            return .Ok(enriched)
+        }
+        return .Ok(c)
+    }
+    let fresh = NetflixTop10Data {}
+    let errors: Vec<str> = []
+    let global_ok = false
+    let malaysia_ok = false
+    match netflix_fetch_first(netflix_global_urls()) {
+        .Ok((text, src)) => {
+            match netflix_parse_global_tsv(text) {
+                .Ok(g) => {
+                    fresh.week = g.week.clone()
+                    fresh.movies_worldwide = g.movies_worldwide.clone()
+                    fresh.tv_worldwide = g.tv_worldwide.clone()
+                    fresh.source_global = src
+                    global_ok = true
+                },
+                .Err(e) => errors.push("Worldwide: ${e}".clone()),
+            }
+        },
+        .Err(e) => errors.push("Worldwide: ${e}".clone()),
+    }
+    match netflix_fetch_first(netflix_countries_urls()) {
+        .Ok((text, src)) => {
+            match netflix_parse_malaysia_tsv(text) {
+                .Ok(m) => {
+                    fresh.malaysia_week = m.malaysia_week.clone()
+                    fresh.movies_malaysia = m.movies_malaysia.clone()
+                    fresh.tv_malaysia = m.tv_malaysia.clone()
+                    fresh.source_malaysia = src
+                    malaysia_ok = true
+                },
+                .Err(e) => errors.push("Malaysia: ${e}".clone()),
+            }
+        },
+        .Err(e) => errors.push("Malaysia: ${e}".clone()),
+    }
+    if !global_ok && !malaysia_ok {
+        if has_cache {
+            let stale = cached.clone()
+            stale.error = "Offline or dataset unavailable - showing cached Netflix Top 10${if !errors.is_empty() { " (${truncate(errors[0u64].clone(), 80u64)})" } else { "" }}".clone()
+            return .Ok(stale)
+        }
+        let msg = if errors.is_empty() { "Could not load Netflix Top 10".clone() } else { errors[0u64].clone() }
+        return .Err(msg)
+    }
+    let out = fresh.clone()
+    let warnings: Vec<str> = []
+    if !global_ok {
+        if cached.movies_worldwide.len() > 0u64 {
+            out.week = cached.week.clone()
+            out.movies_worldwide = cached.movies_worldwide.clone()
+            out.tv_worldwide = cached.tv_worldwide.clone()
+            out.source_global = "cached".clone()
+            warnings.push("Worldwide chart using cached data".clone())
+        } else {
+            warnings.push("Worldwide chart unavailable".clone())
+        }
+    }
+    if !malaysia_ok {
+        if cached.movies_malaysia.len() > 0u64 {
+            out.malaysia_week = cached.malaysia_week.clone()
+            out.movies_malaysia = cached.movies_malaysia.clone()
+            out.tv_malaysia = cached.tv_malaysia.clone()
+            out.source_malaysia = "cached".clone()
+            warnings.push("Malaysia chart using cached data".clone())
+        } else {
+            warnings.push("Malaysia chart unavailable".clone())
+        }
+    }
+    if warnings.len() > 0u64 || errors.len() > 0u64 {
+        out.partial = true
+        let extra = if errors.len() > 0u64 { ": ${errors[0u64].clone()}" } else { "".clone() }
+        out.error = "${netflix_join(warnings, "; ")}${extra}".clone()
+    }
+    let enriched = netflix_enrich(out.clone(), cached.clone(), key.clone(), meta_dir.clone())
+    enriched.fetched_at = now
+    enriched.partial = out.partial
+    enriched.tmdb_checked = !key.trim().is_empty()
+    enriched.error = out.error.clone()
+    netflix_cache_save(data_dir_path, enriched.clone())
+    .Ok(enriched)
+}
+
+// ---------------- tests ----------------
+
+test "netflix parser merges worldwide charts and Malaysia rows" {
+    let g = "week\tcategory\tweekly_rank\tshow_title\tseason_title\tweekly_hours_viewed\truntime\tweekly_views\tcumulative_weeks_in_top_10\n".clone()
+    for i in 1..11u64 {
+        let views = (200u64 - i) * 10000u64
+        g.push("2026-12-27\tFilms (English)\t${i}\tEnglish Film ${i}\tN/A\t${views * 2u64}\t2.0\t${views}\t${i}\n")
+        g.push("2026-12-27\tFilms (Non-English)\t${i}\tNonEnglish Film ${i}\tN/A\t${views}\t1.5\t${views / 2u64}\t${i}\n")
+        g.push("2026-12-27\tTV (English)\t${i}\tEnglish Show ${i}\tEnglish Show ${i}: Season 1\t${views}\t5.0\t${views}\t${i}\n")
+        g.push("2026-12-27\tTV (Non-English)\t${i}\tNonEnglish Show ${i}\tNonEnglish Show ${i}: Season 2\t${views / 2u64}\t4.0\t${views / 2u64}\t${i}\n")
+    }
+    match netflix_parse_global_tsv(g) {
+        .Ok(d) => {
+            assert d.week == "2026-12-27"
+            assert d.movies_worldwide.len() == 10u64 && d.tv_worldwide.len() == 10u64
+            assert d.movies_worldwide[0u64].title == "English Film 1"
+            assert d.movies_worldwide[0u64].views == 1990000u64
+            assert d.movies_worldwide[0u64].rank == 1u64 && d.movies_worldwide[0u64].source_rank == 1u64
+            assert d.tv_worldwide[0u64].season_title == "English Show 1: Season 1"
+        },
+        .Err(e) => assert false,
+    }
+    let m = "country_name\tcountry_iso2\tweek\tcategory\tweekly_rank\tshow_title\tseason_title\tcumulative_weeks_in_top_10\n".clone()
+    m.push("Argentina\tAR\t2026-12-27\tFilms\t1\tNoise Film\tN/A\t1\n")
+    for i in 1..11u64 {
+        m.push("Malaysia\tMY\t2026-12-20\tFilms\t${i}\tOld Film ${i}\tN/A\t1\n")
+        m.push("Malaysia\tMY\t2026-12-27\tFilms\t${i}\tMY Film ${i}\tN/A\t${i}\n")
+        m.push("Malaysia\tMY\t2026-12-27\tTV\t${i}\tMY Show ${i}\tMY Show ${i}: Season 1\t${i}\n")
+    }
+    match netflix_parse_malaysia_tsv(m) {
+        .Ok(d) => {
+            assert d.malaysia_week == "2026-12-27"
+            assert d.movies_malaysia.len() == 10u64 && d.tv_malaysia.len() == 10u64
+            assert d.movies_malaysia[0u64].title == "MY Film 1"
+            assert d.tv_malaysia[0u64].season_title == "MY Show 1: Season 1"
+            assert d.movies_malaysia[0u64].views == 0u64
+        },
+        .Err(e) => assert false,
+    }
+    assert netflix_parse_global_tsv("<!doctype html><html></html>".clone()) is .Err(_)
+    assert netflix_parse_malaysia_tsv("".clone()) is .Err(_)
+    assert netflix_format_count(20900000u64) == "20.9M"
+    assert netflix_format_count(1500000000u64) == "1.5B"
+    assert netflix_format_count(50800000u64) == "50.8M"
+    assert netflix_format_count(999u64) == "999"
+    assert netflix_format_count(1500u64) == "1.5K"
+    assert netflix_format_count(1000000u64) == "1M"
+}
+
+test "netflix parser picks latest week and sorts merged charts by views" {
+    let g = "week\tcategory\tweekly_rank\tshow_title\tseason_title\tweekly_hours_viewed\truntime\tweekly_views\tcumulative_weeks_in_top_10\n".clone()
+    // Older week has huge views and must be ignored.
+    g.push("2026-12-20\tFilms (English)\t1\tOld Huge Film\tN/A\t999000000\t2.0\t999000000\t9\n")
+    // Latest week: Non-English film has the most views, so it merges to #1.
+    g.push("2026-12-27\tFilms (English)\t1\tEnglish One\tN/A\t2000000\t2.0\t1000000\t1\n")
+    g.push("2026-12-27\tFilms (Non-English)\t1\tGlobal Hit\tN/A\t8000000\t2.0\t4000000\t2\n")
+    g.push("2026-12-27\tFilms (English)\t2\tTie A\tN/A\t500000\t2.0\t500000\t1\n")
+    g.push("2026-12-27\tFilms (Non-English)\t2\tTie B\tN/A\t900000\t2.0\t500000\t1\n")
+    for i in 3..11u64 {
+        g.push("2026-12-27\tFilms (English)\t${i}\tFilm E${i}\tN/A\t100000\t2.0\t${(20u64 - i) * 10000u64}\t${i}\n")
+        g.push("2026-12-27\tFilms (Non-English)\t${i}\tFilm N${i}\tN/A\t100000\t2.0\t${(20u64 - i) * 9000u64}\t${i}\n")
+    }
+    for i in 1..11u64 {
+        g.push("2026-12-27\tTV (English)\t${i}\tShow E${i}\tShow E${i}: Season 1\t100000\t1.0\t${(30u64 - i) * 10000u64}\t${i}\n")
+        g.push("2026-12-27\tTV (Non-English)\t${i}\tShow N${i}\tShow N${i}: Season 1\t100000\t1.0\t${(30u64 - i) * 5000u64}\t${i}\n")
+    }
+    match netflix_parse_global_tsv(g) {
+        .Ok(d) => {
+            assert d.week == "2026-12-27"
+            assert d.movies_worldwide.len() == 10u64 && d.tv_worldwide.len() == 10u64
+            assert d.movies_worldwide[0u64].title == "Global Hit"
+            assert d.movies_worldwide[0u64].views == 4000000u64
+            assert d.movies_worldwide[0u64].source_category == "Films (Non-English)"
+            assert d.movies_worldwide[1u64].title == "English One"
+            // Tie on views breaks on weekly hours viewed.
+            assert d.movies_worldwide[2u64].title == "Tie B"
+            assert d.movies_worldwide[3u64].title == "Tie A"
+            assert d.tv_worldwide[0u64].title == "Show E1"
+            assert d.tv_worldwide[0u64].rank == 1u64
+            assert netflix_all_items(d.clone()).len() == 20u64
+        },
+        .Err(e) => assert false,
+    }
+    // Only one language category (20 rows instead of 40) must fail validation.
+    let h = "week\tcategory\tweekly_rank\tshow_title\tseason_title\tweekly_hours_viewed\truntime\tweekly_views\tcumulative_weeks_in_top_10\n".clone()
+    for i in 1..11u64 {
+        h.push("2026-12-27\tFilms (English)\t${i}\tFilm ${i}\tN/A\t1000\t2.0\t${i * 1000u64}\t1\n")
+        h.push("2026-12-27\tTV (English)\t${i}\tShow ${i}\tShow ${i}: Season 1\t1000\t1.0\t${i * 1000u64}\t1\n")
+    }
+    assert netflix_parse_global_tsv(h) is .Err(_)
+}
+
+test "netflix cache staleness distinguishes fresh, partial and empty data" {
+    let item = NetflixTopItem { rank: 1u64, title: "Film".clone(), views: 100u64 }
+    let fresh = NetflixTop10Data { movies_worldwide: [item.clone()], fetched_at: 1000u64 }
+    assert !netflix_cache_stale(fresh.clone(), 1000u64)
+    assert !netflix_cache_stale(fresh.clone(), 1000u64 + NETFLIX_CACHE_TTL - 1u64)
+    assert netflix_cache_stale(fresh.clone(), 1000u64 + NETFLIX_CACHE_TTL)
+    let partial = NetflixTop10Data { movies_worldwide: [item.clone()], fetched_at: 1000u64, partial: true }
+    assert !netflix_cache_stale(partial.clone(), 1000u64 + NETFLIX_PARTIAL_TTL - 1u64)
+    assert netflix_cache_stale(partial, 1000u64 + NETFLIX_PARTIAL_TTL)
+    assert netflix_cache_stale(NetflixTop10Data {}, 1000u64)
+    let err = NetflixTop10Data { movies_worldwide: [item], fetched_at: 1000u64, error: "offline".clone() }
+    assert netflix_cache_stale(err, 1000u64 + NETFLIX_PARTIAL_TTL)
+}

@@ -52,7 +52,8 @@ try {
     foreach ($f in @(
         "dist\torlink.exe", "dist\torlink-cli.exe",
         "dist\tools\aria2c.exe", "dist\tools\aria2c-COPYING.txt", "dist\tools\aria2c-AUTHORS.txt",
-        "dist\tools\mpv.exe", "dist\tools\mpv-COPYING.txt", "dist\tools\mpv-Copyright.txt", "dist\tools\mpv-README.txt"
+        "dist\tools\mpv.exe", "dist\tools\mpv-COPYING.txt", "dist\tools\mpv-Copyright.txt", "dist\tools\mpv-README.txt",
+        "dist\tools\tinyasr.exe", "dist\tools\tinyasr-LICENSE.txt"
     )) {
         if (-not (Test-Path -LiteralPath $f)) { throw "missing portable build file: $f (run scripts\build.ps1 first)" }
     }
@@ -109,6 +110,12 @@ try {
     $mpvBytes = [System.IO.File]::ReadAllBytes((Join-Path $root "dist\tools\mpv.exe"))
     $mpvAsset = Invoke-RestMethod -Method Post -Uri $mpvUploadUrl -Headers $headers -ContentType "application/octet-stream" -Body $mpvBytes
     Write-Host "Uploaded $($mpvAsset.name) ($([math]::Round($mpvAsset.size / 1MB, 2)) MB, $($mpvAsset.digest))"
+
+    # TinyASR helper asset: auto-updated installs fetch this once into %LOCALAPPDATA%\torlink\tools.
+    $asrUploadUrl = "https://uploads.github.com/repos/$Repo/releases/$($release.id)/assets?name=$([uri]::EscapeDataString('tinyasr.exe'))"
+    $asrBytes = [System.IO.File]::ReadAllBytes((Join-Path $root "dist\tools\tinyasr.exe"))
+    $asrAsset = Invoke-RestMethod -Method Post -Uri $asrUploadUrl -Headers $headers -ContentType "application/octet-stream" -Body $asrBytes
+    Write-Host "Uploaded $($asrAsset.name) ($([math]::Round($asrAsset.size / 1MB, 2)) MB, $($asrAsset.digest))"
 
     # Windows installer asset (Inno Setup): per-user install, shortcuts, background service.
     if (Test-Path -LiteralPath $setupPath) {

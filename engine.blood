@@ -160,6 +160,8 @@ pub enum AppEvent {
     NetflixTop10Loaded { ok: bool, data: NetflixTop10Data, error: str },
 ServeMetaDone { ok: bool, count: u64 },
 SubtitleFetched { ok: bool, item_id: str, path: str, error: str },
+AsrProgress { item_id: str, stage: str, percent: u64, detail: str },
+AsrDone { item_id: str, ok: bool, language: str, out_path: str, cues: u64, error: str },
 AiTaskDone { kind: u64, ok: bool, text: str, error: str },
 AiModelsDone { ok: bool, models: Vec<str>, error: str },
 AiSearchVariants { ok: bool, queries: Vec<str>, error: str },

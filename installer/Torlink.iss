@@ -49,6 +49,8 @@ Source: "..\dist\tools\mpv.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\dist\tools\mpv-COPYING.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\dist\tools\mpv-Copyright.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\dist\tools\mpv-README.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "..\dist\tools\tinyasr.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "..\dist\tools\tinyasr-LICENSE.txt"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\AI.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\THIRD-PARTY.md"; DestDir: "{app}"; Flags: ignoreversion

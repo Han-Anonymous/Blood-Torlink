@@ -866,8 +866,8 @@ pub fn local_apply_chip(items: Vec<LocalItem>, q: str, chip: u64, shuffle_seed: 
     local_apply_chip_with(items, q, search_builtin_aliases(), chip, shuffle_seed)
 }
 
-pub fn local_sidecar_target(it: LocalItem, lang: str) -> str {
-    let p = it.path.clone()
+pub fn local_sidecar_target_path(path: str, lang: str) -> str {
+    let p = path.clone()
     let last_sep = 0u64
     for i in 0..p.len() {
         let c = p.byte(i)
@@ -879,6 +879,10 @@ pub fn local_sidecar_target(it: LocalItem, lang: str) -> str {
         if pb[i] == 46u8 && i > last_sep { cut = i }
     }
     "${p[0u64..cut]}.${lang}.srt".clone()
+}
+
+pub fn local_sidecar_target(it: LocalItem, lang: str) -> str {
+    local_sidecar_target_path(it.path.clone(), lang)
 }
 
 pub fn local_subtitle_prompt(it: LocalItem) -> str {
@@ -1190,6 +1194,7 @@ test "local SRT to VTT conversion and path split" {
 }
 
 test "subtitle sidecar target and ordering helpers" {
+    assert local_sidecar_target_path("C:\\lib\\Movies\\Movie (2024)\\Movie (2024).mkv".clone(), "en.tinyasr".clone()) == "C:\\lib\\Movies\\Movie (2024)\\Movie (2024).en.tinyasr.srt"
     let target = local_import_subtitle_target("C:\\lib\\Movies\\Movie (2024)\\Movie (2024).mkv".clone(), "D:\\subs\\Movie.en.srt".clone())
     assert target == "C:\\lib\\Movies\\Movie (2024)\\Movie (2024).en.srt"
     assert local_import_subtitle_target("C:\\lib\\Movies\\Movie (2024)\\Movie (2024).mkv".clone(), "D:\\subs\\anything.SRT".clone()) == "C:\\lib\\Movies\\Movie (2024)\\Movie (2024).srt"

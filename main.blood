@@ -172,7 +172,7 @@ fn queue_download(mut s: AppState, id: str, name: str, magnet: str, source: str,
     true
 }
 
-fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys } {
+fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys, Mpv, ServeSys } {
     match ev {
         AppEvent.SourceDone { generation, idx, source_id: _, label: _, tag: _, groups: _, reports_health: _, results, error } => {
             if generation != s.search_gen { return }
@@ -476,6 +476,44 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
             } else {
                 let why = if error.is_empty() { "no English subtitle found".clone() } else { error.clone() }
                 set_notice(mut s, "Auto-subtitles: ${truncate(why, 70u64)}", 2u64)
+            }
+        }
+        AppEvent.AsrProgress { item_id, stage, percent, detail } => {
+            if s.asr_busy && item_id == s.asr_item_id {
+                s.asr_stage = stage.clone()
+                s.asr_percent = if percent > 100u64 { 100u64 } else { percent }
+                s.asr_detail = detail.clone()
+            }
+        }
+        AppEvent.AsrDone { item_id, ok, language, out_path, cues, error } => {
+            let label = if s.asr_item_label.is_empty() { truncate(item_id.clone(), 16u64) } else { s.asr_item_label.clone() }
+            s.asr_busy = false
+            s.asr_progress_tick = 0u64
+            s.asr_percent = 100u64
+            s.asr_last_ok = ok
+            let pp = asr_progress_path()
+            match (try std.sys.Fs.remove(pp)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            if ok {
+                let base = asr_base_lang(language.clone())
+                let lang_show = if base.is_empty() { if language.is_empty() { "subtitle".clone() } else { language.clone() } } else { base.clone() }
+                s.asr_last = "Saved ${lang_show} subtitles (${cues} cues): ${truncate(label.clone(), 42u64)}".clone()
+                local_rescan(mut s, false, false)
+                set_notice(mut s, "TinyASR subtitles saved (${lang_show}, ${cues} cues) for ${truncate(label.clone(), 38u64)}.", 1u64)
+                let _ = notify_user("Subtitles ready", truncate("TinyASR generated ${lang_show} subtitles for ${label}", 160u64))
+                if s.player_active && s.player_local_id == item_id && s.player_native && !out_path.is_empty() {
+                    let pb = std.bytes.of_str(out_path.clone())
+                    if Mpv.add_sub(pb.view_of(), 1i32) == 1 {
+                        s.player_subtitle_name = truncate("${lang_show} (TinyASR)".clone(), 48u64)
+                        s.player_sub_count += 1u64
+                    }
+                }
+            } else {
+                let why = if error.is_empty() { "TinyASR failed".clone() } else { error.clone() }
+                s.asr_last = truncate("TinyASR failed: ${why}", 160u64)
+                set_notice(mut s, "TinyASR failed: ${truncate(why, 70u64)}", 3u64)
             }
         }
         AppEvent.AiSearchVariants { ok, queries, error } => {
@@ -1135,7 +1173,7 @@ fn keep_history_without(list: Vec<HistoryItem>, id: str) -> Vec<HistoryItem> {
     kept
 }
 
-fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys } {
+fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, AppSys, SecretSys, Mpv, ServeSys } {
     loop {
         match evt_ch.try_recv() {
             .Ok(ev) => apply_event(mut s, ev),
@@ -2080,6 +2118,28 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
         }
         s.local_mpv = now_mpv
     }
+    if s.asr_busy && (s.asr_progress_tick == 0u64 || s.ticks - s.asr_progress_tick >= 2u64) {
+        s.asr_progress_tick = s.ticks
+        let pp = asr_progress_path()
+        match asr_read_text_opt(pp) {
+            .Some(t) => {
+                for line in t.lines() {
+                    let f = line.split("\t")
+                    if f.len() >= 3u64 {
+                        let stage = f[0u64].trim().clone()
+                        let pct = parse_u64_loose(f[1u64].trim().clone())
+                        if !stage.is_empty() {
+                            s.asr_stage = stage
+                            s.asr_percent = if pct > 100u64 { 100u64 } else { pct }
+                            s.asr_detail = f[2u64].trim().clone()
+                        }
+                    }
+                    break
+                }
+            },
+            .None => (),
+        }
+    }
     if s.local_organize_pending {
         s.local_organize_pending = false
         local_rescan(mut s, true, false)
@@ -2771,6 +2831,7 @@ fn handle_msg(
     upd_sink: std.sync.Sink<UpdateReq>,
     stream_sink: std.sync.Sink<StreamReq>,
     ai_sink: std.sync.Sink<AiReq>,
+    asr_sink: std.sync.Sink<AsrReq>,
     evt_ch: std.sync.Channel<AppEvent>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, AppSys, ServeSys, SecretSys, AiSys, CliSys, http.Client } {
     match move msg {
@@ -5374,6 +5435,68 @@ fn handle_msg(
             if new_fav { set_notice(mut s, "Added to favorites (shared with Streamyfin & Android TV).", 1u64) }
             else { set_notice(mut s, "Removed from favorites.", 0u64) }
         }
+        Msg.LocalGenerateSubtitles(it) => {
+            s.local_ctx_open = false
+            if s.asr_busy {
+                set_notice(mut s, "TinyASR is already generating subtitles for ${truncate(s.asr_item_label.clone(), 38u64)}.", 2u64)
+            } else if it.remote {
+                set_notice(mut s, "TinyASR subtitles can only be generated for media stored on this PC.", 2u64)
+            } else if it.path.is_empty() || !(std.sys.Fs.exists(it.path.clone()) ?? false) {
+                set_notice(mut s, "The media file for this item was not found on disk.", 3u64)
+            } else {
+                let label = local_item_label(it.clone())
+                let title = local_subtitle_prompt(it.clone())
+                let lang = asr_normalize_language(s.config.asr_language.clone())
+                let sent = asr_sink.try_send(AsrReq.Transcribe {
+                    item_id: it.id.clone(),
+                    media_path: it.path.clone(),
+                    title,
+                    language: lang,
+                    exe_dir: s.exe_dir.clone(),
+                    tools_dir: mpv_tool_dir(),
+                    models_dir: asr_models_dir(),
+                    progress_path: asr_progress_path(),
+                    work_dir: asr_work_dir(),
+                    threads: asr_threads(),
+                })
+                if sent is .Ok(_) {
+                    s.asr_busy = true
+                    s.asr_item_id = it.id.clone()
+                    s.asr_item_label = label.clone()
+                    s.asr_stage = "prepare".clone()
+                    s.asr_percent = 0u64
+                    s.asr_detail = "Starting TinyASR...".clone()
+                    s.asr_progress_tick = 0u64
+                    s.asr_last = "".clone()
+                    set_notice(mut s, "TinyASR started for ${truncate(label.clone(), 42u64)}...", 2u64)
+                } else {
+                    set_notice(mut s, "TinyASR worker unavailable.", 3u64)
+                }
+            }
+        }
+        Msg.AsrLanguageChanged(text) => {
+            s.asr_lang_input = text
+        }
+        Msg.AsrLanguageSave => {
+            let norm = asr_normalize_language(s.asr_lang_input.clone())
+            if !asr_language_valid(norm.clone()) {
+                s.asr_last_ok = false
+                s.asr_last = "Enter auto or a language code like en, es, fr, de, pt, ru, zh, ja.".clone()
+                set_notice(mut s, "TinyASR language: enter auto or a valid language code.", 3u64)
+            } else {
+                s.config.asr_language = norm.clone()
+                s.asr_lang_input = norm.clone()
+                if save_config(s.config.clone()) {
+                    s.asr_last_ok = true
+                    s.asr_last = if norm == "auto" { "TinyASR language set to auto-detect.".clone() } else { "TinyASR language set to ${norm}.".clone() }
+                    set_notice(mut s, if norm == "auto" { "TinyASR will auto-detect the spoken language." } else { "TinyASR language saved: ${norm}" }, 1u64)
+                } else {
+                    s.asr_last_ok = false
+                    s.asr_last = "Could not write config.json.".clone()
+                    set_notice(mut s, "Could not save the TinyASR language.", 3u64)
+                }
+            }
+        }
         Msg.LocalFilterChanged(text) => {
             s.local_filter = text
         }
@@ -5717,6 +5840,7 @@ fn run_ui_turn(
     upd_sink: std.sync.Sink<UpdateReq>,
     stream_sink: std.sync.Sink<StreamReq>,
     ai_sink: std.sync.Sink<AiReq>,
+    asr_sink: std.sync.Sink<AsrReq>,
     evt_ch: std.sync.Channel<AppEvent>,
 ) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, AppSys, ServeSys, SecretSys, AiSys, CliSys, http.Client } {
     if r.should_exit() { return false }
@@ -5809,7 +5933,7 @@ fn run_ui_turn(
             }
             .On { slot, msg } => {
                 let sink = r.begin_on_any(slot)
-                handle_msg(mut state, move msg, mut sink, net_sink, eng_sink, thumb_sink, upd_sink, stream_sink, ai_sink, evt_ch)
+                handle_msg(mut state, move msg, mut sink, net_sink, eng_sink, thumb_sink, upd_sink, stream_sink, ai_sink, asr_sink, evt_ch)
                 pump = r.end_on_any(slot, move sink)
             }
             .ShellChange { slot, info } => {
@@ -5862,6 +5986,10 @@ pub fn main() -> u8 {
             let _ = n
             let _ = linked
             return 0
+        }
+        if args.len() >= 2u64 && args[0u64] == "--asr-gen" {
+            let lang = if args.len() >= 3u64 { args[2u64].clone() } else { "auto".clone() }
+            return asr_cli_mode(args[1u64].clone(), lang)
         }
         if args.len() >= 1u64 && args[0u64] == "--prefetch" {
             let force = args.len() >= 2u64 && (args[1u64] == "--force" || args[1u64] == "-f")
@@ -5922,6 +6050,8 @@ pub fn main() -> u8 {
         seed_ai_media_from_cache(mut state)
         state.ai_triage_count = ai_load_triage().len()
         state.ai_models_for = state.config.ai_provider.clone()
+        state.asr_lang_input = asr_normalize_language(state.config.asr_language.clone())
+        state.exe_dir = exe_dir.clone()
         state.serve_user_input = state.serve_cfg.username.clone()
         state.serve_pass_input = state.serve_cfg.password.clone()
         state.serve_port_input = "${state.serve_cfg.port}"
@@ -5958,6 +6088,8 @@ pub fn main() -> u8 {
         let str_sink = str_ch.sink()
         let ai_ch = std.sync.Channel.new<AiReq>(16u64)
         let ai_sink = ai_ch.sink()
+        let asr_ch = std.sync.Channel.new<AsrReq>(8u64)
+        let asr_sink = asr_ch.sink()
         let evt_ch = std.sync.Channel.unbounded<AppEvent>()
         let evt_sink = evt_ch.sink()
         let eng_rpc_port = rpc_port()
@@ -5998,6 +6130,11 @@ pub fn main() -> u8 {
                 ai_worker(ai_ch, ws)
                 0u8
             }
+            let asr_task = fork {
+                let ws = evt_sink.share()
+                asr_worker(asr_ch, ws)
+                0u8
+            }
 
             // Resume the previous session's queue and seeds.
             for i in 0..state.downloads.len() {
@@ -6019,7 +6156,7 @@ pub fn main() -> u8 {
             defer r.close()
             let alive = true
             while alive {
-                alive = run_ui_turn(mut state, mut r, net_sink, eng_sink, thumb_sink, upd_sink, str_sink, ai_sink, evt_ch)
+                alive = run_ui_turn(mut state, mut r, net_sink, eng_sink, thumb_sink, upd_sink, str_sink, ai_sink, asr_sink, evt_ch)
                 flush_thumb_work(mut state, mut r)
             }
             if state.player_active {
@@ -6051,6 +6188,23 @@ pub fn main() -> u8 {
             std.sync.Sink.close(ai_sink)
             std.sync.Sink.release(move ai_sink)
             let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move ai_task)
+            if state.asr_busy {
+                // Ask the running helper to stop at its next audio chunk so closing stays quick.
+                match (try std.sys.write_text("${asr_progress_path()}.cancel".clone(), "cancel\n".clone())) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+            let _ = asr_sink.try_send(AsrReq.Shutdown)
+            std.sync.Sink.close(asr_sink)
+            std.sync.Sink.release(move asr_sink)
+            let _ = std.tasks.Task.join<u8, std.tasks.NoError>(move asr_task)
+            let cp = "${asr_progress_path()}.cancel".clone()
+            match (try std.sys.Fs.remove(cp)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            std.sync.Channel.release(move asr_ch)
             std.sync.Channel.release(move ai_ch)
             std.sync.Channel.release(move eng_ch)
             std.sync.Channel.release(move net_ch)

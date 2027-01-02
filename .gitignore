@@ -10,6 +10,8 @@
 /torlink
 !/torlink.exe
 !/tools/aria2c.exe
+!/tools/tinyasr.exe
+/tools/tinyasr-cli/target/
 !/dist/
 !/dist/**
 dist/Blood-Torlink-Setup-*.exe

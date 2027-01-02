@@ -1,9 +1,9 @@
 # Torlink Favorites Implementation Plan
 
 Last updated: 2027-01-02
-Status: **Implemented - v0.12.45**
+Status: **Implemented - v0.12.46**
 Baseline: **v0.12.40**, server API **13**
-Release: **v0.12.45**
+Release: **v0.12.46**
 
 Status legend: `[ ]` not started, `[~]` in progress, `[x]` done, `[!]` blocked.
 
@@ -301,3 +301,4 @@ Using isolated profile (`fav-ui-e2e`, 1920x1080 @ 100%, synthetic PostMessage cl
 | 2027-01-02 | v0.12.43 scroll perf | Fixed rough Local Library scrolling: single-pass newest-seed selection with shared watched-state lookup and index-sorted recommendations, index-based duplicate grouping, empty-filter fast path and AI-pick early exit; no behavior change to Favorites/cards. | `blood check`, `blood test` 69/69, `blood lint` 0, build PASS, both interop scripts PASS; isolated scroll CPU 1,281 ms -> 62 ms. |
 | 2027-01-02 | v0.12.44 app scroll | Extended scroll optimization across all screens: cached Stats screen summaries/Wrapped/recommendations/storage by state fingerprint with single-pass `stats_summarize_between` (no full sorts/clones); index-based filtered stream grids and view-based card/filter/detail lookups removing per-frame data clones; mtime-gated watch-history/collection reloads deferred while scroll spring animates. | `blood check`, `blood test` 71/71, `blood lint` 0, build PASS, both interop scripts PASS; isolated page benchmarks: Stats 1,453 ms -> 16 ms CPU, Discover 109 -> 31 ms, all screens <= ~78 ms over ~1.3 s windows. |
 | 2027-01-02 | v0.12.45 shell/sidebar | Moved Back and contextual Refresh into the global shell top bar with bounded navigation history (Stream/media/person/local filter/settings state snapshots) so Details -> Find torrents -> Back returns to the same details page; added expanded, compact (64px icon rail) and hidden sidebar modes persisted per machine in `ui-prefs.tsv`, with topbar/Settings/palette/Ctrl+B controls and width-aware grids/player bounds. | `blood check`, `blood test` 74/74, `blood lint` 0, build PASS, both interop scripts PASS; UI automation verified Find torrents -> Back returns to Dark details and all three sidebar modes render/persist; Stats global Refresh updates history. |
+| 2027-01-02 | v0.12.46 TinyASR subtitles | Added on-device subtitle generation with bundled TinyASR helper (mpv/FFmpeg 16 kHz mono extraction, TinyLID auto language, chunked transcription, clause-aware SRT cues), on-demand HuggingFace model cache/decompress worker, Local Library context action + live progress row, player Generate subtitles button, Settings language card, `--asr-gen` CLI, and `.tinyasr.srt` sidecars shared through Jellyfin/Streamyfin/Android TV. | `blood check`, `blood test` 77/77, `blood lint` 0, build PASS, both interop scripts PASS; UI automation generated 722 cues for In the Lost Lands in ~42 s, verified progress/notice/rescan, Settings save and `--asr-gen` auto/explicit/unsupported paths. |

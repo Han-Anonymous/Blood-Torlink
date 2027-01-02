@@ -47,6 +47,7 @@ try {
         "dist\torlink.exe", "dist\torlink-cli.exe",
         "dist\tools\aria2c.exe", "dist\tools\aria2c-COPYING.txt", "dist\tools\aria2c-AUTHORS.txt",
         "dist\tools\mpv.exe", "dist\tools\mpv-COPYING.txt", "dist\tools\mpv-Copyright.txt", "dist\tools\mpv-README.txt",
+        "dist\tools\tinyasr.exe", "dist\tools\tinyasr-LICENSE.txt",
         "README.md", "THIRD-PARTY.md"
     )) {
         if (-not (Test-Path -LiteralPath $f)) { throw "missing installer input: $f (run scripts\build.ps1 first)" }

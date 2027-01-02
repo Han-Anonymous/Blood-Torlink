@@ -36,6 +36,15 @@ The optional Stream workspace is a native Blood reimplementation of StreamBERT's
 
 `mpv.exe` is launched as a separate process and embedded in the Torlink theater window for instant Local Library playback (FFmpeg codecs, libass subtitles and hardware decoding are built into the mpv binary). It is not linked into `torlink.exe`. WebView2 remains the embedded player for Stream workspace web providers.
 
+## TinyASR
+
+- Project: https://github.com/dkaraush/tinyasr
+- Bundled helper: `tools/tinyasr.exe`, built by Torlink from the small Rust CLI in `tools/tinyasr-cli/` against the TinyASR crate at revision `1aeee83863b9fd795a8b994965d379735dfdab67` (static CRT, stripped release)
+- License: Apache License 2.0 (`tools/tinyasr-LICENSE.txt`)
+- Source: https://github.com/dkaraush/tinyasr and `tools/tinyasr-cli/`
+
+`tinyasr.exe` runs as a separate process for optional offline subtitle generation. Torlink downloads TinyASR speech models (`.tzf`), TinyLID (`tinylid.bin`) and Silero VAD (`silero_vad.onnx`) from the TinyASR HuggingFace repository (`TelegramMessenger/TinyASR`) on first use and caches them unpacked in `%LOCALAPPDATA%\torlink\models\tinyasr`; audio is extracted and transcribed locally and never uploaded. Silero VAD is part of the TinyASR distribution (https://github.com/snakers4/silero-vad, MIT). TinyASR and its model files belong to their respective authors.
+
 ## Microsoft Edge WebView2 SDK
 
 - Project: https://learn.microsoft.com/microsoft-edge/webview2/

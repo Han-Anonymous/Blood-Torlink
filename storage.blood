@@ -19,6 +19,7 @@ pub struct Config {
     pub ai_model: str = "",
     pub ai_hermes_provider: str = "",
     pub ai_daily_suggestions: bool = false,
+    pub asr_language: str = "auto",
 }
 
 pub fn local_app_data() -> str needs { std.sys.Env } {
@@ -204,6 +205,10 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
         ai_model: cfg_read_str(root, "aiModel"),
         ai_hermes_provider: cfg_read_str(root, "aiHermesProvider"),
         ai_daily_suggestions: cfg_read_bool(root, "aiDailySuggestions", false),
+        asr_language: {
+            let v = cfg_read_str(root, "asrLanguage")
+            if v.trim().is_empty() { "auto".clone() } else { asr_normalize_language(v) }
+        },
     }
     if needs_rewrite { let _ = save_config(cfg.clone()) }
     cfg
@@ -232,7 +237,8 @@ pub fn config_to_json(cfg: Config) -> str {
     out.push(",\"aiProvider\":${jstr(cfg.ai_provider)}")
     out.push(",\"aiModel\":${jstr(cfg.ai_model)}")
     out.push(",\"aiHermesProvider\":${jstr(cfg.ai_hermes_provider)}")
-    out.push(",\"aiDailySuggestions\":${if cfg.ai_daily_suggestions { "true" } else { "false" }}}")
+    out.push(",\"aiDailySuggestions\":${if cfg.ai_daily_suggestions { "true" } else { "false" }}")
+    out.push(",\"asrLanguage\":${jstr(asr_normalize_language(cfg.asr_language))}}")
     out
 }
 

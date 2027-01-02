@@ -2435,6 +2435,26 @@ fn draw_local_settings_card(s: AppState, mut v: ui.View<Msg>) {
             v.text("cl_os_msg", s.os_key_msg.clone(), ts(mut v, 11.5, ui.FACE_MEDIUM, mc))
         }
         v.text("cl_os_help", "When an OpenSubtitles key is saved, scanning the Local Library best-effort fetches an English SRT for matched movies/episodes into the organized sidecar folder; the Streamyfin server and local theater player both expose it automatically. The key is DPAPI-protected in stream.json. Get a free key at opensubtitles.com/consumers.", small_st)
+        v.rect("cl_asr_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_border()) }) })
+        v.text("cl_asr_lbl", "TinyASR offline subtitle generation", lbl_st)
+        v.text("cl_asr_desc", "Generate subtitles locally from downloaded media with TinyASR + Silero VAD. No API key and no cloud: audio is extracted with bundled FFmpeg (mpv) as 16 kHz mono and transcribed on this PC. Right-click a local movie or episode in Local Library and choose Generate subtitles (TinyASR), or use the Generate subtitles button in the player header.", desc_st)
+        v.row("cl_asr_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let f_st = field_style(mut v)
+            let spec = ui.FieldSpec { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 38.0 }, style: f_st, font: .Some(ui.Font.sized(13.0, ui.FACE_REGULAR)) }
+            v.field("asr_lang_field", "auto or ISO code (en, es, fr, de...)", s.asr_lang_input.clone(), spec, |move text| Msg.AsrLanguageChanged(text))
+            action_button(mut v, "asr_lang_save", "checkmark", "Save language", .Hug, 38.0, 0u64, .AsrLanguageSave)
+            let cur = asr_normalize_language(s.config.asr_language.clone())
+            let cur_lbl = if cur == "auto" { "Auto-detect (TinyLID)".clone() } else { "Language: ${cur}".clone() }
+            icon_pill(mut v, "cl_asr_lang_pill", "captions.bubble", cur_lbl, c_accent2(), 10.0)
+        }
+        if s.asr_busy {
+            let asr_txt = "TinyASR - ${truncate(s.asr_detail.clone(), 78u64)}  -  ${s.asr_percent}%".clone()
+            v.text("cl_asr_msg", asr_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, c_accent2()))
+        } else if !s.asr_last.is_empty() {
+            let mc = if s.asr_last_ok { c_good() } else { c_bad() }
+            v.text("cl_asr_msg", truncate(s.asr_last.clone(), 150u64), ts(mut v, 11.5, ui.FACE_MEDIUM, mc))
+        }
+        v.text("cl_asr_help", "auto asks TinyLID to identify the spoken language from the first speech in the movie; you can also set a base code or regional code supported by TinyASR (for example en, en-GB, es, fr, de, pt, ru, uk, pl, nl, zh, ja, ko, ar, hi). Models download once from HuggingFace into %LOCALAPPDATA%\\torlink\\models\\tinyasr (~40 MB for English plus VAD/LID). Subtitles are saved as <video>.<lang>.tinyasr.srt beside the organized library video so existing sidecars are never overwritten; the Local Library, native player, Jellyfin/Streamyfin and Android TV pick them up automatically.", small_st)
     }
 }
 
@@ -3210,7 +3230,7 @@ fn settings_section_subtitle(sec: u64) -> str {
         SETTINGS_SEC_ANDROIDTV => "Connect Jellyfin for Android TV, copy the TV setup and login, manage credentials and sign out TV devices.".clone(),
         SETTINGS_SEC_SEARCH => "Aliases, inline filters, saved searches, search analytics, Marlin token protection and admin index endpoints.".clone(),
         SETTINGS_SEC_STREAMING => "TMDB API key, metadata language, stream provider, embedded player and WebView behavior.".clone(),
-        SETTINGS_SEC_LIBRARY => "Organizer, FFmpeg fallback, bundled mpv theater, subtitle sidecars and OpenSubtitles.".clone(),
+        SETTINGS_SEC_LIBRARY => "Organizer, FFmpeg fallback, bundled mpv theater, subtitle sidecars, OpenSubtitles and offline TinyASR transcription.".clone(),
         SETTINGS_SEC_AI => "Subscription provider, model, daily AI picks, memory tools and AI automation status.".clone(),
         SETTINGS_SEC_DOWNLOADS => "Download folder, extra announce trackers, aria2 engine status and sequential/seeding preferences.".clone(),
         SETTINGS_SEC_SOURCES => "Built-in torrent indexers and custom RSS feeds checked by every search.".clone(),
@@ -3407,7 +3427,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let show_androidtv = f.is_empty() || local_contains_ci("android tv androidtv jellyfin tv television shield living room quick connect tv app connect device playback login credentials".clone(), f.clone())
     let show_search = f.is_empty() || local_contains_ci("search marlin aliases synonyms saved token filters analytics trending index bookmarks history".clone(), f.clone())
     let show_stream = f.is_empty() || local_contains_ci("streaming tmdb api key metadata language source webview player theater".clone(), f.clone())
-    let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles opensubtitles organize organizer rescan theater player mpv".clone(), f.clone())
+    let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles opensubtitles organize organizer rescan theater player mpv tinyasr asr offline transcription speech language model".clone(), f.clone())
     let show_ai = f.is_empty() || local_contains_ci("ai assistant subscription opencode hermes openai chatgpt model metadata organize suggestions daily automations".clone(), f.clone())
     let show_folder = f.is_empty() || local_contains_ci("download folder path directory browse save destination".clone(), f.clone())
     let show_trackers = f.is_empty() || local_contains_ci("trackers announce magnet udp".clone(), f.clone())

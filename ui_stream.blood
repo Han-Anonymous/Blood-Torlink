@@ -1428,7 +1428,7 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
     let tone = if it.kind == "episode" { ui.Color.srgb(96u8, 165u8, 250u8, 1.0) } else { ui.Color.srgb(52u8, 211u8, 153u8, 1.0) }
     let vp = v.vp()
     let menu_w = 286.0
-    let est_h = 406.0
+    let est_h = 456.0
     let max_x = if vp.w - menu_w - 10.0 > 10.0 { vp.w - menu_w - 10.0 } else { 10.0 }
     let max_y = if vp.h - est_h - 10.0 > 10.0 { vp.h - est_h - 10.0 } else { 10.0 }
     let mx = s.local_ctx_x.clamp(10.0, max_x)
@@ -1478,6 +1478,16 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
                         ctx_item(mut v, "lctx_dl_dev", "arrow.down.to.line", c_cyan(), "Download to this device", "Copy media + subtitles".clone(), .LocalDownloadToDevice(it.clone()))
                     }
                     if !it.remote {
+                        let asr_busy_this = s.asr_busy && s.asr_item_id == it.id
+                        let asr_label = if asr_busy_this { "Generating subtitles..." } else { "Generate subtitles (TinyASR)" }
+                        let asr_hint = if asr_busy_this {
+                            "${s.asr_percent}% - ${truncate(s.asr_detail.clone(), 20u64)}".clone()
+                        } else if s.config.asr_language == "auto" {
+                            "Auto language / offline".clone()
+                        } else {
+                            "Language ${s.config.asr_language} / offline".clone()
+                        }
+                        ctx_item(mut v, "lctx_asr", "sparkles", c_accent2(), asr_label, asr_hint, .LocalGenerateSubtitles(it.clone()))
                         ctx_item(mut v, "lctx_ext", "arrow.up.right.square", c_good(), "Open in external video player", "Default app".clone(), .LocalOpenExternal(it.clone()))
                         ctx_item(mut v, "lctx_folder", "folder", c_warn(), "Open containing folder", "".clone(), .LocalOpenFolder(it.clone()))
                         ctx_item(mut v, "lctx_copy", "doc.on.doc", c_accent2(), "Copy file path", "".clone(), .LocalCopyPath(it.clone()))
@@ -1666,6 +1676,22 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
                         let eta_s = s.local_pending_eta
                         let detail = "${format_clock_ms(out_s * 1000u64)} / ${format_clock_ms(dur_s * 1000u64)}  -  ${sp}x  -  ETA ${format_clock_ms(eta_s * 1000u64)}".clone()
                         v.text("ll_remux_detail", detail, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                    }
+                }
+            }
+        }
+        if s.asr_busy {
+            v.row("ll_asr_row", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
+                ui.kit.spinner(mut v, "ll_asr_spin", 15.0, c_accent2())
+                v.col("ll_asr_col", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+                    let pct = if s.asr_percent > 100u64 { 100u64 } else { s.asr_percent }
+                    let head = "TinyASR - ${truncate(s.asr_detail.clone(), 70u64)}  -  ${pct}%".clone()
+                    v.text("ll_asr_txt", head, ts(mut v, 11.5, ui.FACE_MEDIUM, c_accent2()))
+                    let pfrac: f32 = pct.to_f32() / 100.0
+                    v.row("ll_asr_prog_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        ui.kit.progress_bar(mut v, "ll_asr_prog", pfrac, 320.0, .Dark)
+                        let detail = "${truncate(s.asr_item_label.clone(), 52u64)}  -  offline subtitles".clone()
+                        v.text("ll_asr_detail", detail, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
                     }
                 }
             }
@@ -2436,6 +2462,14 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
             }
             if !s.player_local_id.is_empty() && !s.player_trailer {
                 action_button(mut v, "pl_subs", "captions.bubble", "Subtitles", .Hug, 32.0, 1u64, .StreamPlayerPickSubtitle)
+                match local_item_by_id(s.local_items, s.player_local_id.clone()) {
+                    .Some(li) => {
+                        let busy_this = s.asr_busy && s.asr_item_id == li.id
+                        let gen_lbl = if busy_this { "Generating..." } else { "Generate subtitles" }
+                        action_button(mut v, "pl_gen_local", "sparkles", gen_lbl, .Hug, 32.0, 1u64, .LocalGenerateSubtitles(li))
+                    },
+                    .None => (),
+                }
             }
             if s.player_standalone {
                 action_button(mut v, "pl_focus", "arrow.up.right.square", "Focus", .Hug, 32.0, 1u64, .StreamPlayerFocus)

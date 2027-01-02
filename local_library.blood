@@ -690,9 +690,9 @@ fn local_search_people_text(people: str) -> str {
         let f = entry.split("|")
         if f.len() >= 3u64 {
             if !out.is_empty() { out.push(" ") }
-            out.push(search_norm_text(f[1u64].clone()))
+            out.push(search_norm_text(f[1u64]))
             out.push(" ")
-            out.push(search_norm_text(f[2u64].clone()))
+            out.push(search_norm_text(f[2u64]))
         }
     }
     search_norm_text(out)
@@ -700,14 +700,14 @@ fn local_search_people_text(people: str) -> str {
 
 fn local_search_fields(it: LocalItem) -> LocalSearchFields {
     let f = LocalSearchFields {}
-    f.title = search_norm_text(it.title.clone())
+    f.title = search_norm_text(it.title)
     f.alt = search_norm_text("${it.base_name} ${it.name}".clone())
-    f.series = search_norm_text(it.series_name.clone())
+    f.series = search_norm_text(it.series_name)
     f.genres = search_norm_text(it.genres.replace("|", " "))
     f.studios = search_norm_text(it.studios.replace("|", " "))
-    f.people = local_search_people_text(it.people.clone())
-    f.overview = search_norm_text(it.overview.clone())
-    f.tagline = search_norm_text(it.tagline.clone())
+    f.people = local_search_people_text(it.people)
+    f.overview = search_norm_text(it.overview)
+    f.tagline = search_norm_text(it.tagline)
     f.year = if it.year > 0u64 { "${it.year}".clone() } else { "".clone() }
     f
 }
@@ -715,40 +715,40 @@ fn local_search_fields(it: LocalItem) -> LocalSearchFields {
 fn local_search_score_fields(f: LocalSearchFields, tokens: Vec<str>, qlow: str) -> u64 {
     if tokens.is_empty() { return 0u64 }
     let score = 10u64
-    for t in tokens.clone() {
+    for t in tokens {
         let hit = false
-        if !f.title.is_empty() && search_token_in_hay(f.title.clone(), t.clone(), true) {
+        if !f.title.is_empty() && search_token_in_hay(f.title, t, true) {
             hit = true
             score += 120u64
-            if f.title.starts_with(t.clone()) { score += 40u64 }
+            if f.title.starts_with(t) { score += 40u64 }
         }
-        if !f.alt.is_empty() && search_token_in_hay(f.alt.clone(), t.clone(), true) { hit = true; score += 80u64 }
-        if !f.series.is_empty() && search_token_in_hay(f.series.clone(), t.clone(), true) { hit = true; score += 55u64 }
-        if !f.people.is_empty() && search_token_in_hay(f.people.clone(), t.clone(), true) { hit = true; score += 65u64 }
-        if !f.genres.is_empty() && search_token_in_hay(f.genres.clone(), t.clone(), true) { hit = true; score += 30u64 }
-        if !f.studios.is_empty() && search_token_in_hay(f.studios.clone(), t.clone(), true) { hit = true; score += 40u64 }
-        if !f.overview.is_empty() && search_token_in_hay(f.overview.clone(), t.clone(), false) { hit = true; score += 12u64 }
-        if !f.tagline.is_empty() && search_token_in_hay(f.tagline.clone(), t.clone(), true) { hit = true; score += 18u64 }
-        if !f.year.is_empty() && f.year.contains(t.clone()) { hit = true; score += 35u64 }
+        if !f.alt.is_empty() && search_token_in_hay(f.alt, t, true) { hit = true; score += 80u64 }
+        if !f.series.is_empty() && search_token_in_hay(f.series, t, true) { hit = true; score += 55u64 }
+        if !f.people.is_empty() && search_token_in_hay(f.people, t, true) { hit = true; score += 65u64 }
+        if !f.genres.is_empty() && search_token_in_hay(f.genres, t, true) { hit = true; score += 30u64 }
+        if !f.studios.is_empty() && search_token_in_hay(f.studios, t, true) { hit = true; score += 40u64 }
+        if !f.overview.is_empty() && search_token_in_hay(f.overview, t, false) { hit = true; score += 12u64 }
+        if !f.tagline.is_empty() && search_token_in_hay(f.tagline, t, true) { hit = true; score += 18u64 }
+        if !f.year.is_empty() && f.year.contains(t) { hit = true; score += 35u64 }
         if !hit { return 0u64 }
     }
     if !qlow.is_empty() {
         if f.title == qlow {
             score += 1000u64
-        } else if f.title.starts_with(qlow.clone()) {
+        } else if f.title.starts_with(qlow) {
             score += 450u64
-        } else if f.title.contains(qlow.clone()) {
+        } else if f.title.contains(qlow) {
             score += 260u64
         }
         if !f.series.is_empty() {
             if f.series == qlow { score += 180u64 }
-            else if f.series.contains(qlow.clone()) { score += 120u64 }
+            else if f.series.contains(qlow) { score += 120u64 }
         }
-        if !f.people.is_empty() && f.people.contains(qlow.clone()) { score += 170u64 }
-        if !f.genres.is_empty() && f.genres.contains(qlow.clone()) { score += 55u64 }
-        if !f.studios.is_empty() && f.studios.contains(qlow.clone()) { score += 80u64 }
-        if !f.overview.is_empty() && f.overview.contains(qlow.clone()) { score += 15u64 }
-        if !f.tagline.is_empty() && f.tagline.contains(qlow.clone()) { score += 25u64 }
+        if !f.people.is_empty() && f.people.contains(qlow) { score += 170u64 }
+        if !f.genres.is_empty() && f.genres.contains(qlow) { score += 55u64 }
+        if !f.studios.is_empty() && f.studios.contains(qlow) { score += 80u64 }
+        if !f.overview.is_empty() && f.overview.contains(qlow) { score += 15u64 }
+        if !f.tagline.is_empty() && f.tagline.contains(qlow) { score += 25u64 }
     }
     score
 }
@@ -761,38 +761,47 @@ pub fn local_filter_items_with(items: Vec<LocalItem>, q: str, aliases: Vec<Searc
     let variants = search_expand_queries(base, aliases)
     let has_filter = search_filters_active(filters.clone())
     if variants.len() == 0u64 && !has_filter { return [] }
-    let hits: Vec<LocalSearchHit> = []
-    for it in items.clone() {
-        let fields = local_search_fields(it.clone())
-        if has_filter && !search_matches_filters(fields.genres.clone(), fields.studios.clone(), it.year, filters.clone()) { continue }
+    let variant_tokens: Vec<Vec<str>> = []
+    for v in variants { variant_tokens.push(search_tokenize(v)) }
+    let hit_idxs: Vec<u64> = []
+    let hit_scores: Vec<u64> = []
+    for ii in 0..items.len() {
+        let it = items[ii]
+        let fields = local_search_fields(it)
+        if has_filter && !search_matches_filters(fields.genres, fields.studios, it.year, filters) { continue }
         let score = 0u64
-        if variants.len() == 0u64 {
+        if variant_tokens.len() == 0u64 {
             score = 10u64
         } else {
-            for v in variants.clone() {
-                let tokens = search_tokenize(v.clone())
-                let s = local_search_score_fields(fields.clone(), tokens, v.clone())
+            for vi in 0..variant_tokens.len() {
+                let s = local_search_score_fields(fields, variant_tokens[vi], variants[vi])
                 if s > score { score = s }
             }
         }
-        if score > 0u64 { hits.push(LocalSearchHit { item: it.clone(), score }) }
+        if score > 0u64 {
+            hit_idxs.push(ii)
+            hit_scores.push(score)
+        }
     }
-    let n = hits.len()
+    let n = hit_idxs.len()
     if n > 1u64 {
         let i = 1u64
         while i < n {
-            let key = hits[i].clone()
+            let key_i = hit_idxs[i]
+            let key_score = hit_scores[i]
             let j = i
-            while j > 0u64 && hits[j - 1u64].score < key.score {
-                hits[j] = hits[j - 1u64].clone()
+            while j > 0u64 && hit_scores[j - 1u64] < key_score {
+                hit_idxs[j] = hit_idxs[j - 1u64]
+                hit_scores[j] = hit_scores[j - 1u64]
                 j -= 1u64
             }
-            hits[j] = key.clone()
+            hit_idxs[j] = key_i
+            hit_scores[j] = key_score
             i += 1u64
         }
     }
     let out: Vec<LocalItem> = []
-    for h in hits { out.push(h.item.clone()) }
+    for ii in hit_idxs { out.push(items[ii].clone()) }
     out
 }
 

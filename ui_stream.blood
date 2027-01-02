@@ -305,14 +305,14 @@ fn fav_star_button_stream(mut v: ui.View<Msg>, key: str, active: bool, media: St
 
 /// Rich hover preview panel shown over a hovered card (anchored by the card stack).
 fn stream_hover_preview(s: AppState, item: StreamMedia, key: str, mut v: ui.View<Msg>) {
-    let tone = media_accent(item.clone())
-    let title = media_title(item.clone())
-    let yr = media_year(item.clone())
-    let genres = media_genres_text(item.clone())
+    let tone = media_accent(item)
+    let title = media_title(item)
+    let yr = media_year(item)
+    let genres = media_genres_text(item)
     let overview = truncate(clean_text(item.overview.clone()), 230u64)
-    let in_wl = stream_in_watchlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
-    let in_pl = stream_in_playlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
-    let in_fav = stream_in_favorites(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
+    let in_wl = stream_in_watchlist(s.stream_data, item.media_type, item.id) is .Some(_)
+    let in_pl = stream_in_playlist(s.stream_data, item.media_type, item.id) is .Some(_)
+    let in_fav = stream_in_favorites(s.stream_data, item.media_type, item.id) is .Some(_)
     let top = ui.Color.over_srgb(c_panel(), tone, 0.17)
     let panel_st = v.style(ui.Style {
         overlay: true,
@@ -384,12 +384,12 @@ fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, popup_left:
     let card_h = (width - 12.0) * 1.5 + 46.0
     let card_id = v.scope_id().child(key)
     let hovered = v.hover_within(card_id)
-    let tone = media_accent(item.clone())
-    let title = media_title(item.clone())
-    let yr = media_year(item.clone())
-    let genres = media_genres_text(item.clone())
-    let is_blocked = stream_not_interested_blocks_media(s.stream_data.clone(), item.clone())
-    let in_fav = stream_in_favorites(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
+    let tone = media_accent(item)
+    let title = media_title(item)
+    let yr = media_year(item)
+    let genres = media_genres_text(item)
+    let is_blocked = stream_not_interested_blocks_media(s.stream_data, item)
+    let in_fav = stream_in_favorites(s.stream_data, item.media_type, item.id) is .Some(_)
     let pw = width - 12.0
     let ph = pw * 1.5
     let root_style = v.style(ui.Style {
@@ -440,7 +440,7 @@ fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, popup_left:
                             }
                             v.space()
                         }
-                        fav_star_button_stream(mut v, "${key}_favbtn", in_fav, item.clone())
+                        fav_star_button_stream(mut v, "${key}_favbtn", in_fav, item)
                     }
                 }
             }
@@ -482,8 +482,33 @@ fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, popup_left:
     })
 }
 
-fn stream_grid(s: AppState, items: Vec<StreamMedia>, prefix: str, max_items: u64, mut v: ui.View<Msg>) {
-    let n = if items.len() < max_items { items.len() } else { max_items }
+fn stream_visible_indices(data: StreamData, items: Vec<StreamMedia>, max_items: u64) -> Vec<u64> {
+    let cap = if max_items == 0u64 || items.len() < max_items { items.len() } else { max_items }
+    let out: Vec<u64> = []
+    if data.not_interested_movies.len() == 0u64 {
+        for i in 0..cap { out.push(i) }
+        return out
+    }
+    for i in 0..items.len() {
+        if out.len() >= cap { break }
+        if !stream_not_interested_blocks_media(data, items[i]) { out.push(i) }
+    }
+    out
+}
+
+fn stream_visible_count(data: StreamData, items: Vec<StreamMedia>, max_items: u64) -> u64 {
+    let cap = if max_items == 0u64 || items.len() < max_items { items.len() } else { max_items }
+    if data.not_interested_movies.len() == 0u64 { return cap }
+    let n = 0u64
+    for i in 0..items.len() {
+        if n >= cap { break }
+        if !stream_not_interested_blocks_media(data, items[i]) { n += 1u64 }
+    }
+    n
+}
+
+fn stream_grid_indices(s: AppState, items: Vec<StreamMedia>, idxs: Vec<u64>, prefix: str, mut v: ui.View<Msg>) {
+    let n = idxs.len()
     if n == 0u64 { return }
     let vp_w = v.vp().w
     let usable = vp_w - 194.0 - 44.0
@@ -498,14 +523,26 @@ fn stream_grid(s: AppState, items: Vec<StreamMedia>, prefix: str, max_items: u64
     for r in 0..rows {
         v.row("${prefix}_r${r}", ui.Box { h: .Hug, gap: gap }) { mut v =>
             for c in 0..cols {
-                let idx = r * cols + c
-                if idx >= n { break }
-                let item = items[idx].clone()
+                let pos = r * cols + c
+                if pos >= n { break }
                 let popup_left = cols > 1u64 && c + 2u64 > cols
-                stream_card(s, item, card_w, "${prefix}_${idx}", popup_left, mut v)
+                let item_idx = idxs[pos]
+                stream_card(s, items[item_idx], card_w, "${prefix}_${pos}", popup_left, mut v)
             }
         }
     }
+}
+
+fn stream_grid(s: AppState, items: Vec<StreamMedia>, prefix: str, max_items: u64, mut v: ui.View<Msg>) {
+    let cap = if max_items == 0u64 || items.len() < max_items { items.len() } else { max_items }
+    let idxs: Vec<u64> = []
+    for i in 0..cap { idxs.push(i) }
+    stream_grid_indices(s, items, idxs, prefix, mut v)
+}
+
+fn stream_grid_filtered(s: AppState, items: Vec<StreamMedia>, prefix: str, max_items: u64, mut v: ui.View<Msg>) {
+    let idxs = stream_visible_indices(s.stream_data, items, max_items)
+    stream_grid_indices(s, items, idxs, prefix, mut v)
 }
 
 fn stream_card_skeleton(ticks: u64, width: f32, key: str, mut v: ui.View<Msg>) {
@@ -710,20 +747,20 @@ fn draw_stream_setup(s: AppState, mut v: ui.View<Msg>) {
 // ---------------- home ----------------
 
 fn draw_stream_hero(s: AppState, mut v: ui.View<Msg>) {
-    let vis_movies = stream_filter_not_interested(s.stream_data.clone(), s.stream_trending_movies.clone())
-    let count = stream_hero_count(vis_movies.len())
+    let idxs = stream_visible_indices(s.stream_data, s.stream_trending_movies, 0u64)
+    let count = stream_hero_count(idxs.len())
     if count == 0u64 { return }
     let idx = s.stream_hero_idx % count
-    let item = vis_movies[idx].clone()
-    let tone = media_accent(item.clone())
-    let title = media_title(item.clone())
+    let item = s.stream_trending_movies[idxs[idx]].clone()
+    let tone = media_accent(item)
+    let title = media_title(item)
     let overview = truncate(clean_text(item.overview.clone()), 260u64)
-    let yr = media_year(item.clone())
+    let yr = media_year(item)
     let typ = media_type_label(item.clone())
-    let genres = media_genres_text(item.clone())
-    let in_wl = stream_in_watchlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
-    let in_pl = stream_in_playlist(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
-    let in_fav = stream_in_favorites(s.stream_data.clone(), item.media_type.clone(), item.id) is .Some(_)
+    let genres = media_genres_text(item)
+    let in_wl = stream_in_watchlist(s.stream_data, item.media_type, item.id) is .Some(_)
+    let in_pl = stream_in_playlist(s.stream_data, item.media_type, item.id) is .Some(_)
+    let in_fav = stream_in_favorites(s.stream_data, item.media_type, item.id) is .Some(_)
     let top = ui.Color.over_srgb(c_panel(), tone, 0.15)
     let hero_st = v.style(ui.Style {
         gradient: .Some(ui.Gradient { from: top, to: c_panel(), vertical: false, rim_alpha: 0.38 }),
@@ -809,10 +846,10 @@ fn draw_stream_hero(s: AppState, mut v: ui.View<Msg>) {
 }
 
 fn draw_stream_row(s: AppState, title: str, sub: str, symbol: str, items: Vec<StreamMedia>, prefix: str, mut v: ui.View<Msg>) {
-    if items.len() == 0u64 { return }
+    if stream_visible_count(s.stream_data, items, 40u64) == 0u64 { return }
     v.col("row_${prefix}", ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
         stream_section_title(mut v, "row_head_${prefix}", symbol, title, sub)
-        stream_grid(s, items, prefix, 40u64, mut v)
+        stream_grid_filtered(s, items, prefix, 40u64, mut v)
     }
 }
 
@@ -1074,34 +1111,49 @@ fn ai_card_grid(s: AppState, items: Vec<AiSuggestion>, prefix: str, max_items: u
             for c in 0..cols {
                 let idx = r * cols + c
                 if idx >= n { break }
-                let sug = items[idx].clone()
                 let popup_left = cols > 1u64 && c + 2u64 > cols
-                ai_rich_card(s, sug, card_w, "${prefix}_${idx}", popup_left, mut v)
+                ai_rich_card(s, items[idx], card_w, "${prefix}_${idx}", popup_left, mut v)
             }
         }
     }
 }
 
 fn draw_ai_picks(s: AppState, mut v: ui.View<Msg>) {
+    let no_ni = s.stream_data.not_interested_movies.len() == 0u64
     if s.ai_suggestions.len() > 0u64 {
-        let picks = stream_filter_not_interested_suggestions(s.stream_data, s.ai_media, s.ai_suggestions)
-        if picks.len() > 0u64 {
-            let n = if picks.len() < 4u64 { picks.len() } else { 4u64 }
+        if no_ni {
+            let n = if s.ai_suggestions.len() < 4u64 { s.ai_suggestions.len() } else { 4u64 }
             stream_section_title(mut v, "ai_picks_title", "sparkles", "AI picks for you".clone(), "Daily suggestions from your AI subscription".clone())
-            ai_card_grid(s, picks, "ai_pick", n, mut v)
+            ai_card_grid(s, s.ai_suggestions, "ai_pick", n, mut v)
             v.spacer("ai_picks_gap", .Fill, .Fixed { pt: 4.0 })
+        } else {
+            let picks = stream_filter_not_interested_suggestions(s.stream_data, s.ai_media, s.ai_suggestions)
+            if picks.len() > 0u64 {
+                let n = if picks.len() < 4u64 { picks.len() } else { 4u64 }
+                stream_section_title(mut v, "ai_picks_title", "sparkles", "AI picks for you".clone(), "Daily suggestions from your AI subscription".clone())
+                ai_card_grid(s, picks, "ai_pick", n, mut v)
+                v.spacer("ai_picks_gap", .Fill, .Fixed { pt: 4.0 })
+            }
         }
     }
     if s.ai_collections.len() > 0u64 {
         let cn = if s.ai_collections.len() < 2u64 { s.ai_collections.len() } else { 2u64 }
         for ci in 0..cn {
-            let col = s.ai_collections[ci].clone()
-            let col_items = stream_filter_not_interested_suggestions(s.stream_data, s.ai_media, col.items)
-            if col_items.len() == 0u64 { continue }
-            let item_n = if col_items.len() < 4u64 { col_items.len() } else { 4u64 }
-            stream_section_title(mut v, "ai_col_${ci}_title", "sparkles", col.name.clone(), "AI mood collection".clone())
-            ai_card_grid(s, col_items, "ai_col_${ci}", item_n, mut v)
-            v.spacer("ai_col_${ci}_gap", .Fill, .Fixed { pt: 4.0 })
+            let col = s.ai_collections[ci]
+            if no_ni {
+                if col.items.len() == 0u64 { continue }
+                let item_n = if col.items.len() < 4u64 { col.items.len() } else { 4u64 }
+                stream_section_title(mut v, "ai_col_${ci}_title", "sparkles", col.name.clone(), "AI mood collection".clone())
+                ai_card_grid(s, col.items, "ai_col_${ci}", item_n, mut v)
+                v.spacer("ai_col_${ci}_gap", .Fill, .Fixed { pt: 4.0 })
+            } else {
+                let col_items = stream_filter_not_interested_suggestions(s.stream_data, s.ai_media, col.items)
+                if col_items.len() == 0u64 { continue }
+                let item_n = if col_items.len() < 4u64 { col_items.len() } else { 4u64 }
+                stream_section_title(mut v, "ai_col_${ci}_title", "sparkles", col.name.clone(), "AI mood collection".clone())
+                ai_card_grid(s, col_items, "ai_col_${ci}", item_n, mut v)
+                v.spacer("ai_col_${ci}_gap", .Fill, .Fixed { pt: 4.0 })
+            }
         }
     }
 }
@@ -1147,39 +1199,39 @@ fn draw_stream_home(s: AppState, mut v: ui.View<Msg>) {
             }
         } else {
             v.scroll("sh_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
-                let vis_movies = stream_filter_not_interested(s.stream_data.clone(), s.stream_trending_movies.clone())
-                let vis_top = stream_filter_not_interested(s.stream_data.clone(), s.stream_top_rated.clone())
-                let vis_rec = stream_filter_not_interested(s.stream_data.clone(), s.stream_recommended.clone())
+                let vis_movies_n = stream_visible_count(s.stream_data, s.stream_trending_movies, 0u64)
+                let vis_rec_n = stream_visible_count(s.stream_data, s.stream_recommended, 40u64)
+                let vis_top_n = stream_visible_count(s.stream_data, s.stream_top_rated, 40u64)
                 if !s.stream_error.is_empty() && any_data {
                     stream_warning_banner(mut v, "sh_warn", s.stream_error.clone(), "Retry", .StreamRefreshHome)
                 }
-                if vis_movies.len() > 0u64 {
+                if vis_movies_n > 0u64 {
                     draw_stream_hero(s, mut v)
                 } else if loading && (s.stream_home_row_bits & 1u64) == 0u64 {
                     draw_stream_hero_skeleton(s, mut v)
                 }
                 draw_ai_picks(s, mut v)
-                if vis_rec.len() > 0u64 {
-                    draw_stream_row(s, "Recommended for you".clone(), "Popular picks and your watch history".clone(), "sparkles", vis_rec, "rec", mut v)
+                if vis_rec_n > 0u64 {
+                    draw_stream_row(s, "Recommended for you".clone(), "Popular picks and your watch history".clone(), "sparkles", s.stream_recommended, "rec", mut v)
                 } else if loading && (s.stream_home_row_bits & 8u64) == 0u64 {
                     draw_stream_row_skeleton(s, "Recommended for you".clone(), "".clone(), "sparkles", "rec", 1u64, mut v)
                 }
-                if vis_movies.len() > 0u64 {
-                    draw_stream_row(s, "Trending Movies".clone(), "This week".clone(), "video.fill", vis_movies.clone(), "trm", mut v)
+                if vis_movies_n > 0u64 {
+                    draw_stream_row(s, "Trending Movies".clone(), "This week".clone(), "video.fill", s.stream_trending_movies, "trm", mut v)
                 } else if loading && (s.stream_home_row_bits & 1u64) == 0u64 {
                     draw_stream_row_skeleton(s, "Trending Movies".clone(), "".clone(), "video.fill", "trm", 1u64, mut v)
                 }
                 if s.stream_trending_tv.len() > 0u64 {
-                    draw_stream_row(s, "Trending TV Shows".clone(), "This week".clone(), "display", s.stream_trending_tv.clone(), "trt", mut v)
+                    draw_stream_row(s, "Trending TV Shows".clone(), "This week".clone(), "display", s.stream_trending_tv, "trt", mut v)
                 } else if loading && (s.stream_home_row_bits & 2u64) == 0u64 {
                     draw_stream_row_skeleton(s, "Trending TV Shows".clone(), "".clone(), "display", "trt", 1u64, mut v)
                 }
-                if vis_top.len() > 0u64 {
-                    draw_stream_row(s, "Top Rated".clone(), "All-time favourites".clone(), "star.fill", vis_top.clone(), "top", mut v)
+                if vis_top_n > 0u64 {
+                    draw_stream_row(s, "Top Rated".clone(), "All-time favourites".clone(), "star.fill", s.stream_top_rated, "top", mut v)
                 } else if loading && (s.stream_home_row_bits & 4u64) == 0u64 {
                     draw_stream_row_skeleton(s, "Top Rated".clone(), "".clone(), "star.fill", "top", 1u64, mut v)
                 }
-                if !loading && vis_movies.len() == 0u64 && s.stream_trending_tv.len() == 0u64 && vis_rec.len() == 0u64 && vis_top.len() == 0u64 {
+                if !loading && vis_movies_n == 0u64 && s.stream_trending_tv.len() == 0u64 && vis_rec_n == 0u64 && vis_top_n == 0u64 {
                     if s.stream_trending_movies.len() == 0u64 && s.stream_trending_tv.len() == 0u64 {
                         v.text("sh_empty", "No titles returned by TMDB yet. Press Refresh or check your API key in Settings.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
                     } else {
@@ -1233,15 +1285,15 @@ fn draw_stream_browse(s: AppState, mut v: ui.View<Msg>) {
                 if !s.stream_error.is_empty() && !s.stream_browse.is_empty() {
                     stream_warning_banner(mut v, "sb_warn", s.stream_error.clone(), "Retry", .StreamRetryBrowse)
                 }
-                let visible = stream_filter_not_interested(s.stream_data.clone(), s.stream_browse.clone())
-                if visible.is_empty() {
+                let visible_n = stream_visible_count(s.stream_data, s.stream_browse, 40u64)
+                if visible_n == 0u64 {
                     if s.stream_browse.is_empty() {
                         v.text("sb_empty", "No titles in this category yet. Press Refresh to load them.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
                     } else {
                         v.text("sb_empty", "Every title in this list is marked Not interested. Restore movies from My Library to see them again.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
                     }
                 } else {
-                    stream_grid(s, visible, "browse", 40u64, mut v)
+                    stream_grid_filtered(s, s.stream_browse, "browse", 40u64, mut v)
                 }
                 if s.stream_loading && !s.stream_browse.is_empty() {
                     v.spacer("sb_more_gap", .Fill, .Fixed { pt: 2.0 })
@@ -1575,7 +1627,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
             if s.local_chip == 4u64 { icon_pill(mut v, "ll_chip_fav", "star.fill", "Favorites and series favorites".clone(), c_warn(), 9.0) }
         }
         if !s.local_tonight.item.id.is_empty()
-            && !stream_not_interested_blocks_local(s.stream_data.clone(), s.local_tonight.item.clone()) {
+            && !stream_not_interested_blocks_local(s.stream_data, s.local_tonight.item) {
             let tpi = s.local_tonight.item.clone()
             let tpname = if tpi.kind == "episode" { "${tpi.series_name} S${tpi.season}E${tpi.episode}" } else if !tpi.title.is_empty() { tpi.title.clone() } else { tpi.base_name.clone() }
             let tpst = v.style(ui.Style {
@@ -1689,7 +1741,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
 
 fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
-    let local_hits = local_filter_items_with(s.local_items.clone(), s.stream_submitted.clone(), s.search_aliases.clone())
+    let local_hits = local_filter_items_with(s.local_items, s.stream_submitted, s.search_aliases)
     let sub = if s.stream_searching && s.stream_results.len() > 0u64 {
         "${s.stream_results.len()} results so far - still searching TMDB for \"${truncate(s.stream_submitted.clone(), 30u64)}\"...".clone()
     } else if s.stream_searching {
@@ -1861,9 +1913,9 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
             if s.stream_data.history.len() > 0u64 {
                 stream_section_title(mut v, "sl_hist_title", "clock", "Continue Watching & History".clone(), "Newest first".clone())
                 for i in 0..s.stream_data.history.len() {
-                    let h = s.stream_data.history[i].clone()
-                    let title = media_title(h.media.clone())
-                    let watched = stream_is_watched(s.stream_data.clone(), h.key.clone())
+                    let h = s.stream_data.history[i]
+                    let title = media_title(h.media)
+                    let watched = stream_is_watched(s.stream_data, h.key)
                     let st = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hover()), border_w: 1.0, border: .Some(c_border()), hover_border: .Some(c_border_hi()), radius: 10.0, pad: ui.Insets.xy(9.0, 7.0), animate: true })
                     v.row("sl_hist_${i}", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: st }) { mut v =>
                         stream_poster_box(s, h.media.poster_path.clone(), 34.0, 51.0, 6.0, "sl_hposter_${i}", mut v)
@@ -1887,11 +1939,11 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
                                 let pct = (pfrac * 100.0 + 0.5).to_u64()
                                 v.row("sl_progrow_${i}", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                                     ui.kit.progress_bar(mut v, "sl_prog_${i}", pfrac, 200.0, .Dark)
-                                    let ptxt = "${pct}%  ·  ${format_clock_ms(h.progress_ms)} / ${format_clock_ms(h.duration_ms)}  ·  via ${stream_source_label(s.stream_data.source.clone())}".clone()
+                                    let ptxt = "${pct}%  ·  ${format_clock_ms(h.progress_ms)} / ${format_clock_ms(h.duration_ms)}  ·  via ${stream_source_label(s.stream_data.source)}".clone()
                                     v.text("sl_progtxt", ptxt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
                                 }
                             } else {
-                                let sub_txt = "Watched ${when}  ·  via ${stream_source_label(s.stream_data.source.clone())}".clone()
+                                let sub_txt = "Watched ${when}  ·  via ${stream_source_label(s.stream_data.source)}".clone()
                                 v.text("sub", sub_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
                             }
                         }
@@ -1903,15 +1955,15 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
             }
             if s.stream_data.favorites.len() > 0u64 {
                 stream_section_title(mut v, "sl_fav_title", "star.fill", "Favorites".clone(), "${s.stream_data.favorites.len()} favorites".clone())
-                stream_grid(s, s.stream_data.favorites.clone(), "favorites", 32u64, mut v)
+                stream_grid(s, s.stream_data.favorites, "favorites", 32u64, mut v)
             }
             if s.stream_data.watchlist.len() > 0u64 {
                 stream_section_title(mut v, "sl_wl_title", "clock", "Watch Later".clone(), "${s.stream_data.watchlist.len()} saved".clone())
-                stream_grid(s, s.stream_data.watchlist.clone(), "watchlist", 32u64, mut v)
+                stream_grid(s, s.stream_data.watchlist, "watchlist", 32u64, mut v)
             }
             if s.stream_data.playlist.len() > 0u64 {
                 stream_section_title(mut v, "sl_pl_title", "play.circle", "Playlist".clone(), "${s.stream_data.playlist.len()} titles".clone())
-                stream_grid(s, s.stream_data.playlist.clone(), "playlist", 32u64, mut v)
+                stream_grid(s, s.stream_data.playlist, "playlist", 32u64, mut v)
             }
             if s.stream_data.not_interested_movies.len() > 0u64 {
                 v.row("sl_ni_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -1952,16 +2004,16 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
 // ---------------- details ----------------
 
 fn stream_cast_row(s: AppState, details: StreamDetails, loading: bool, mut v: ui.View<Msg>) {
-    let cast = details.credits.cast.clone()
-    let n = if cast.len() < 6u64 { cast.len() } else { 6u64 }
+    let cast_n = details.credits.cast.len()
+    let n = if cast_n < 6u64 { cast_n } else { 6u64 }
     if n == 0u64 {
         if loading { stream_cast_skeleton(s, "sd_cast_sk", mut v) }
         return
     }
-    stream_section_title(mut v, "sd_cast_title", "star.fill", "Top Cast".clone(), details.director.clone())
+    stream_section_title(mut v, "sd_cast_title", "star.fill", "Top Cast".clone(), details.director)
     v.row("sd_cast_row", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
         for i in 0..n {
-            let c = cast[i].clone()
+            let c = details.credits.cast[i]
             let cast_st = v.style(ui.Style {
                 bg: .None,
                 hover_bg: .Some(c_card_hover()),
@@ -1976,16 +2028,16 @@ fn stream_cast_row(s: AppState, details: StreamDetails, loading: bool, mut v: ui
             v.col("sd_cast_${i}", ui.Box { w: .Fixed { pt: 133.0 }, h: .Hug, gap: 3.0, align: .Center, style: cast_st }) { mut v =>
                 v.on_click(Msg.StreamOpenPerson(c.clone()))
                 v.describe_click_label("View ${c.name} movies and TV shows")
-                stream_profile_box(s, c.profile_path.clone(), 52.0, 72.0, 8.0, "sd_prof_${i}", mut v)
-                v.text("nm", truncate(c.name.clone(), 22u64), ts(mut v, 11.0, ui.FACE_SEMIBOLD, c_text()))
-                v.text("ch", truncate(c.character.clone(), 24u64), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+                stream_profile_box(s, c.profile_path, 52.0, 72.0, 8.0, "sd_prof_${i}", mut v)
+                v.text("nm", truncate(c.name, 22u64), ts(mut v, 11.0, ui.FACE_SEMIBOLD, c_text()))
+                v.text("ch", truncate(c.character, 24u64), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
             }
         }
     }
 }
 
 fn draw_stream_details_skeleton(s: AppState, mut v: ui.View<Msg>) {
-    let media = s.stream_selected.clone()
+    let media = s.stream_selected
     let tv = media.media_type == "tv"
     let t = s.ticks
     let title = media_title(media.clone())
@@ -2078,25 +2130,25 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                 if !s.stream_details_error.is_empty() {
                     stream_warning_banner(mut v, "sd_warn", s.stream_details_error.clone(), "Retry", .StreamRetryDetails)
                 }
-                let d = s.stream_details.clone()
-                let media = s.stream_selected.clone()
+                let d = s.stream_details
+                let media = s.stream_selected
                 let tv = media.media_type == "tv"
-                let title = stream_detail_title(d.clone())
+                let title = stream_detail_title(d)
                 let typ = if tv { "TV Series".clone() } else { "Movie".clone() }
-                let yr = stream_detail_year(d.clone())
-                let runtime = stream_runtime_text(d.clone())
-                let genres = stream_genres_text(d.clone())
-                let overview = truncate(clean_text(d.overview.clone()), 520u64)
-                let in_wl = stream_in_watchlist(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
-                let in_fav = stream_in_favorites(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
-                let ni_idx = stream_not_interested_index_for_media(s.stream_data.clone(), media.clone())
+                let yr = stream_detail_year(d)
+                let runtime = stream_runtime_text(d)
+                let genres = stream_genres_text(d)
+                let overview = truncate(clean_text(d.overview), 520u64)
+                let in_wl = stream_in_watchlist(s.stream_data, media.media_type, media.id) is .Some(_)
+                let in_fav = stream_in_favorites(s.stream_data, media.media_type, media.id) is .Some(_)
+                let ni_idx = stream_not_interested_index_for_media(s.stream_data, media)
                 let ni_blocked = ni_idx is .Some(_)
                 let wl_label = if in_wl { "In Watch Later" } else { "Add to Watch Later" }
-                let movie_watched = !tv && stream_is_watched(s.stream_data.clone(), watch_key("movie".clone(), media.id, 0u64, 0u64))
-                let local_copy = !tv && local_library_match_movie(s.local_items.clone(), media.clone()) is .Some(_)
+                let movie_watched = !tv && stream_is_watched(s.stream_data, watch_key("movie".clone(), media.id, 0u64, 0u64))
+                let local_copy = !tv && local_library_match_movie(s.local_items, media) is .Some(_)
                 let dl_busy = !tv && s.movie_dl_pending && s.stream_selected.id == media.id
                 let score = format_score(d.vote_average)
-                let tagline = clean_text(d.tagline.clone())
+                let tagline = clean_text(d.tagline)
                 let watch_ep = if tv {
                     if s.stream_episodes.len() > 0u64 { s.stream_episodes[0u64].episode_number } else { 1u64 }
                 } else { 0u64 }
@@ -2126,7 +2178,7 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                                 icon_pill(mut v, "sd_runtime", "play.circle", runtime, c_muted(), 10.0)
                             }
                             if !d.status.is_empty() {
-                                icon_pill(mut v, "sd_status", "info.circle", truncate(d.status.clone(), 18u64), c_muted(), 10.0)
+                                icon_pill(mut v, "sd_status", "info.circle", truncate(d.status, 18u64), c_muted(), 10.0)
                             }
                             if !tv && ni_blocked {
                                 icon_pill(mut v, "sd_ni_pill", "eye.slash", "Not interested", c_warn(), 10.0)
@@ -2169,7 +2221,7 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                                 action_button(mut v, "sd_watched", if movie_watched { "checkmark.circle.fill" } else { "checkmark" }, if movie_watched { "Watched" } else { "Mark watched" }, .Hug, 32.0, if movie_watched { 4u64 } else { 1u64 }, .StreamToggleWatched { season: 0u64, episode: 0u64 })
                             }
                         }
-                        let src_lbl = stream_source_label(s.stream_data.source.clone())
+                        let src_lbl = stream_source_label(s.stream_data.source)
                         let hint = if tv {
                             "Source: ${src_lbl} (gear changes it). Pick an episode below to watch or track progress.".clone()
                         } else {
@@ -2258,7 +2310,7 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                         for i in 0..s.stream_episodes.len() {
                             let ep = s.stream_episodes[i].clone()
                             let ep_key = watch_key("tv".clone(), media.id, s.stream_season, ep.episode_number)
-                            let ep_watched = stream_is_watched(s.stream_data.clone(), ep_key)
+                            let ep_watched = stream_is_watched(s.stream_data, ep_key)
                             let ep_st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0), animate: true })
                             v.row("sd_ep_${i}", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: ep_st }) { mut v =>
                                 let num_st = v.style(ui.Style { bg: .Some(c_accent().scale_alpha(0.14)), radius: 8.0, pad: ui.Insets.xy(8.0, 6.0) })
@@ -2300,31 +2352,31 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
                 // Cast
-                stream_cast_row(s, d.clone(), s.stream_details_loading, mut v)
+                stream_cast_row(s, d, s.stream_details_loading, mut v)
                 // Collection
-                let col_items = stream_filter_not_interested(s.stream_data.clone(), d.collection_items.clone())
-                if col_items.len() > 0u64 {
+                let col_n = stream_visible_count(s.stream_data, d.collection_items, 24u64)
+                if col_n > 0u64 {
                     let cname = if d.collection_name.is_empty() { "Collection".clone() } else { d.collection_name.clone() }
                     stream_section_title(mut v, "sd_col_title", "doc.on.doc", "Part of ${cname}", "".clone())
-                    stream_grid(s, col_items, "sd_col", 24u64, mut v)
+                    stream_grid_filtered(s, d.collection_items, "sd_col", 24u64, mut v)
                 } else if s.stream_details_collection_loading && d.belongs_to_collection is .Some(_) {
                     let cname = if d.collection_name.is_empty() { "Collection".clone() } else { d.collection_name.clone() }
                     stream_section_title(mut v, "sd_col_sk_title", "doc.on.doc", "Part of ${cname}", "Loading collection...".clone())
                     stream_grid_skeleton_rows(s, 1u64, "sd_col_sk", mut v)
                 }
                 // Recommendations / similar
-                let rec_items = stream_filter_not_interested(s.stream_data.clone(), d.recommendations.results.clone())
-                if rec_items.len() > 0u64 {
+                let rec_n = stream_visible_count(s.stream_data, d.recommendations.results, 24u64)
+                if rec_n > 0u64 {
                     stream_section_title(mut v, "sd_rec_title", "sparkles", "Recommended for you".clone(), "".clone())
-                    stream_grid(s, rec_items, "sd_rec", 24u64, mut v)
+                    stream_grid_filtered(s, d.recommendations.results, "sd_rec", 24u64, mut v)
                 } else if s.stream_details_loading {
                     stream_section_title(mut v, "sd_rec_sk_title", "sparkles", "Recommended for you".clone(), "Loading...".clone())
                     stream_grid_skeleton_rows(s, 1u64, "sd_rec_sk", mut v)
                 }
-                let sim_items = stream_filter_not_interested(s.stream_data.clone(), d.similar.results.clone())
-                if sim_items.len() > 0u64 {
+                let sim_n = stream_visible_count(s.stream_data, d.similar.results, 24u64)
+                if sim_n > 0u64 {
                     stream_section_title(mut v, "sd_sim_title", "video.fill", "More like this".clone(), "".clone())
-                    stream_grid(s, sim_items, "sd_sim", 24u64, mut v)
+                    stream_grid_filtered(s, d.similar.results, "sd_sim", 24u64, mut v)
                 } else if s.stream_details_loading {
                     stream_section_title(mut v, "sd_sim_sk_title", "video.fill", "More like this".clone(), "Loading...".clone())
                     stream_grid_skeleton_rows(s, 1u64, "sd_sim_sk", mut v)
@@ -2376,12 +2428,12 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
             v.space()
             if !s.player_trailer {
                 if !s.player_local_id.is_empty() {
-                    match local_item_by_id(s.local_items.clone(), s.player_local_id.clone()) {
+                    match local_item_by_id(s.local_items, s.player_local_id) {
                         .Some(li) => action_button(mut v, "pl_fav_local", if li.favorite { "star.fill" } else { "star" }, if li.favorite { "Favorited" } else { "Favorite" }, .Hug, 32.0, if li.favorite { 4u64 } else { 1u64 }, .LocalToggleFavorite(li)),
                         .None => (),
                     }
                 } else if s.stream_selected.id != 0u64 {
-                    let pfav = stream_in_favorites(s.stream_data.clone(), s.stream_selected.media_type.clone(), s.stream_selected.id) is .Some(_)
+                    let pfav = stream_in_favorites(s.stream_data, s.stream_selected.media_type, s.stream_selected.id) is .Some(_)
                     action_button(mut v, "pl_fav_stream", if pfav { "star.fill" } else { "star" }, if pfav { "Favorited" } else { "Favorite" }, .Hug, 32.0, if pfav { 4u64 } else { 1u64 }, .StreamToggleFavorite)
                 }
             }
@@ -2566,8 +2618,8 @@ fn netflix_chart_card(s: AppState, item: NetflixTopItem, is_tv: bool, width: f32
         animate: true,
     })
     let title = item.title.clone()
-    let sub = netflix_item_subtitle(item.clone(), is_tv)
-    let metric = netflix_item_metric(item.clone(), is_tv)
+    let sub = netflix_item_subtitle(item, is_tv)
+    let metric = netflix_item_metric(item, is_tv)
     let poster_path = if item.tmdb_matched { item.tmdb.poster_path.clone() } else { "".clone() }
     v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: card_h }, gap: 4.0, style: content_st }) { mut v =>
         v.on_click(Msg.StreamOpenNetflixItem(item.clone()))
@@ -2579,7 +2631,7 @@ fn netflix_chart_card(s: AppState, item: NetflixTopItem, is_tv: bool, width: f32
                     poster_badge(mut v, "rank", "", "#${item.rank}", tone)
                     v.space()
                     if item.tmdb_matched && item.tmdb.id > 0u64 {
-                        poster_badge(mut v, "type", if is_tv { "display" } else { "video.fill" }, media_type_label(item.tmdb.clone()), tone)
+                        poster_badge(mut v, "type", if is_tv { "display" } else { "video.fill" }, media_type_label(item.tmdb), tone)
                     }
                 }
                 v.space()
@@ -2619,8 +2671,7 @@ fn netflix_chart_grid(s: AppState, items: Vec<NetflixTopItem>, prefix: str, is_t
             for c in 0..cols {
                 let idx = r * cols + c
                 if idx >= n { break }
-                let item = items[idx].clone()
-                netflix_chart_card(s, item, is_tv, card_w, tone, "${prefix}_${idx}", mut v)
+                netflix_chart_card(s, items[idx], is_tv, card_w, tone, "${prefix}_${idx}", mut v)
             }
         }
     }
@@ -2697,7 +2748,7 @@ fn netflix_chart_skeleton(s: AppState, key: str, title: str, sub: str, symbol: s
 fn draw_stream_netflix(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
     let tone = netflix_tone()
-    let d = s.netflix_data.clone()
+    let d = s.netflix_data
     let has_data = d.movies_worldwide.len() > 0u64 || d.tv_worldwide.len() > 0u64
         || d.movies_malaysia.len() > 0u64 || d.tv_malaysia.len() > 0u64
     let updated = netflix_updated_text(d.fetched_at, s.now_secs)
@@ -2768,10 +2819,10 @@ fn draw_stream_netflix(s: AppState, mut v: ui.View<Msg>) {
                 let tv_tone = ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
                 let ww_week = if d.week.is_empty() { "latest".clone() } else { d.week.clone() }
                 let my_week = if d.malaysia_week.is_empty() { "latest".clone() } else { d.malaysia_week.clone() }
-                netflix_chart_section(s, "nf_ww_movies", "Movies - Worldwide", "Global films merged from English and Non-English charts by weekly views  -  week ${ww_week}", "video.fill", d.movies_worldwide.clone(), false, movies_tone, mut v)
-                netflix_chart_section(s, "nf_ww_tv", "TV Series - Worldwide", "Global series merged from English and Non-English charts by weekly views  -  week ${ww_week}", "display", d.tv_worldwide.clone(), true, tv_tone, mut v)
-                netflix_chart_section(s, "nf_my_movies", "Movies - Malaysia", "Malaysia country chart  -  week ${my_week}", "video.fill", d.movies_malaysia.clone(), false, movies_tone, mut v)
-                netflix_chart_section(s, "nf_my_tv", "TV Series - Malaysia", "Malaysia country chart  -  week ${my_week}", "display", d.tv_malaysia.clone(), true, tv_tone, mut v)
+                netflix_chart_section(s, "nf_ww_movies", "Movies - Worldwide", "Global films merged from English and Non-English charts by weekly views  -  week ${ww_week}", "video.fill", d.movies_worldwide, false, movies_tone, mut v)
+                netflix_chart_section(s, "nf_ww_tv", "TV Series - Worldwide", "Global series merged from English and Non-English charts by weekly views  -  week ${ww_week}", "display", d.tv_worldwide, true, tv_tone, mut v)
+                netflix_chart_section(s, "nf_my_movies", "Movies - Malaysia", "Malaysia country chart  -  week ${my_week}", "video.fill", d.movies_malaysia, false, movies_tone, mut v)
+                netflix_chart_section(s, "nf_my_tv", "TV Series - Malaysia", "Malaysia country chart  -  week ${my_week}", "display", d.tv_malaysia, true, tv_tone, mut v)
                 let note = "Source: official Netflix Tudum Top 10 TSV (all-weeks-global.tsv and all-weeks-countries.tsv; the countries file is mirrored on GitHub for faster downloads). Zero API cost. Charts auto-refresh every 12 hours and fall back to the local cache offline. Posters and metadata are enriched from TMDB when a free API key is set.".clone()
                 v.text("nf_note", note, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
                 if s.stream_data.api_key.is_empty() {
@@ -2918,14 +2969,17 @@ fn draw_stream_person(s: AppState, mut v: ui.View<Msg>) {
                 if !s.stream_person_error.is_empty() {
                     stream_warning_banner(mut v, "sp_warn", s.stream_person_error.clone(), "Retry", .StreamRetryPerson)
                 }
-                let p = s.stream_person.clone()
-                let movie_credits: Vec<StreamMedia> = []
-                let tv_credits: Vec<StreamMedia> = []
-                for c in s.stream_person_credits {
-                    if c.media_type == "movie" { movie_credits.push(c.clone()) }
-                    else if c.media_type == "tv" { tv_credits.push(c.clone()) }
+                let p = s.stream_person
+                let movie_idxs: Vec<u64> = []
+                let tv_idxs: Vec<u64> = []
+                for ci in 0..s.stream_person_credits.len() {
+                    let c = s.stream_person_credits[ci]
+                    if c.media_type == "movie" {
+                        if movie_idxs.len() < 40u64 && !stream_not_interested_blocks_media(s.stream_data, c) { movie_idxs.push(ci) }
+                    } else if c.media_type == "tv" {
+                        if tv_idxs.len() < 40u64 { tv_idxs.push(ci) }
+                    }
                 }
-                let movies = stream_filter_not_interested(s.stream_data.clone(), movie_credits)
                 let hero_st = v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_border()), radius: 14.0, pad: ui.Insets.all(12.0), fade_enter: true, animate: true })
                 v.row("sp_hero", ui.Box { h: .Hug, align: .Start, gap: 14.0, style: hero_st }) { mut v =>
                     stream_person_photo_box(s, p.profile_path.clone(), 132.0, 198.0, 10.0, "sp_photo", mut v)
@@ -2940,8 +2994,8 @@ fn draw_stream_person(s: AppState, mut v: ui.View<Msg>) {
                             if !p.place_of_birth.is_empty() {
                                 icon_pill(mut v, "sp_place", "mappin.and.ellipse", truncate(p.place_of_birth.clone(), 28u64), c_muted(), 10.0)
                             }
-                            icon_pill(mut v, "sp_movie_count", "video.fill", "${movies.len()} movies", c_good(), 10.0)
-                            icon_pill(mut v, "sp_tv_count", "display", "${tv_credits.len()} TV", c_accent2(), 10.0)
+                            icon_pill(mut v, "sp_movie_count", "video.fill", "${movie_idxs.len()} movies", c_good(), 10.0)
+                            icon_pill(mut v, "sp_tv_count", "display", "${tv_idxs.len()} TV", c_accent2(), 10.0)
                         }
                         let nm = if !p.name.is_empty() { p.name.clone() } else if !s.stream_person_cast.name.is_empty() { s.stream_person_cast.name.clone() } else { "Cast member".clone() }
                         v.text("sp_name", truncate(nm, 64u64), ts(mut v, 21.0, ui.FACE_SEMIBOLD, c_text()))
@@ -2962,21 +3016,21 @@ fn draw_stream_person(s: AppState, mut v: ui.View<Msg>) {
                         }
                     }
                 }
-                if movies.len() > 0u64 {
-                    stream_section_title(mut v, "sp_movies_title", "video.fill", "Movies".clone(), "${movies.len()} credits".clone())
-                    stream_grid(s, movies.clone(), "sp_movies", 40u64, mut v)
+                if movie_idxs.len() > 0u64 {
+                    stream_section_title(mut v, "sp_movies_title", "video.fill", "Movies".clone(), "${movie_idxs.len()} credits".clone())
+                    stream_grid_indices(s, s.stream_person_credits, movie_idxs, "sp_movies", mut v)
                 } else if loading {
                     stream_section_title(mut v, "sp_movies_sk_title", "video.fill", "Movies".clone(), "Loading...".clone())
                     stream_grid_skeleton_rows(s, 1u64, "sp_movies_sk", mut v)
                 }
-                if tv_credits.len() > 0u64 {
-                    stream_section_title(mut v, "sp_tv_title", "display", "TV Shows".clone(), "${tv_credits.len()} credits".clone())
-                    stream_grid(s, tv_credits.clone(), "sp_tv", 40u64, mut v)
+                if tv_idxs.len() > 0u64 {
+                    stream_section_title(mut v, "sp_tv_title", "display", "TV Shows".clone(), "${tv_idxs.len()} credits".clone())
+                    stream_grid_indices(s, s.stream_person_credits, tv_idxs, "sp_tv", mut v)
                 } else if loading {
                     stream_section_title(mut v, "sp_tv_sk_title", "display", "TV Shows".clone(), "Loading...".clone())
                     stream_grid_skeleton_rows(s, 1u64, "sp_tv_sk", mut v)
                 }
-                if movies.len() == 0u64 && tv_credits.len() == 0u64 && !loading {
+                if movie_idxs.len() == 0u64 && tv_idxs.len() == 0u64 && !loading {
                     v.text("sp_empty", "No movies or TV shows were found for this person.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
                 }
                 v.spacer("sp_bottom", .Fill, .Fixed { pt: 10.0 })
@@ -3237,11 +3291,11 @@ pub fn draw_stream_overlay(s: AppState, mut v: ui.View<Msg>) {
     let title = media_title(media.clone())
     let yr = media_year(media.clone())
     let typ = media_type_label(media.clone())
-    let in_wl = stream_in_watchlist(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
-    let in_pl = stream_in_playlist(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
-    let in_fav = stream_in_favorites(s.stream_data.clone(), media.media_type.clone(), media.id) is .Some(_)
+    let in_wl = stream_in_watchlist(s.stream_data, media.media_type, media.id) is .Some(_)
+    let in_pl = stream_in_playlist(s.stream_data, media.media_type, media.id) is .Some(_)
+    let in_fav = stream_in_favorites(s.stream_data, media.media_type, media.id) is .Some(_)
     let movie = !media_is_tv(media.clone())
-    let ni_idx = stream_not_interested_index_for_media(s.stream_data.clone(), media.clone())
+    let ni_idx = stream_not_interested_index_for_media(s.stream_data, media)
     let vp = v.vp()
     let menu_w = 268.0
     let est_h = if movie { 410.0 } else { 372.0 }

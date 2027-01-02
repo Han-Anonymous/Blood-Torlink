@@ -703,3 +703,14 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] **Regression coverage:** added a Blood unit test covering newest-seed ordering, duplicate-title dedupe, start-only event skipping and per-seed recommendation output.
 - [x] **Verification:** `blood check`, `blood test --offline` (69/69), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_favorites_interop.ps1`, `scripts/test_peer_interop.ps1` PASS. Isolated Local Library wheel benchmark (1,758 watch-history events, 5 library items, identical 12-notch scroll): process CPU dropped from ~1,281 ms (`v0.12.42`, saturated) to ~62 ms (`v0.12.43`), while content scrolled to the same position.
 - Release version: **0.12.43**.
+
+---
+
+# v0.12.44 - smooth scrolling across every screen
+
+- [x] **Stats & Insights scroll/refresh optimization:** `stats_summarize_between` now runs a single pass with top-K recent-event selection (no full-history sort or vector cloning), `Set`-backed started/completed keys, index-based bucket/item sorting and clean bucket updates; recommendation rows, Wrapped summaries, storage/cleanup lists and the local pool are cached in `AppState` keyed by a state fingerprint and refreshed only when events/library/not-interested data or the selected range changes. Stats screen idle CPU dropped from ~1,016 ms/s to ~16 ms/s and scrolling from ~1,453 ms to ~16 ms over the same benchmark window.
+- [x] **Stream & UI draw-path cleanup:** stream grids now use index-based filtered views instead of cloning whole media lists; Home, Browse, Details, Person, My Library, Netflix, AI picks, search results and palette screens avoid per-frame full `StreamData`/`StreamDetails`/`StreamMedia` clones; favorites/watchlist/playlist lookups read entries in place and not-interested checks exit immediately when no titles are hidden.
+- [x] **Periodic refresh gating:** watch-history reloads and collection rebuilds check file modification stamps and skip unchanged work; heavy periodic maintenance (history reload, collections refresh, local scan, state sync, search analytics, Seerr requests) defers while the scroll spring is actively animating so wheel/trackpad scrolling never collides with background UI-thread work.
+- [x] **Regression coverage:** added Blood tests for `stats_summarize_between` range filtering, stable recent ordering/limit (36), Wrapped output, and cleanup/largest-item ordering; existing search/filter/recommendation tests remain green.
+- [x] **Verification:** `blood check`, `blood test --offline` (71/71), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_favorites_interop.ps1`, `scripts/test_peer_interop.ps1` PASS. Isolated-profile scroll benchmarks (12 notch wheel scroll): Stats 1,453 ms -> 16 ms CPU; Discover 109 ms -> 31 ms; My Library 31 ms; Local Library 16-78 ms; Netflix 62 ms; settings/overlays/AI pages all <=47 ms over ~1.3-2 s windows.
+- Release version: **0.12.44**.

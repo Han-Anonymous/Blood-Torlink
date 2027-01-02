@@ -690,14 +690,14 @@ pub fn stream_imdb_id(details: StreamDetails) -> str {
 
 pub fn stream_in_watchlist(data: StreamData, media_type: str, id: u64) -> Option<u64> {
     for i in 0..data.watchlist.len() {
-        let m = data.watchlist[i].clone()
+        let m = data.watchlist[i]
         if m.id == id && m.media_type == media_type { return .Some(i) }
     }
     .None
 }
 
 pub fn stream_toggle_watchlist(mut data: StreamData, media: StreamMedia) -> bool {
-    match stream_in_watchlist(data.clone(), media.media_type.clone(), media.id) {
+    match stream_in_watchlist(data, media.media_type, media.id) {
         .Some(i) => {
             let kept: Vec<StreamMedia> = []
             for k in 0..data.watchlist.len() {
@@ -717,14 +717,14 @@ pub fn stream_toggle_watchlist(mut data: StreamData, media: StreamMedia) -> bool
 
 pub fn stream_in_playlist(data: StreamData, media_type: str, id: u64) -> Option<u64> {
     for i in 0..data.playlist.len() {
-        let m = data.playlist[i].clone()
+        let m = data.playlist[i]
         if m.id == id && m.media_type == media_type { return .Some(i) }
     }
     .None
 }
 
 pub fn stream_toggle_playlist(mut data: StreamData, media: StreamMedia) -> bool {
-    match stream_in_playlist(data.clone(), media.media_type.clone(), media.id) {
+    match stream_in_playlist(data, media.media_type, media.id) {
         .Some(i) => {
             let kept: Vec<StreamMedia> = []
             for k in 0..data.playlist.len() {
@@ -744,14 +744,14 @@ pub fn stream_toggle_playlist(mut data: StreamData, media: StreamMedia) -> bool 
 
 pub fn stream_in_favorites(data: StreamData, media_type: str, id: u64) -> Option<u64> {
     for i in 0..data.favorites.len() {
-        let m = data.favorites[i].clone()
+        let m = data.favorites[i]
         if m.id == id && m.media_type == media_type { return .Some(i) }
     }
     .None
 }
 
 pub fn stream_toggle_favorites(mut data: StreamData, media: StreamMedia) -> bool {
-    match stream_in_favorites(data.clone(), media.media_type.clone(), media.id) {
+    match stream_in_favorites(data, media.media_type, media.id) {
         .Some(i) => {
             let kept: Vec<StreamMedia> = []
             for k in 0..data.favorites.len() {
@@ -891,7 +891,7 @@ fn not_interested_entry_matches(entry: NotInterestedMovie, media_type: str, id: 
     if entry.id > 0u64 && id > 0u64 {
         return entry.id == id
     }
-    let a = not_interested_norm_title(entry.title.clone())
+    let a = not_interested_norm_title(entry.title)
     let b = not_interested_norm_title(title)
     if a.is_empty() || b.is_empty() || a != b { return false }
     not_interested_year_matches(entry.year, year)
@@ -907,6 +907,7 @@ pub fn stream_not_interested_index(entry_list: Vec<NotInterestedMovie>, media_ty
 }
 
 pub fn stream_not_interested_index_for_media(data: StreamData, media: StreamMedia) -> Option<u64> {
+    if data.not_interested_movies.len() == 0u64 { return .None }
     stream_not_interested_index(
         data.not_interested_movies,
         media.media_type,
@@ -917,11 +918,13 @@ pub fn stream_not_interested_index_for_media(data: StreamData, media: StreamMedi
 }
 
 pub fn stream_not_interested_blocks_media(data: StreamData, media: StreamMedia) -> bool {
+    if data.not_interested_movies.len() == 0u64 { return false }
     stream_not_interested_index_for_media(data, media) is .Some(_)
 }
 
 pub fn stream_not_interested_index_for_text(data: StreamData, title: str, year: u64) -> Option<u64> {
-    stream_not_interested_index(data.not_interested_movies.clone(), "movie".clone(), 0u64, title, year)
+    if data.not_interested_movies.len() == 0u64 { return .None }
+    stream_not_interested_index(data.not_interested_movies, "movie", 0u64, title, year)
 }
 
 pub fn stream_not_interested_from_media(media: StreamMedia, now: u64) -> NotInterestedMovie {
@@ -948,7 +951,7 @@ pub fn stream_not_interested_from_suggestion(title: str, year: u64, now: u64) ->
 pub fn stream_not_interested_add(mut data: StreamData, entry: NotInterestedMovie) -> bool {
     if entry.media_type != "movie" { return false }
     if entry.id == 0u64 && entry.title.trim().is_empty() { return false }
-    if stream_not_interested_index(data.not_interested_movies.clone(), entry.media_type.clone(), entry.id, entry.title.clone(), entry.year) is .Some(_) {
+    if stream_not_interested_index(data.not_interested_movies, entry.media_type, entry.id, entry.title, entry.year) is .Some(_) {
         return false
     }
     let clean = NotInterestedMovie {
@@ -982,8 +985,12 @@ pub fn stream_not_interested_clear(mut data: StreamData) -> u64 {
 
 pub fn stream_filter_not_interested(data: StreamData, list: Vec<StreamMedia>) -> Vec<StreamMedia> {
     let out: Vec<StreamMedia> = []
+    if data.not_interested_movies.len() == 0u64 {
+        for m in list { out.push(m.clone()) }
+        return out
+    }
     for m in list {
-        if !stream_not_interested_blocks_media(data.clone(), m.clone()) {
+        if !stream_not_interested_blocks_media(data, m) {
             out.push(m.clone())
         }
     }
@@ -992,6 +999,7 @@ pub fn stream_filter_not_interested(data: StreamData, list: Vec<StreamMedia>) ->
 
 pub fn stream_not_interested_blocks_suggestion(data: StreamData, resolved: Vec<AiResolved>, sug: AiSuggestion) -> bool {
     if sug.media_type != "movie" { return false }
+    if data.not_interested_movies.len() == 0u64 { return false }
     let rkey = ai_media_key(sug.title, sug.year, sug.media_type)
     let rmedia = StreamMedia {}
     let has_rmedia = false
@@ -1021,6 +1029,10 @@ pub fn stream_not_interested_blocks_suggestion(data: StreamData, resolved: Vec<A
 
 pub fn stream_filter_not_interested_suggestions(data: StreamData, resolved: Vec<AiResolved>, list: Vec<AiSuggestion>) -> Vec<AiSuggestion> {
     let out: Vec<AiSuggestion> = []
+    if data.not_interested_movies.len() == 0u64 {
+        for sug in list { out.push(sug.clone()) }
+        return out
+    }
     for sug in list {
         if !stream_not_interested_blocks_suggestion(data, resolved, sug) {
             out.push(sug.clone())
@@ -1031,6 +1043,7 @@ pub fn stream_filter_not_interested_suggestions(data: StreamData, resolved: Vec<
 
 pub fn stream_not_interested_blocks_local(data: StreamData, it: LocalItem) -> bool {
     if it.kind != "movie" { return false }
+    if data.not_interested_movies.len() == 0u64 { return false }
     let title = if !it.title.is_empty() { it.title } else { it.base_name }
     let tid = parse_u64_loose(it.tmdb_id)
     for e in data.not_interested_movies {
@@ -1043,6 +1056,10 @@ pub fn stream_not_interested_blocks_local(data: StreamData, it: LocalItem) -> bo
 
 pub fn stream_filter_not_interested_local(data: StreamData, items: Vec<LocalItem>) -> Vec<LocalItem> {
     let out: Vec<LocalItem> = []
+    if data.not_interested_movies.len() == 0u64 {
+        for it in items { out.push(it.clone()) }
+        return out
+    }
     for it in items {
         if !stream_not_interested_blocks_local(data, it) {
             out.push(it.clone())

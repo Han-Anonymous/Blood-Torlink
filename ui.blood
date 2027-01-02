@@ -317,9 +317,9 @@ fn poster_fallback(mut v: ui.View<Msg>, key: str, id: str, w: f32, h: f32, radiu
 }
 
 fn result_poster(s: AppState, r: TorrentResult, w: f32, h: f32, radius: f32, key: str, mut v: ui.View<Msg>) {
-    match thumb_ready_image(s, r.info_hash.clone()) {
+    match thumb_ready_image(s, r.info_hash) {
         .Some(img) => poster_card(mut v, key, img, w, h, radius),
-        .None => poster_fallback(mut v, key, r.source.clone(), w, h, radius),
+        .None => poster_fallback(mut v, key, r.source, w, h, radius),
     }
 }
 
@@ -875,7 +875,7 @@ fn draw_result_row(s: AppState, r: TorrentResult, i: u64, mut v: ui.View<Msg>) {
         animate: true,
     })
     let bar_st = v.style(ui.Style { bg: .Some(if sel { c_accent() } else { ui.Color.clear() }), radius: 2.0 })
-    let src_fg = source_color(r.source.clone())
+    let src_fg = source_color(r.source)
     let title_st = ts(mut v, 14.0, if sel { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, c_text())
     let meta_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_muted())
     let src_st = ts(mut v, 11.5, ui.FACE_SEMIBOLD, src_fg)
@@ -890,11 +890,11 @@ fn draw_result_row(s: AppState, r: TorrentResult, i: u64, mut v: ui.View<Msg>) {
     v.row("res_${i}", ui.Box { h: .Hug, align: .Center, gap: 9.0, style: row_st }) { mut v =>
         v.on_click(Msg.SelectResult(i))
         v.rect("res_bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 49.0 }, style: bar_st })
-        result_poster(s, r.clone(), 38.0, 57.0, 8.0, "tag", mut v)
+        result_poster(s, r, 38.0, 57.0, 8.0, "tag", mut v)
         v.col("res_main", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
-            v.text("res_title", truncate(r.name.clone(), 44u64), title_st)
+            v.text("res_title", truncate(r.name, 44u64), title_st)
             v.row("res_meta", ui.Box { h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
-                v.text("src", truncate(source_label_of(r.source.clone()), 16u64), src_st)
+                v.text("src", truncate(source_label_of(r.source), 16u64), src_st)
                 v.text("d1", "·", dot_st)
                 v.text("sz", format_bytes(r.size_bytes), meta_st)
                 if !add_txt.is_empty() {
@@ -1078,8 +1078,7 @@ fn draw_search(s: AppState, mut v: ui.View<Msg>) {
                 } else {
                     v.scroll("results_scroll", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
                         for i in 0..s.visible.len() {
-                            let r = s.visible[i].clone()
-                            draw_result_row(s, r, i, mut v)
+                            draw_result_row(s, s.visible[i], i, mut v)
                         }
                     }
                 }
@@ -1352,8 +1351,7 @@ fn draw_downloads(s: AppState, mut v: ui.View<Msg>) {
                 }
             } else {
                 for i in 0..s.downloads.len() {
-                    let d = s.downloads[i].clone()
-                    draw_download_card(s, d, i, mut v)
+                    draw_download_card(s, s.downloads[i], i, mut v)
                 }
             }
             let remote_n = s.peer_downloads.len()
@@ -1388,8 +1386,7 @@ fn draw_downloads(s: AppState, mut v: ui.View<Msg>) {
                 }
                 let limit = if s.history.len() < 5u64 { s.history.len() } else { 5u64 }
                 for i in 0..limit {
-                    let h = s.history[i].clone()
-                    draw_recent_row(s, h, i, mut v)
+                    draw_recent_row(s, s.history[i], i, mut v)
                 }
             }
             v.spacer("dl_bottom", .Fill, .Fixed { pt: 10.0 })
@@ -1515,8 +1512,7 @@ fn draw_seeding(s: AppState, mut v: ui.View<Msg>) {
             } else {
                 v.scroll("seed_scroll", ui.Box { h: .Fill, gap: 9.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
                     for i in 0..s.history.len() {
-                        let h = s.history[i].clone()
-                        draw_seed_card(s, h, i, mut v)
+                        draw_seed_card(s, s.history[i], i, mut v)
                     }
                     v.spacer("seed_scroll_end", .Fill, .Fixed { pt: 10.0 })
                 }
@@ -2411,8 +2407,9 @@ fn pal_natural_items(s: AppState, q: str) -> Vec<LocalItem> {
     let genre = pal_genre_of(q.clone())
     let limit = pal_runtime_limit_min(q.clone())
     let out: Vec<LocalItem> = []
-    for it in s.local_items.clone() {
-        if !genre.is_empty() && !local_contains_ci(it.genres.clone(), genre.clone()) && !local_contains_ci(it.title.clone(), genre.clone()) { continue }
+    for ii in 0..s.local_items.len() {
+        let it = s.local_items[ii]
+        if !genre.is_empty() && !local_contains_ci(it.genres, genre) && !local_contains_ci(it.title, genre) { continue }
         if limit > 0u64 && it.runtime_ticks > 0u64 {
             let mins = it.runtime_ticks / 600_000_000u64
             if mins > limit { continue }
@@ -2650,7 +2647,7 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                 let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 40.0 }, style: f_st, font: .Some(ui.Font.sized(13.5, ui.FACE_REGULAR)) }
                 v.field("palette_q", "Jump, play next episode, find a comedy under 2 hours, library gaps, or ai <question>...", s.palette_query.clone(), spec, |move text| Msg.PaletteQueryChanged(text))
                 v.scroll("pal_scroll", ui.Box { h: .Fixed { pt: 340.0 }, gap: 6.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
-                    let local_hits = local_filter_items_with(s.local_items.clone(), q.clone(), s.search_aliases.clone())
+                    let local_hits = local_filter_items_with(s.local_items, q, s.search_aliases)
                     let n_local = if local_hits.len() < 5u64 { local_hits.len() } else { 5u64 }
                     if n_local > 0u64 {
                         stream_section_title(mut v, "pal_loc_title", "folder", "Play from Local Library".clone(), "${local_hits.len()} matches".clone())
@@ -2665,7 +2662,7 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                     let natural_shown = false
                     if !q.is_empty() {
                         if pal_has_any(qlow.clone(), ["play next".clone(), "next episode".clone(), "continue watching".clone(), "resume".clone()]) {
-                            match local_next_episode(s.local_items.clone()) {
+                            match local_next_episode(s.local_items) {
                                 .Some(it) => {
                                     natural_shown = true
                                     stream_section_title(mut v, "pal_nat_title", "play.fill", "Natural command".clone(), "Next episode".clone())
@@ -2676,7 +2673,7 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                         }
                         if local_contains_ci(qlow.clone(), "gap".clone()) || local_contains_ci(qlow.clone(), "missing".clone()) {
                             natural_shown = true
-                            let gaps = local_series_gaps(s.local_items.clone())
+                            let gaps = local_series_gaps(s.local_items)
                             stream_section_title(mut v, "pal_gap_title", "info.circle", "Natural command".clone(), "Missing episodes".clone())
                             palette_row(mut v, "pal_gaps", "info.circle", "Show library gaps".clone(), "${gaps.len()} missing episodes/seasons detected".clone(), c_warn(), Msg.PickStreamView(STREAM_VIEW_LOCAL))
                         }

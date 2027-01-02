@@ -94,6 +94,34 @@ pub fn watch_history_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\watch-history.tsv".clone()
 }
 
+fn stats_file_mtime(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => {
+            let ns = st.modified.ns
+            if ns > 0i64 { ns.to_u64() } else { 0u64 }
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+fn stats_stamp_mix(a: u64, b: u64) -> u64 {
+    (a ^ b).wrapping_mul(1099511628211u64)
+}
+
+pub fn stats_history_stamp() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    stats_file_mtime(watch_history_path())
+}
+
+pub fn stats_collections_stamp() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let h = 1469598103934665603u64
+    h = stats_stamp_mix(h, stats_file_mtime(watch_history_path()))
+    h = stats_stamp_mix(h, stats_file_mtime(local_library_tsv_path()))
+    h = stats_stamp_mix(h, stats_file_mtime(local_library_subs_path()))
+    h = stats_stamp_mix(h, stats_file_mtime(local_state_tsv_path()))
+    h = stats_stamp_mix(h, stats_file_mtime(stream_store_path()))
+    h = stats_stamp_mix(h, stats_file_mtime("${data_dir()}\\ai-collections.tsv".clone()))
+    h
+}
 pub fn stats_collections_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\serve-collections.tsv".clone()
 }
@@ -414,17 +442,21 @@ pub fn stats_parse_timestamp(raw: str) -> u64 {
 
 // ---------------- statistics ----------------
 
-fn stats_bucket_add(mut list: Vec<StatsBucket>, name: str, secs: u64) {
-    let nm = stats_clean_field(name.clone())
-    if nm.is_empty() { return }
+fn stats_bucket_add_clean(mut list: Vec<StatsBucket>, name: str, secs: u64) {
     for i in 0..list.len() {
-        if list[i].name == nm {
+        if list[i].name == name {
             list[i].secs += secs
             list[i].count += 1u64
             return
         }
     }
-    list.push(StatsBucket { name: nm.clone(), secs, count: 1u64, extra: "".clone() })
+    list.push(StatsBucket { name: name.clone(), secs, count: 1u64, extra: "".clone() })
+}
+
+fn stats_bucket_add(mut list: Vec<StatsBucket>, name: str, secs: u64) {
+    let nm = stats_clean_field(name)
+    if nm.is_empty() { return }
+    stats_bucket_add_clean(mut list, nm, secs)
 }
 
 fn stats_sort_buckets_desc(mut list: Vec<StatsBucket>) {
@@ -546,36 +578,36 @@ pub fn stats_summarize_between(events: Vec<WatchEvent>, items: Vec<LocalItem>, s
     let people: Vec<StatsBucket> = []
     let titles: Vec<StatsBucket> = []
     let users: Vec<StatsBucket> = []
-    let started_keys: Vec<str> = []
-    let completed_keys: Vec<str> = []
+    let started_set = std.Set.new<str>()
+    let completed_set = std.Set.new<str>()
     let day_secs: Vec<StatsBucket> = []
-    let recent: Vec<WatchEvent> = []
-    let recent_all: Vec<WatchEvent> = []
-    let mut_events: Vec<WatchEvent> = []
-    for ev in events.clone() {
+    let recent_idx: Vec<u64> = []
+    let recent_ts: Vec<u64> = []
+    for ei in 0..events.len() {
+        let ev = events[ei]
         if ev.ts < start_ts || ev.ts >= end_ts { continue }
-        mut_events.push(ev.clone())
-        recent_all.push(ev.clone())
-    }
-    // sort recent_all desc by ts
-    let rn = recent_all.len()
-    if rn > 1u64 {
-        let i = 1u64
-        while i < rn {
-            let key = recent_all[i].clone()
-            let j = i
-            while j > 0u64 && recent_all[j - 1u64].ts < key.ts {
-                recent_all[j] = recent_all[j - 1u64].clone()
-                j -= 1u64
+        let pos = 0u64
+        while pos < recent_ts.len() && recent_ts[pos] >= ev.ts { pos += 1u64 }
+        if pos < 36u64 {
+            let was_short = recent_idx.len() < 36u64
+            if was_short {
+                recent_idx.push(ei)
+                recent_ts.push(ev.ts)
+            } else {
+                recent_idx[35u64] = ei
+                recent_ts[35u64] = ev.ts
             }
-            recent_all[j] = key
-            i += 1u64
+            let p = if was_short { recent_idx.len() - 1u64 } else { 35u64 }
+            while p > pos {
+                let di = recent_idx[p]
+                recent_idx[p] = recent_idx[p - 1u64]
+                recent_idx[p - 1u64] = di
+                let dt = recent_ts[p]
+                recent_ts[p] = recent_ts[p - 1u64]
+                recent_ts[p - 1u64] = dt
+                p -= 1u64
+            }
         }
-    }
-    let rlim = if rn < 36u64 { rn } else { 36u64 }
-    for i in 0..rlim { recent.push(recent_all[i].clone()) }
-
-    for ev in mut_events.clone() {
         if ev.ts == 0u64 { continue }
         s.event_count += 1u64
         if ev.ts > s.last_watched_ts { s.last_watched_ts = ev.ts }
@@ -584,8 +616,12 @@ pub fn stats_summarize_between(events: Vec<WatchEvent>, items: Vec<LocalItem>, s
         if ev.ts >= month_start { s.month_secs += ev.watched_secs }
         if ev.ts >= year_start { s.year_secs += ev.watched_secs }
         if ev.event == "start" || ev.event == "import" || ev.event == "played" { s.sessions += 1u64 }
-        let matched = stats_find_item(items.clone(), ev.clone())
-        let is_ep = ev.media_type == "episode" || (matched is .Some(it) && it.kind == "episode") ||
+        let matched_opt = stats_find_item_index(items, ev)
+        let matched_ep = if matched_opt is .Some(_) {
+            let mi = match matched_opt { .Some(v) => v, .None => 0u64 }
+            items[mi].kind == "episode"
+        } else { false }
+        let is_ep = ev.media_type == "episode" || matched_ep ||
             (!ev.series_name.is_empty() && (ev.season > 0u64 || ev.episode > 0u64))
         if is_ep { s.episode_secs += ev.watched_secs } else { s.movie_secs += ev.watched_secs }
         if ev.watched_secs > 0u64 {
@@ -597,20 +633,20 @@ pub fn stats_summarize_between(events: Vec<WatchEvent>, items: Vec<LocalItem>, s
         } else if !ev.tmdb_id.is_empty() {
             "tmdb:${ev.tmdb_id}".clone()
         } else if !ev.series_name.is_empty() {
-            "series:${stats_lower(ev.series_name.clone())}|${ev.season}|${ev.episode}".clone()
+            "series:${stats_lower(ev.series_name)}|${ev.season}|${ev.episode}".clone()
         } else {
-            "title:${stats_lower(ev.title.clone())}".clone()
+            "title:${stats_lower(ev.title)}".clone()
         }
-        if ev.event != "start" && !started_keys.contains(key.clone()) { started_keys.push(key.clone()) }
-        if stats_completed_event(ev.clone()) && !completed_keys.contains(key.clone()) { completed_keys.push(key.clone()) }
+        if ev.event != "start" { let _ = started_set.insert(key.clone()) }
+        if stats_completed_event(ev) { let _ = completed_set.insert(key) }
         if ev.watched_secs > 0u64 {
             let day = stats_day_number(ev.ts)
             let key_day = "${day}"
             let found = false
-            for i in 0..day_secs.len() {
-                if day_secs[i].name == key_day {
-                    day_secs[i].secs += ev.watched_secs
-                    day_secs[i].count += 1u64
+            for bi in 0..day_secs.len() {
+                if day_secs[bi].name == key_day {
+                    day_secs[bi].secs += ev.watched_secs
+                    day_secs[bi].count += 1u64
                     found = true
                     break
                 }
@@ -619,49 +655,47 @@ pub fn stats_summarize_between(events: Vec<WatchEvent>, items: Vec<LocalItem>, s
                 day_secs.push(StatsBucket { name: key_day, secs: ev.watched_secs, count: 1u64, extra: "".clone() })
             }
         }
-        let gstr = match matched {
-            .Some(it) => stats_genres_of(it.clone(), ev.clone()),
+        let gstr = match matched_opt {
+            .Some(mi) => stats_genres_of(items[mi], ev),
             .None => ev.genres.replace(",", "|"),
         }
         if !gstr.is_empty() {
             for g in gstr.split("|") {
-                let gn = stats_clean_field(g.clone())
-                if !gn.is_empty() { stats_bucket_add(mut genres, gn, ev.watched_secs) }
+                let gn = stats_clean_field(g)
+                if !gn.is_empty() { stats_bucket_add_clean(mut genres, gn, ev.watched_secs) }
             }
         }
-        match matched {
-            .Some(it) => {
-                let ppl = stats_item_people_names(it.people.clone())
-                for p in ppl {
+        match matched_opt {
+            .Some(mi) => {
+                for p in stats_item_people_names(items[mi].people) {
                     let pname = if p.1 == "Actor" { p.0.clone() } else { "${p.0} (${p.1})" }
-                    stats_bucket_add(mut people, pname, ev.watched_secs)
+                    stats_bucket_add_clean(mut people, pname, ev.watched_secs)
                 }
             }
             .None => (),
         }
         if !ev.user.is_empty() && ev.watched_secs > 0u64 {
-            stats_bucket_add(mut users, ev.user.clone(), ev.watched_secs)
+            stats_bucket_add(mut users, ev.user, ev.watched_secs)
         }
         if ev.watched_secs > 0u64 {
             let tname = if is_ep && !ev.series_name.is_empty() { ev.series_name.clone() }
                 else if !ev.title.is_empty() { ev.title.clone() }
-                else { match matched { .Some(it) => if it.kind == "episode" { it.series_name.clone() } else { it.title.clone() }, .None => "Unknown".clone() } }
+                else { match matched_opt { .Some(mi) => if items[mi].kind == "episode" { items[mi].series_name.clone() } else { items[mi].title.clone() }, .None => "Unknown".clone() } }
             stats_bucket_add(mut titles, tname, ev.watched_secs)
         }
     }
-    s.started = started_keys.len()
-    s.completed = completed_keys.len()
+    s.started = started_set.len()
+    s.completed = completed_set.len()
     s.unique_titles = titles.len()
     if s.started > 0u64 { s.completion_pct = (s.completed * 100u64) / s.started }
     if s.sessions > 0u64 { s.avg_session_secs = s.total_secs / s.sessions }
 
     // streaks from unique watched days
     let days: Vec<u64> = []
-    for b in day_secs.clone() {
-        if b.secs > 0u64 { days.push(parse_u64_loose(b.name.clone())) }
+    for bi in 0..day_secs.len() {
+        if day_secs[bi].secs > 0u64 { days.push(parse_u64_loose(day_secs[bi].name)) }
     }
     if !days.is_empty() {
-        // sort ascending
         let dn = days.len()
         let i = 1u64
         while i < dn {
@@ -699,8 +733,8 @@ pub fn stats_summarize_between(events: Vec<WatchEvent>, items: Vec<LocalItem>, s
         let day = if today + 1u64 > 14u64 && back <= today { today - (13u64 - back) } else { 0u64 }
         let label = stats_date_short(day * 86400u64)
         let mut_v = 0u64
-        for b in day_secs.clone() {
-            if parse_u64_loose(b.name.clone()) == day { mut_v = b.secs; break }
+        for bi in 0..day_secs.len() {
+            if parse_u64_loose(day_secs[bi].name) == day { mut_v = day_secs[bi].secs; break }
         }
         s.daily.push(StatsBucket { name: label, secs: mut_v, count: 0u64, extra: "${day}" })
     }
@@ -713,10 +747,11 @@ pub fn stats_summarize_between(events: Vec<WatchEvent>, items: Vec<LocalItem>, s
     s.top_people = people
     s.top_titles = titles
     s.top_users = users
-    s.recent = recent
+    for ri in 0..recent_idx.len() {
+        s.recent.push(events[recent_idx[ri]].clone())
+    }
     s
 }
-
 pub fn stats_duration_text(secs: u64) -> str {
     if secs < 60u64 { return "${secs}s" }
     if secs < 3600u64 { return "${secs / 60u64}m" }
@@ -1587,32 +1622,42 @@ pub fn stats_semantic_search(items: Vec<LocalItem>, query: str, limit: u64) -> V
 pub fn stats_cleanup_candidates(events: Vec<WatchEvent>, items: Vec<LocalItem>, limit: u64) -> Vec<LocalItem> {
     let watched_ids: Vec<str> = []
     let watched_titles: Vec<str> = []
-    for ev in events {
-        if !ev.item_id.is_empty() && !watched_ids.contains(ev.item_id.clone()) { watched_ids.push(ev.item_id.clone()) }
+    for ei in 0..events.len() {
+        let ev = events[ei]
+        if !ev.item_id.is_empty() && !stats_str_list_has(watched_ids, ev.item_id) {
+            watched_ids.push(ev.item_id.clone())
+        }
         if !ev.title.is_empty() && (ev.watched_secs > 0u64 || ev.event == "played" || ev.completion != 0u64) {
-            let t = stats_lower(ev.title.clone())
-            if !watched_titles.contains(t.clone()) { watched_titles.push(t) }
+            let t = stats_lower(ev.title)
+            if !stats_str_list_has(watched_titles, t) { watched_titles.push(t) }
         }
     }
-    let out: Vec<LocalItem> = []
-    for it in items.clone() {
+    let idxs: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    for ii in 0..items.len() {
+        let it = items[ii]
         if it.played || it.progress_ticks > 0u64 || it.favorite { continue }
-        if watched_ids.contains(it.id.clone()) { continue }
-        let t = stats_lower(if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() })
-        if watched_titles.contains(t.clone()) { continue }
-        out.push(it.clone())
+        if stats_str_list_has(watched_ids, it.id) { continue }
+        let tsrc = if !it.title.is_empty() { it.title } else { it.base_name }
+        let t = stats_lower(tsrc)
+        if stats_str_list_has(watched_titles, t) { continue }
+        idxs.push(ii)
+        sizes.push(it.size)
     }
-    let n = out.len()
+    let n = idxs.len()
     if n > 1u64 {
         let i = 1u64
         while i < n {
-            let key = out[i].clone()
+            let key_i = idxs[i]
+            let key_sz = sizes[i]
             let j = i
-            while j > 0u64 && out[j - 1u64].size < key.size {
-                out[j] = out[j - 1u64].clone()
+            while j > 0u64 && sizes[j - 1u64] < key_sz {
+                idxs[j] = idxs[j - 1u64]
+                sizes[j] = sizes[j - 1u64]
                 j -= 1u64
             }
-            out[j] = key
+            idxs[j] = key_i
+            sizes[j] = key_sz
             i += 1u64
         }
     }
@@ -1620,25 +1665,32 @@ pub fn stats_cleanup_candidates(events: Vec<WatchEvent>, items: Vec<LocalItem>, 
     let cap = if limit == 0u64 { 8u64 } else { limit }
     for i in 0..n {
         if i >= cap { break }
-        mut_res.push(out[i].clone())
+        mut_res.push(items[idxs[i]].clone())
     }
     mut_res
 }
 
 pub fn stats_largest_items(items: Vec<LocalItem>, limit: u64) -> Vec<LocalItem> {
-    let out: Vec<LocalItem> = []
-    for it in items { out.push(it.clone()) }
-    let n = out.len()
+    let idxs: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    for ii in 0..items.len() {
+        idxs.push(ii)
+        sizes.push(items[ii].size)
+    }
+    let n = idxs.len()
     if n > 1u64 {
         let i = 1u64
         while i < n {
-            let key = out[i].clone()
+            let key_i = idxs[i]
+            let key_sz = sizes[i]
             let j = i
-            while j > 0u64 && out[j - 1u64].size < key.size {
-                out[j] = out[j - 1u64].clone()
+            while j > 0u64 && sizes[j - 1u64] < key_sz {
+                idxs[j] = idxs[j - 1u64]
+                sizes[j] = sizes[j - 1u64]
                 j -= 1u64
             }
-            out[j] = key
+            idxs[j] = key_i
+            sizes[j] = key_sz
             i += 1u64
         }
     }
@@ -1646,11 +1698,10 @@ pub fn stats_largest_items(items: Vec<LocalItem>, limit: u64) -> Vec<LocalItem> 
     let cap = if limit == 0u64 { 5u64 } else { limit }
     for i in 0..n {
         if i >= cap { break }
-        mut_res.push(out[i].clone())
+        mut_res.push(items[idxs[i]].clone())
     }
     mut_res
 }
-
 // ---------------- grounded answers / AI context ----------------
 
 fn stats_extract_runtime(prompt: str) -> u64 {
@@ -2176,4 +2227,42 @@ test "because rows picks newest seeds without sorting all history" {
     assert rows[1u64].title == "Because you watched Alpha"
     assert rows[0u64].items.len() == 1u64 && rows[0u64].items[0u64].item.id == "d"
     assert rows[1u64].items.len() == 1u64 && rows[1u64].items[0u64].item.id == "g"
+}
+
+test "stats summarize recent ordering, range filtering and wrapped" {
+    let evs: Vec<WatchEvent> = []
+    evs.push(WatchEvent { ts: 90u64, event: "progress".clone(), item_id: "out1".clone(), title: "Too Old".clone(), watched_secs: 30u64, genres: "Action".clone() })
+    for i in 0..40u64 {
+        evs.push(WatchEvent { ts: 100u64 + i, event: "progress".clone(), item_id: "ep_${i}".clone(), title: "Title ${i}".clone(), watched_secs: 60u64, genres: "Action|Drama".clone() })
+    }
+    evs.push(WatchEvent { ts: 500u64, event: "progress".clone(), item_id: "out2".clone(), title: "Too New".clone(), watched_secs: 30u64, genres: "Drama".clone() })
+    let tie: Vec<WatchEvent> = [
+        WatchEvent { ts: 1000u64, event: "progress".clone(), item_id: "t1".clone(), title: "Tie First".clone(), watched_secs: 40u64 },
+        WatchEvent { ts: 1000u64, event: "progress".clone(), item_id: "t2".clone(), title: "Tie Second".clone(), watched_secs: 40u64 },
+    ].to_vec()
+    for e in tie { evs.push(e.clone()) }
+    let items: Vec<LocalItem> = []
+    let s = stats_summarize_between(evs, items, 100u64, 400u64, 200u64)
+    assert s.event_count == 40u64
+    assert s.total_secs == 2400u64
+    assert s.recent.len() == 36u64
+    assert s.recent[0u64].title == "Title 39"
+    assert s.recent[35u64].title == "Title 4"
+    let s2 = stats_summarize_between(evs, items, 1000u64, 1001u64, 1000u64)
+    assert s2.event_count == 2u64 && s2.recent.len() == 2u64
+    assert s2.recent[0u64].title == "Tie First" && s2.recent[1u64].title == "Tie Second"
+    let w = stats_wrapped(evs, items, 200u64, false)
+    assert w.total_secs > 0u64
+}
+
+test "stats cleanup and largest items keep size ordering and watched filters" {
+    let a = LocalItem { id: "a".clone(), kind: "movie".clone(), title: "Alpha".clone(), size: 100u64 }
+    let b = LocalItem { id: "b".clone(), kind: "movie".clone(), title: "Beta".clone(), size: 500u64 }
+    let c = LocalItem { id: "c".clone(), kind: "movie".clone(), title: "Gamma".clone(), size: 300u64 }
+    let items = [a.clone(), b.clone(), c.clone()].to_vec()
+    let events = [WatchEvent { ts: 100u64, event: "played".clone(), item_id: "b".clone(), title: "Beta".clone(), watched_secs: 120u64, completion: 1u64 }].to_vec()
+    let largest = stats_largest_items(items, 2u64)
+    assert largest.len() == 2u64 && largest[0u64].id == "b" && largest[1u64].id == "c"
+    let cleanup = stats_cleanup_candidates(events, items, 5u64)
+    assert cleanup.len() == 2u64 && cleanup[0u64].id == "c" && cleanup[1u64].id == "a"
 }

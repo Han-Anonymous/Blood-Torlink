@@ -1249,6 +1249,7 @@ fn local_mirror_favorites_changed(mut s: AppState, old_items: Vec<LocalItem>) ne
 
 fn local_state_sync_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, SecretSys } {
     if s.ticks % 10u64 != 0u64 { return }
+    if s.scroll_animating { return }
     let stamp = local_state_stamp()
     if stamp == 0u64 || stamp == s.local_state_stamp { return }
     s.local_state_stamp = stamp
@@ -2035,7 +2036,7 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
     if s.local_scan_dirty {
         local_rescan(mut s, false, false)
     }
-    if s.workspace == 1u64 && s.screen == CAT_STREAM && s.serve_cfg.enabled
+    if s.workspace == 1u64 && s.screen == CAT_STREAM && s.serve_cfg.enabled && !s.scroll_animating
         && (s.local_scan_tick == 0u64 || s.ticks - s.local_scan_tick >= 600u64) {
         local_rescan(mut s, true, false)
     }
@@ -2297,12 +2298,12 @@ fn start_trailer(mut s: AppState, standalone: bool) needs { WebPlayer, ui.deskto
 }
 
 fn stream_build_for(s: AppState, media: StreamMedia, season: u64, episode: u64, imdb_id: str, kp_id: str) -> (str, str) {
-    let src = stream_source_def(s.stream_data.source.clone())
+    let src = stream_source_def(s.stream_data.source)
     let mt = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
     let se = if mt == "tv" { season } else { 0u64 }
     let ep = if mt == "tv" { episode } else { 0u64 }
-    let title = media_title(media.clone())
-    let url = build_stream_url(src.id.clone(), mt.clone(), media.id, se, ep, imdb_id, kp_id, title)
+    let title = media_title(media)
+    let url = build_stream_url(src.id, mt, media.id, se, ep, imdb_id, kp_id, title)
     let err = if !url.is_empty() {
         "".clone()
     } else if src.movie_only && mt == "tv" {
@@ -2318,12 +2319,11 @@ fn stream_build_for(s: AppState, media: StreamMedia, season: u64, episode: u64, 
 }
 
 fn current_stream_url(s: AppState, season: u64, episode: u64) -> (str, str) {
-    let media = s.stream_selected.clone()
-    let det = s.stream_details.clone()
+    let media = s.stream_selected
     let mt = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
     let se = if mt == "tv" { if season == 0u64 { s.stream_season } else { season } } else { 0u64 }
     let ep = if mt == "tv" { episode } else { 0u64 }
-    stream_build_for(s, media, se, ep, det.external_ids.imdb_id.clone(), det.kinopoisk_id.clone())
+    stream_build_for(s, media, se, ep, s.stream_details.external_ids.imdb_id, s.stream_details.kinopoisk_id)
 }
 
 fn stream_card_qr_url(s: AppState, media: StreamMedia) -> (str, str) {
@@ -2338,7 +2338,7 @@ fn stream_card_qr_url(s: AppState, media: StreamMedia) -> (str, str) {
 
 fn stream_qr_desired(s: AppState) -> (str, str) {
     if s.stream_qr_modal {
-        return stream_card_qr_url(s, s.stream_qr_media.clone())
+        return stream_card_qr_url(s, s.stream_qr_media)
     }
     if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_DETAILS && s.stream_details_ok {
         let tv = s.stream_selected.media_type == "tv"
@@ -2794,17 +2794,27 @@ fn handle_msg(
             }
             schedule_thumbs(mut s, thumb_sink)
             serve_tick(mut s)
-            if s.local_loaded && (s.stats_coll_tick == 0u64 || s.ticks - s.stats_coll_tick >= 300u64) {
+            if !s.scroll_animating && s.local_loaded && (s.stats_coll_tick == 0u64 || s.ticks - s.stats_coll_tick >= 300u64) {
+                let first_coll = s.stats_coll_tick == 0u64
                 s.stats_coll_tick = s.ticks
-                let _ = stats_refresh_collections(s.now_secs)
+                let cstamp = stats_collections_stamp()
+                if first_coll || cstamp != s.stats_coll_stamp {
+                    s.stats_coll_stamp = cstamp
+                    let _ = stats_refresh_collections(s.now_secs)
+                }
             }
             let on_stats_or_local = s.screen == CAT_STATS || (s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_LOCAL)
-            if on_stats_or_local && (s.stats_last_tick == 0u64 || s.ticks - s.stats_last_tick >= 50u64) {
+            if on_stats_or_local && (!s.scroll_animating || !s.stats_loaded) && (s.stats_last_tick == 0u64 || s.ticks - s.stats_last_tick >= 50u64) {
                 s.stats_last_tick = s.ticks
-                s.stats_events = stats_load_events(s.local_items.clone(), s.now_secs)
-                s.stats_loaded = true
+                let hstamp = stats_history_stamp()
+                if !s.stats_loaded || hstamp != s.stats_history_stamp {
+                    s.stats_events = stats_load_events(s.local_items.clone(), s.now_secs)
+                    s.stats_loaded = true
+                    s.stats_history_stamp = stats_history_stamp()
+                    s.stats_revision += 1u64
+                }
             }
-            if s.seerr_req_tick == 0u64 || s.ticks - s.seerr_req_tick >= 100u64 {
+            if !s.scroll_animating && (s.seerr_req_tick == 0u64 || s.ticks - s.seerr_req_tick >= 100u64) {
                 s.seerr_req_tick = s.ticks
                 s.seerr_requests = load_seerr_requests()
             }
@@ -2812,7 +2822,7 @@ fn handle_msg(
                 s.marlin_token_loaded = true
                 s.marlin_token_input = search_marlin_token_load()
             }
-            if s.search_tick == 0u64 || s.ticks - s.search_tick >= 50u64 {
+            if !s.scroll_animating && (s.search_tick == 0u64 || s.ticks - s.search_tick >= 50u64) {
                 s.search_tick = s.ticks
                 s.search_aliases = search_load_aliases()
                 s.saved_searches = search_saved_load()
@@ -5169,6 +5179,8 @@ fn handle_msg(
             }
             s.stats_events = stats_load_events(s.local_items.clone(), s.now_secs)
             s.stats_loaded = true
+            s.stats_history_stamp = stats_history_stamp()
+            s.stats_revision += 1u64
             s.seerr_requests = load_seerr_requests()
             s.seerr_req_tick = s.ticks
             s.search_analytics = search_analyze(search_history_load(), s.now_secs)
@@ -5198,6 +5210,8 @@ fn handle_msg(
                         if err.is_empty() {
                             s.stats_events = stats_load_events(s.local_items.clone(), s.now_secs)
                             s.stats_loaded = true
+                            s.stats_history_stamp = stats_history_stamp()
+                            s.stats_revision += 1u64
                             let (cols, _ch) = stats_refresh_collections(s.now_secs)
                             s.stats_msg = "Imported ${imported} watch event(s), skipped ${skipped} duplicate(s). ${cols} collections updated.".clone()
                             s.stats_msg_ok = true
@@ -5501,6 +5515,7 @@ fn run_ui_turn(
                         }
                         state.scroll_animating = busy || any_active
                     }
+                    stats_prepare_screen(mut state)
                     draw_app(state, mut lw.session.scene.draft)
                 }
                 pump = r.after_draw()

@@ -243,6 +243,7 @@ fn stream_view_color(view: u64) -> ui.Color {
         STREAM_VIEW_DETAILS => ui.Color.srgb(196u8, 181u8, 253u8, 1.0),
         STREAM_VIEW_PLAYER => ui.Color.srgb(74u8, 222u8, 128u8, 1.0),
         STREAM_VIEW_NETFLIX => ui.Color.srgb(229u8, 9u8, 20u8, 1.0),
+        STREAM_VIEW_PERSON => ui.Color.srgb(95u8, 208u8, 197u8, 1.0),
         _ => c_accent(),
     }
 }
@@ -395,6 +396,26 @@ fn action_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, w: ui.S
         v.system_symbol("ic", symbol, 14.0, ic_pt, 1u8, ui.IconTint.Color { color: fg })
         v.text("lbl", label, lbl_st)
     }
+}
+
+fn icon_action_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, size: f32, tone: ui.Color, active: bool, move msg: Msg) {
+    let base = if active { ui.Color.over_srgb(c_card(), tone, 0.20) } else { c_card() }
+    let st = v.style(ui.Style {
+        bg: .Some(base),
+        hover_bg: .Some(ui.Color.over_srgb(c_card(), tone, 0.28)),
+        pressed_bg: .Some(ui.Color.over_srgb(c_card(), tone, 0.36)),
+        border_w: 1.0,
+        border: .Some(if active { tone.scale_alpha(0.65) } else { c_border() }),
+        hover_border: .Some(tone.scale_alpha(0.72)),
+        radius: 9.0,
+        animate: true,
+    })
+    let fg = if active { tone } else { c_text() }
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        v.system_symbol("ic", symbol, size * 0.56, size * 0.44, 1u8, ui.IconTint.Color { color: fg })
+    }
+    v.describe_click_label(label)
 }
 
 fn card_header(mut v: ui.View<Msg>, key: str, symbol: str, title: str, subtitle: str) {
@@ -703,6 +724,14 @@ fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
     if s.workspace == 1u64 {
         v.col("topbar_outer", ui.Box { h: .Hug, style: bar, gap: 10.0 }) { mut v =>
             v.row("search_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                if s.screen == CAT_STREAM && (s.stream_view == STREAM_VIEW_DETAILS || s.stream_view == STREAM_VIEW_PERSON) {
+                    icon_action_button(mut v, "top_back", "arrow.left", "Back", 42.0, c_accent2(), false, .StreamBack)
+                    if s.stream_view == STREAM_VIEW_PERSON {
+                        icon_action_button(mut v, "top_reload", "arrow.clockwise", "Reload person", 42.0, c_accent2(), false, .StreamRetryPerson)
+                    } else {
+                        icon_action_button(mut v, "top_reload", "arrow.clockwise", "Reload details", 42.0, c_accent2(), false, .StreamRetryDetails)
+                    }
+                }
                 let field_st = field_style(mut v)
                 let spec = ui.FieldSpec { h: .Fixed { pt: 42.0 }, style: field_st, font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)) }
                 v.field("stream_q", "Search movies, TV shows and anime on TMDB", s.stream_query.clone(), spec, |move text| Msg.StreamQueryChanged(text))
@@ -3625,6 +3654,9 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         }
         if s.stream_qr_modal {
             draw_stream_qr_modal(s, mut v)
+        }
+        if s.stream_source_menu_open {
+            draw_stream_source_overlay(s, mut v)
         }
         if s.local_ctx_open {
             draw_local_overlay(s, mut v)

@@ -12,6 +12,7 @@ pub const STREAM_VIEW_DETAILS: u64 = 6u64
 pub const STREAM_VIEW_PLAYER: u64 = 7u64
 pub const STREAM_VIEW_LOCAL: u64 = 8u64
 pub const STREAM_VIEW_NETFLIX: u64 = 9u64
+pub const STREAM_VIEW_PERSON: u64 = 10u64
 pub const STREAM_HERO_MAX: u64 = 8u64
 
 /// Number of trending movies rotated by the Discover hero carousel.
@@ -170,6 +171,53 @@ pub struct TmdbEpisode {
 pub struct TmdbSeasonDetails {
     pub name: str = "",
     pub episodes: Vec<TmdbEpisode> = [],
+}
+
+@derive(std.Json)
+pub struct TmdbPersonCredit {
+    pub id: u64 = 0u64,
+    pub media_type: str = "",
+    pub title: str = "",
+    pub name: str = "",
+    pub original_title: str = "",
+    pub original_name: str = "",
+    pub character: str = "",
+    pub overview: str = "",
+    pub poster_path: str = "",
+    pub backdrop_path: str = "",
+    pub vote_average: f64 = 0.0,
+    pub vote_count: u64 = 0u64,
+    pub release_date: str = "",
+    pub first_air_date: str = "",
+    pub genre_ids: Vec<u64> = [],
+    pub popularity: f64 = 0.0,
+    pub original_language: str = "",
+    pub origin_country: Vec<str> = [],
+    pub episode_count: u64 = 0u64,
+    pub adult: bool = false,
+}
+
+@derive(std.Json)
+pub struct TmdbPersonCredits {
+    pub cast: Vec<TmdbPersonCredit> = [],
+    pub crew: Vec<TmdbPersonCredit> = [],
+}
+
+@derive(std.Json)
+pub struct TmdbPersonDetails {
+    pub id: u64 = 0u64,
+    pub name: str = "",
+    pub biography: str = "",
+    pub profile_path: str = "",
+    pub birthday: str = "",
+    pub deathday: str = "",
+    pub place_of_birth: str = "",
+    pub known_for_department: str = "",
+    pub also_known_as: Vec<str> = [],
+    pub combined_credits: TmdbPersonCredits = TmdbPersonCredits {},
+    pub external_ids: TmdbExternalIds = TmdbExternalIds {},
+    pub popularity: f64 = 0.0,
+    pub adult: bool = false,
 }
 
 @derive(std.Json)
@@ -483,6 +531,106 @@ pub fn stream_details_snapshot_save(media: StreamMedia, details: StreamDetails, 
     }
     let body = std.json.encode<StreamDetailsSnapshot>(snap)
     meta_cache_write(meta_dir, "stream-details", stream_details_snapshot_key(media, lang), body, now + STREAM_DETAILS_SNAPSHOT_TTL)
+}
+
+fn person_credit_to_media(c: TmdbPersonCredit) -> Option<StreamMedia> {
+    if c.adult || c.id == 0u64 { return Option.None }
+    let kind = if c.media_type == "movie" || c.media_type == "tv" {
+        c.media_type.clone()
+    } else if !c.title.is_empty() {
+        "movie".clone()
+    } else if !c.name.is_empty() {
+        "tv".clone()
+    } else {
+        return Option.None
+    }
+    let title = if !c.title.is_empty() { c.title.clone() } else { c.name.clone() }
+    let name = if !c.name.is_empty() { c.name.clone() } else { c.title.clone() }
+    if title.is_empty() { return Option.None }
+    Option.Some(StreamMedia {
+        id: c.id,
+        media_type: kind,
+        title,
+        name,
+        overview: c.overview.clone(),
+        poster_path: c.poster_path.clone(),
+        backdrop_path: c.backdrop_path.clone(),
+        vote_average: c.vote_average,
+        vote_count: c.vote_count,
+        release_date: c.release_date.clone(),
+        first_air_date: c.first_air_date.clone(),
+        genre_ids: c.genre_ids.clone(),
+        original_language: c.original_language.clone(),
+        origin_country: c.origin_country.clone(),
+        popularity: c.popularity,
+    })
+}
+
+fn person_credit_before(a: StreamMedia, b: StreamMedia) -> bool {
+    if a.popularity != b.popularity { return a.popularity > b.popularity }
+    if a.vote_count != b.vote_count { return a.vote_count > b.vote_count }
+    let ya = media_year(a.clone())
+    let yb = media_year(b.clone())
+    if ya != yb { return ya > yb }
+    media_title(a) < media_title(b)
+}
+
+fn person_credit_add(mut out: Vec<StreamMedia>, m: StreamMedia) {
+    for x in out {
+        if x.id == m.id && x.media_type == m.media_type { return }
+    }
+    let next: Vec<StreamMedia> = []
+    let placed = false
+    for x in out {
+        if !placed && person_credit_before(m.clone(), x.clone()) {
+            next.push(m.clone())
+            placed = true
+        }
+        next.push(x.clone())
+    }
+    if !placed { next.push(m.clone()) }
+    out = next
+}
+
+/// Flattens TMDB combined cast + crew credits into deduplicated StreamMedia
+/// sorted by popularity (then vote count, newest, title) for the person page.
+pub fn stream_person_credits_from_person(person: TmdbPersonDetails) -> Vec<StreamMedia> {
+    let out: Vec<StreamMedia> = []
+    for c in person.combined_credits.cast {
+        match person_credit_to_media(c) {
+            .Some(m) => person_credit_add(mut out, m),
+            .None => (),
+        }
+    }
+    for c in person.combined_credits.crew {
+        match person_credit_to_media(c) {
+            .Some(m) => person_credit_add(mut out, m),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub struct StreamPersonData {
+    pub person: TmdbPersonDetails = TmdbPersonDetails {},
+    pub credits: Vec<StreamMedia> = [],
+}
+
+/// Synchronously hydrates a person + filmography from the persistent TMDB cache
+/// (stale allowed) so the cast page paints instantly while refreshing.
+pub fn stream_person_cache_peek(person_id: u64, lang: str, meta_dir: str) -> Option<StreamPersonData> needs { std.sys.Fs } {
+    if person_id == 0u64 { return Option.None }
+    let path = "/person/${person_id}?append_to_response=combined_credits,external_ids"
+    let (body, _expiry) = tmdb_cache_raw(path, lang, meta_dir)
+    if body.is_empty() { return Option.None }
+    match (try std.json.decode<TmdbPersonDetails>(body)) {
+        .Ok(p) => {
+            if p.id != person_id { return Option.None }
+            let credits = stream_person_credits_from_person(p.clone())
+            Option.Some(StreamPersonData { person: p, credits })
+        }
+        .Err(_) => Option.None,
+    }
 }
 
 pub fn stream_detail_title(details: StreamDetails) -> str {
@@ -1169,17 +1317,22 @@ fn tmdb_sanitize_json(text: str) -> str {
         "profile_path", "poster_path", "backdrop_path", "overview", "release_date", "first_air_date",
         "title", "name", "character", "tagline", "status", "air_date", "still_path", "imdb_id",
         "original_language", "job", "department", "site", "type", "key", "known_for_department", "original_name",
+        "original_title", "biography", "birthday", "deathday", "place_of_birth", "media_type",
     ]
     for k in str_keys {
         out = out.replace("\"${k}\":null", "\"${k}\":\"\"").replace("\"${k}\": null", "\"${k}\":\"\"")
     }
-    let arr_keys = ["genre_ids", "origin_country", "episode_run_time", "production_companies", "networks"]
+    let arr_keys = ["genre_ids", "origin_country", "episode_run_time", "production_companies", "networks", "also_known_as", "cast", "crew"]
     for k in arr_keys {
         out = out.replace("\"${k}\":null", "\"${k}\":[]").replace("\"${k}\": null", "\"${k}\":[]")
     }
     let num_keys = ["runtime", "vote_average", "vote_count", "popularity", "order", "episode_count", "number_of_seasons", "number_of_episodes"]
     for k in num_keys {
         out = out.replace("\"${k}\":null", "\"${k}\":0").replace("\"${k}\": null", "\"${k}\":0")
+    }
+    let obj_keys = ["combined_credits", "external_ids"]
+    for k in obj_keys {
+        out = out.replace("\"${k}\":null", "\"${k}\":{}").replace("\"${k}\": null", "\"${k}\":{}")
     }
     out.clone()
 }
@@ -1341,6 +1494,19 @@ pub fn stream_season_cache_peek(tv_id: u64, season: u64, lang: str, meta_dir: st
 /// Returns (cached_items, fresh_items, had_cache, have_fresh, error) for one
 /// TMDB list endpoint. Fresh cache skips the network; stale cache is refreshed
 /// while still serving the cached copy as immediate/offline fallback.
+/// Fetches a TMDB person profile + combined filmography credits.
+pub fn fetch_stream_person(person_id: u64, key: str, lang: str, meta_dir: str) -> Result<StreamPersonData, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if person_id == 0u64 { return .Err("Person not found".clone()) }
+    let path = "/person/${person_id}?append_to_response=combined_credits,external_ids"
+    let p: TmdbPersonDetails = match tmdb_get<TmdbPersonDetails>(path, key, lang, meta_dir) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if p.id == 0u64 { return .Err("Person not found".clone()) }
+    let credits = stream_person_credits_from_person(p.clone())
+    .Ok(StreamPersonData { person: p, credits })
+}
+
 fn stream_fetch_page_pair(path: str, kind: str, max: u64, key: str, lang: str, meta_dir: str) -> (Vec<StreamMedia>, Vec<StreamMedia>, bool, bool, str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let (body, expiry) = tmdb_cache_raw(path.clone(), lang.clone(), meta_dir.clone())
     let cached: Vec<StreamMedia> = []
@@ -1957,6 +2123,7 @@ pub enum StreamReq {
     LoadNetflix { key: str, lang: str, force: bool },
     Search { key: str, lang: str, query: str },
     LoadDetails { key: str, lang: str, media: StreamMedia },
+    LoadPerson { key: str, lang: str, person_id: u64 },
     ResolveKinopoisk { media: StreamMedia, lang: str, imdb_id: str },
     LoadSeason { key: str, lang: str, tv_id: u64, season: u64 },
     EnrichServe { key: str, lang: str },
@@ -2239,6 +2406,20 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
                     }
                 }
             }
+            StreamReq.LoadPerson { key, lang, person_id } => {
+                match fetch_stream_person(person_id, key.clone(), lang.clone(), meta_dir.clone()) {
+                    .Ok(d) => {
+                        let _ = evts.send(AppEvent.StreamPersonLoaded {
+                            ok: true, person_id, person: d.person, credits: d.credits, error: "".clone(),
+                        })
+                    }
+                    .Err(error) => {
+                        let _ = evts.send(AppEvent.StreamPersonLoaded {
+                            ok: false, person_id, person: TmdbPersonDetails {}, credits: [], error,
+                        })
+                    }
+                }
+            }
             StreamReq.ResolveKinopoisk { media, lang, imdb_id } => {
                 let kp = resolve_kinopoisk_cached(media.id, imdb_id, meta_dir.clone())
                 let ok = !kp.is_empty()
@@ -2332,6 +2513,39 @@ test "ai resolved json roundtrip and suggestion dedupe" {
     assert all.len() == 2u64
     assert all[0u64].title == "Fight Club"
     assert all[1u64].title == "The Northman"
+}
+
+test "stream person credits flatten, dedupe and sort" {
+    let person = TmdbPersonDetails {
+        id: 287u64,
+        name: "Brad Pitt".clone(),
+        combined_credits: TmdbPersonCredits {
+            cast: [
+                TmdbPersonCredit { id: 1u64, media_type: "movie".clone(), title: "Low Credit".clone(), popularity: 5.0, vote_count: 10u64, release_date: "2001-01-01".clone() },
+                TmdbPersonCredit { id: 2u64, media_type: "tv".clone(), name: "Popular Show".clone(), popularity: 90.0, vote_count: 100u64, first_air_date: "2010-01-01".clone() },
+                TmdbPersonCredit { id: 1u64, media_type: "movie".clone(), title: "Low Credit".clone(), character: "Extra".clone(), popularity: 5.0 },
+                TmdbPersonCredit { id: 3u64, media_type: "movie".clone(), title: "Adult Title".clone(), adult: true, popularity: 99.0 },
+                TmdbPersonCredit { id: 0u64, media_type: "movie".clone(), title: "No Id".clone() },
+                TmdbPersonCredit { id: 4u64, media_type: "tv".clone(), name: "Even More Popular".clone(), popularity: 90.0, vote_count: 200u64, first_air_date: "2015-01-01".clone() },
+            ],
+            crew: [
+                TmdbPersonCredit { id: 1u64, media_type: "movie".clone(), title: "Low Credit".clone(), character: "Producer".clone() },
+                TmdbPersonCredit { id: 5u64, media_type: "movie".clone(), title: "Directed Film".clone(), popularity: 50.0 },
+            ],
+        },
+    }
+    let credits = stream_person_credits_from_person(person)
+    assert credits.len() == 4u64
+    assert credits[0u64].id == 4u64 && credits[0u64].media_type == "tv"
+    assert credits[1u64].id == 2u64 && credits[1u64].media_type == "tv"
+    assert credits[2u64].id == 5u64 && credits[2u64].media_type == "movie"
+    assert credits[3u64].id == 1u64 && credits[3u64].title == "Low Credit"
+    let sanitized = tmdb_sanitize_json("{\"biography\":null,\"birthday\":null,\"place_of_birth\":null,\"media_type\":null,\"also_known_as\":null,\"combined_credits\":null,\"original_title\":null}".clone())
+    assert sanitized.contains("\"biography\":\"\"".clone())
+    assert sanitized.contains("\"birthday\":\"\"".clone())
+    assert sanitized.contains("\"also_known_as\":[]".clone())
+    assert sanitized.contains("\"combined_credits\":{}".clone())
+    assert sanitized.contains("\"original_title\":\"\"".clone())
 }
 
 test "stream details summary, merge and snapshot helpers" {

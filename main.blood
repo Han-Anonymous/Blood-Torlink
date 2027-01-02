@@ -766,6 +766,21 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 let _ = error
             }
         }
+        AppEvent.StreamPersonLoaded { ok, person_id, person, credits, error } => {
+            if person_id != s.stream_person_id { return }
+            s.stream_person_loading = false
+            if ok {
+                s.stream_person = person.clone()
+                s.stream_person_credits = credits.clone()
+                s.stream_person_loaded = true
+                s.stream_person_error = "".clone()
+            } else {
+                s.stream_person_error = if error.is_empty() { "Could not load this person's filmography".clone() } else { error.clone() }
+                if !s.stream_person_loaded {
+                    s.stream_person_credits = []
+                }
+            }
+        }
         AppEvent.StreamSeasonLoaded { ok, tv_id, season, episodes, error } => {
             if tv_id != s.stream_selected.id || season != s.stream_season { return }
             s.stream_season_loading = false
@@ -922,6 +937,11 @@ fn need_stream_backdrop(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, pa
 fn need_stream_profile(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, path: str) {
     if path.is_empty() { return }
     need_stream_img(mut s, thumb_sink, "c:${path}", "${TMDB_IMG_BASE}/w185${path}", 96u32, 144u32)
+}
+
+fn need_stream_person_photo(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, path: str) {
+    if path.is_empty() { return }
+    need_stream_img(mut s, thumb_sink, "cp:${path}", "${TMDB_IMG_BASE}/w300${path}", 264u32, 396u32)
 }
 
 fn need_list_posters(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>, list: Vec<StreamMedia>, max: u64) {
@@ -1098,6 +1118,12 @@ fn schedule_stream_images(mut s: AppState, thumb_sink: std.sync.Sink<ThumbReq>) 
             need_list_posters(mut s, thumb_sink, stream_filter_not_interested(s.stream_data.clone(), s.stream_details.recommendations.results.clone()), 20u64)
             need_list_posters(mut s, thumb_sink, stream_filter_not_interested(s.stream_data.clone(), s.stream_details.similar.results.clone()), 20u64)
         }
+    } else if s.stream_view == STREAM_VIEW_PERSON {
+        need_stream_person_photo(mut s, thumb_sink, s.stream_person.profile_path.clone())
+        if s.stream_person_loaded {
+            let person_credit_list = stream_filter_not_interested(s.stream_data.clone(), s.stream_person_credits.clone())
+            need_list_posters(mut s, thumb_sink, person_credit_list, 60u64)
+        }
     }
 }
 
@@ -1240,6 +1266,33 @@ fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, r
         s.stream_searching = false
         s.stream_search_done = true
         s.stream_search_error = "stream worker unavailable".clone()
+    }
+}
+
+fn begin_stream_person(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs } {
+    if s.stream_person_id == 0u64 || s.stream_data.api_key.is_empty() { return }
+    s.stream_person_loading = true
+    s.stream_person_error = "".clone()
+    s.stream_person_loaded = false
+    s.stream_person = TmdbPersonDetails {}
+    s.stream_person_credits = []
+    // Instant cached hydration (stale allowed), then incremental refresh in worker.
+    match stream_person_cache_peek(s.stream_person_id, s.stream_data.lang.clone(), meta_cache_dir()) {
+        .Some(cached) => {
+            s.stream_person = cached.person.clone()
+            s.stream_person_credits = cached.credits.clone()
+            s.stream_person_loaded = true
+        }
+        .None => (),
+    }
+    let sent = stream_sink.try_send(StreamReq.LoadPerson {
+        key: s.stream_data.api_key.clone(),
+        lang: s.stream_data.lang.clone(),
+        person_id: s.stream_person_id,
+    })
+    if sent is .Err(_) {
+        s.stream_person_loading = false
+        s.stream_person_error = "stream worker unavailable".clone()
     }
 }
 
@@ -2906,6 +2959,7 @@ fn handle_msg(
             s.ai_sug_ctx_open = false
             s.local_ctx_open = false
             s.palette_open = false
+            s.stream_source_menu_open = false
             reset_stream_images(mut s)
             if w == 1u64 {
                 s.workspace = 1u64
@@ -2930,6 +2984,7 @@ fn handle_msg(
             s.ai_sug_ctx_open = false
             s.local_ctx_open = false
             s.palette_open = false
+            s.stream_source_menu_open = false
             s.workspace = 1u64
             s.screen = CAT_STREAM
             if view == STREAM_VIEW_LOCAL {
@@ -2961,6 +3016,7 @@ fn handle_msg(
         Msg.StreamRefreshHome => {
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
+            s.stream_source_menu_open = false
             if !s.stream_data.api_key.is_empty() {
                 let _ = AppSys.clear_tmdb_cache()
                 s.workspace = 1u64
@@ -2981,6 +3037,7 @@ fn handle_msg(
         Msg.StreamRefreshNetflix => {
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
+            s.stream_source_menu_open = false
             s.workspace = 1u64
             s.screen = CAT_STREAM
             s.stream_view = STREAM_VIEW_NETFLIX
@@ -3009,6 +3066,7 @@ fn handle_msg(
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
+            s.stream_source_menu_open = false
             s.workspace = 1u64
             s.screen = CAT_STREAM
             if s.stream_view != STREAM_VIEW_DETAILS { s.stream_return_view = s.stream_view }
@@ -3022,6 +3080,7 @@ fn handle_msg(
                 stop_stream_player(mut s)
                 s.stream_ctx_open = false
                 s.ai_sug_ctx_open = false
+                s.stream_source_menu_open = false
                 s.workspace = 1u64
                 s.screen = CAT_STREAM
                 if s.stream_view != STREAM_VIEW_DETAILS { s.stream_return_view = s.stream_view }
@@ -3035,10 +3094,74 @@ fn handle_msg(
                 set_notice(mut s, "Add a free TMDB API key in Settings for details and artwork.", 2u64)
             }
         }
+        Msg.StreamOpenPerson(cast) => {
+            if cast.id == 0u64 {
+                set_notice(mut s, "No TMDB profile is linked to this cast member.", 2u64)
+                return
+            }
+            stop_stream_player(mut s)
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            s.stream_source_menu_open = false
+            s.workspace = 1u64
+            s.screen = CAT_STREAM
+            if s.stream_view == STREAM_VIEW_DETAILS {
+                s.stream_person_return_view = STREAM_VIEW_DETAILS
+                s.stream_person_return_media = s.stream_selected.clone()
+                s.stream_person_details_return = s.stream_return_view
+            } else {
+                s.stream_person_return_view = s.stream_view
+                s.stream_person_return_media = StreamMedia {}
+                s.stream_person_details_return = s.stream_return_view
+            }
+            s.stream_person_cast = cast.clone()
+            s.stream_person_id = cast.id
+            s.stream_view = STREAM_VIEW_PERSON
+            reset_stream_images(mut s)
+            begin_stream_person(mut s, stream_sink)
+        }
+        Msg.StreamRetryPerson => {
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            s.stream_source_menu_open = false
+            begin_stream_person(mut s, stream_sink)
+        }
+        Msg.StreamSourceMenu => {
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            s.local_ctx_open = false
+            s.palette_open = false
+            s.stream_source_menu_open = !s.stream_source_menu_open
+        }
         Msg.StreamBack => {
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
+            s.stream_source_menu_open = false
+            if s.stream_view == STREAM_VIEW_PERSON {
+                s.stream_person_loading = false
+                let back = s.stream_person_return_view
+                if back == STREAM_VIEW_DETAILS && s.stream_person_return_media.id > 0u64 {
+                    s.stream_view = STREAM_VIEW_DETAILS
+                    s.stream_selected = s.stream_person_return_media.clone()
+                    s.stream_return_view = s.stream_person_details_return
+                    s.stream_play_error = "".clone()
+                    reset_stream_images(mut s)
+                    begin_stream_details(mut s, stream_sink)
+                } else {
+                    s.stream_view = back
+                    s.stream_details_ok = false
+                    s.stream_details_loading = false
+                    s.stream_details_cached = false
+                    s.stream_details_collection_loading = false
+                    s.stream_details_kinopoisk_loading = false
+                    s.stream_details_error = "".clone()
+                    s.stream_season_loading = false
+                    s.stream_play_error = "".clone()
+                    reset_stream_images(mut s)
+                }
+                return
+            }
             s.stream_view = s.stream_return_view
             s.stream_details_ok = false
             s.stream_details_loading = false
@@ -3076,6 +3199,7 @@ fn handle_msg(
         Msg.StreamPickSource(id) => {
             let def = stream_source_def(id.clone())
             s.stream_data.source = def.id.clone()
+            s.stream_source_menu_open = false
             s.stream_play_error = "".clone()
             if def.needs_kp { s.stream_kinopoisk_tried = 0u64 }
             let _ = save_stream_data(s.stream_data.clone())

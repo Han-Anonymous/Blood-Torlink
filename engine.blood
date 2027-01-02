@@ -148,6 +148,13 @@ pub enum AppEvent {
         error: str,
     },
     StreamDetailsKinopoisk { ok: bool, media_id: u64, kinopoisk_id: str, error: str },
+    StreamPersonLoaded {
+        ok: bool,
+        person_id: u64,
+        person: TmdbPersonDetails,
+        credits: Vec<StreamMedia>,
+        error: str,
+    },
     StreamSeasonLoaded { ok: bool, tv_id: u64, season: u64, episodes: Vec<TmdbEpisode>, error: str },
     StreamAiResolved { ok: bool, items: Vec<AiResolved>, error: str },
     NetflixTop10Loaded { ok: bool, data: NetflixTop10Data, error: str },

@@ -634,3 +634,15 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] **Tests & verification:** added details summary/merge/snapshot JSON round-trip unit test; total tests 61/61. Verified live stream worker with isolated meta cache: Discover row events + done, movie base + collection events + snapshot save/load, lazy Kinopoisk resolve, and TV base + season 1 episodes events all passed against TMDB/Wikidata.
 - Verification baseline: `blood check`, `blood test` (61/61), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
 - Release version: **0.12.37**.
+
+---
+
+# v0.12.38 - Top-bar details navigation, gear source picker, clickable cast pages
+
+- [x] **Top-bar Back/Reload icons:** removed the details-page sub-header and moved Back (`arrow.left`) and Reload (`arrow.clockwise`) into the application top bar at the upper-left (beside the search field), visible for Details and Person views; both are icon-only buttons with hover/active styling and accessibility labels. Top-bar Reload calls details refresh on Details and person refresh on Person pages.
+- [x] **Compact source picker:** removed the large Stream source card from details. A gear icon sits directly next to **Watch now** / **Watch SxEy** and opens a centered source picker modal (2-column grid of all 10 sources, active check, notes, Close/Esc/backdrop close). Selecting a source updates Watch, Copy link, mobile QR, persists the default and triggers lazy Kinopoisk resolution when KinoHub is chosen; the hint line shows the current source.
+- [x] **Clickable cast → person filmography page:** cast cards in Top Cast are now hover-highlighted buttons opening a new `STREAM_VIEW_PERSON` page backed by TMDB `/person/{id}?append_to_response=combined_credits,external_ids`. New `TmdbPersonDetails`, `TmdbPersonCredit`, `TmdbPersonCredits` models + `StreamReq.LoadPerson`/`AppEvent.StreamPersonLoaded` and cached-first `stream_person_cache_peek` hydration. Flattened cast+crew credits are filtered to movies/TV, deduped and sorted by popularity/vote/year; person page shows profile photo (w300 cache), department/birthday/place pills, biography and Movies + TV Shows grids. Back/Reload top-bar buttons work on person pages; Back returns to the originating details page (and then its original return view), while clicking a credit opens its details and Back returns to the person page.
+- [x] **TMDB JSON sanitizer hardening:** added nullable biography/birthday/deathday/place_of_birth/media_type/original_title strings, also_known_as/cast/crew arrays and combined_credits/external_ids objects.
+- [x] **Tests:** added person credit flatten/dedupe/sort + sanitizer unit test; total tests 62/62. Live worker smoke test verified TMDB person load for Brad Pitt (movies + TV credits) and person cache peek.
+- Verification baseline: `blood check`, `blood test` (62/62), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
+- Release version: **0.12.38**.

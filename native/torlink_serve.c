@@ -96,6 +96,7 @@ typedef struct {
     char meta_people[4096];
     char meta_studios[512];
     char meta_tagline[512];
+    int enhanced_audio;
 } Item;
 
 typedef struct {
@@ -956,6 +957,17 @@ static int is_video_ext(const char *ext) {
     return 0;
 }
 
+static int has_enhanced_marker_utf8(const char *video_path) {
+    if (!video_path || !video_path[0]) return 0;
+    wchar_t *w = NULL;
+    if (!utf8_to_wide_alloc(video_path, &w)) return 0;
+    wchar_t marker[2200];
+    int n = swprintf(marker, 2200, L"%ls.torlink-enhanced", w);
+    free(w);
+    if (n <= 0) return 0;
+    return GetFileAttributesW(marker) != INVALID_FILE_ATTRIBUTES;
+}
+
 static uint64_t file_id_of_w(const wchar_t *path) {
     HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1253,6 +1265,7 @@ static int scan_library_locked(const char *media_dir) {
     int ok = 1;
     for (int i = 0; i < pl->count; i++) {
         const char *path = pl->items[i].path;
+        int enhanced_audio = has_enhanced_marker_utf8(path);
         const char *base = base_name_of(path);
         char stem[512];
         copy_str(stem, sizeof(stem), base);
@@ -1345,6 +1358,7 @@ static int scan_library_locked(const char *media_dir) {
             copy_str(e.path_utf8, sizeof(e.path_utf8), path);
             e.mtime = pl->items[i].mtime;
             e.file_size = pl->items[i].size;
+            e.enhanced_audio = enhanced_audio;
             copy_str(e.overview, sizeof(e.overview), "Episode from your Torlink library.");
             items_push(&arr, &n, &cap, &e);
         } else {
@@ -1386,6 +1400,7 @@ static int scan_library_locked(const char *media_dir) {
             copy_str(m.path_utf8, sizeof(m.path_utf8), path);
             m.mtime = pl->items[i].mtime;
             m.file_size = pl->items[i].size;
+            m.enhanced_audio = enhanced_audio;
             copy_str(m.overview, sizeof(m.overview), "Movie served from your Torlink library.");
             items_push(&arr, &n, &cap, &m);
         }
@@ -2127,9 +2142,10 @@ static void write_library_files_locked(void) {
         sanitize_field(path, sizeof(path), it->path_utf8);
         const char *kind = it->type == 0 ? "movie" : "episode";
         char line[3600];
-        snprintf(line, sizeof(line), "%s\t%s\t%s\t%d\t%s\t%s\t%d\t%d\t%s\t%s\t%lld\n",
+        snprintf(line, sizeof(line), "%s\t%s\t%s\t%d\t%s\t%s\t%d\t%d\t%s\t%s\t%lld\t%d\n",
                  kind, it->id, name, it->year, it->series_id, series_name,
-                 it->season_num, it->ep_num, path, it->container, (long long)it->file_size);
+                 it->season_num, it->ep_num, path, it->container, (long long)it->file_size,
+                 it->enhanced_audio);
         sb_add(&b, line);
     }
     for (int i = 0; i < g_sub_count; i++) {

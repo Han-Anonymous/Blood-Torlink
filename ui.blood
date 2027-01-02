@@ -1356,13 +1356,17 @@ fn draw_transfer_card(s: AppState, t: PeerTransfer, i: u64, mut v: ui.View<Msg>)
     let status_lbl = if done { "On this device" } else if failed { "Failed" } else if canceled { "Cancelled" } else if t.status == PEER_TRANSFER_DOWNLOADING { "Downloading" } else { "Queued" }
     let meta_st = ts(mut v, 11.5, ui.FACE_REGULAR, c_muted())
     let frac: f32 = if t.total_bytes > 0u64 { (t.done_bytes.to_f32() / t.total_bytes.to_f32()).clamp(0.0, 1.0) } else { 0.0 }
-    let stats = if done { "Copied to the local app library with sidecars".clone() } else if failed { if t.error.is_empty() { "Transfer failed".clone() } else { truncate(t.error.clone(), 80u64) } } else if canceled { "Cancelled - partial data kept for resume".clone() } else if t.total_bytes > 0u64 { "${format_bytes(t.done_bytes)} of ${format_bytes(t.total_bytes)}".clone() } else { "Waiting for the peer daemon...".clone() }
+    let done_txt = if t.dest_path.is_empty() { "Copied to the local app library with sidecars".clone() } else { "Replaced the local copy with enhanced media + sidecars".clone() }
+    let stats = if done { done_txt } else if failed { if t.error.is_empty() { "Transfer failed".clone() } else { truncate(t.error.clone(), 80u64) } } else if canceled { "Cancelled - partial data kept for resume".clone() } else if t.total_bytes > 0u64 { "${format_bytes(t.done_bytes)} of ${format_bytes(t.total_bytes)}".clone() } else { "Waiting for the peer daemon...".clone() }
     v.row("tr_${i}", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 10.0, pad: ui.Insets.xy(11.0, 9.0), animate: true }) }) { mut v =>
         icon_tile(mut v, "tr_ic", if done { "checkmark.circle.fill" } else { "arrow.down.circle" }, stc.scale_alpha(0.13), stc, 34.0, 9.0)
         v.col("tr_body", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
             v.row("tr_top", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                 icon_pill(mut v, "tr_peer", "desktopcomputer", t.peer_name.clone(), c_cyan(), 9.0)
                 v.text("tr_title", truncate(t.name.clone(), 48u64), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                if !t.dest_path.is_empty() {
+                    icon_pill(mut v, "tr_replace", "waveform", "Replace local", c_cyan(), 9.0)
+                }
                 icon_pill(mut v, "tr_status", if done { "checkmark.circle.fill" } else { "arrow.down.circle" }, status_lbl, stc, 9.5)
             }
             v.row("tr_mid", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
@@ -2421,6 +2425,7 @@ fn draw_local_settings_card(s: AppState, mut v: ui.View<Msg>) {
         v.rect("cl_norm_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_border()) }) })
         v.text("cl_norm_lbl", "Audio loudness normalization (FFmpeg)", lbl_st)
         v.text("cl_norm_desc", "Right-click a local movie or episode in the Local Library and choose Normalize audio. FFmpeg evens out quiet dialogue and sudden loud peaks with dynaudnorm + EBU R128 loudnorm (-16 LUFS), re-encodes every audio track as AAC stereo 48 kHz 192 kbps while copying the video stream untouched, and atomically replaces the app-library video. The native mpv player, Streamyfin/Jellyfin and Android TV then serve the enhanced audio; the original Torlink download stays untouched for seeding. Requires ffmpeg.exe in tools\\ffmpeg.exe or PATH and temporary free disk space roughly the size of the movie.", desc_st)
+        v.text("cl_submgr_desc", "Local Library cards show Subtitles and Enhanced audio pills. Right-click a local card and choose Manage subtitles to open the per-video subtitle manager (list sidecar tracks, add .srt/.vtt/.ass/.ssa files, generate TinyASR subtitles, remove tracks). If a paired PC has an enhanced-audio copy of the same title, the context menu adds Pull enhanced copy from <PC>, which replaces the local duplicate in place while keeping its item ID, progress/favorites and sidecars.", desc_st)
         if s.audnorm_busy {
             let norm_txt = "Normalizing audio - ${truncate(s.audnorm_item_label.clone(), 58u64)}  -  ${s.audnorm_pct}%".clone()
             v.text("cl_norm_busy", norm_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, c_cyan()))
@@ -3437,7 +3442,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let show_androidtv = f.is_empty() || local_contains_ci("android tv androidtv jellyfin tv television shield living room quick connect tv app connect device playback login credentials".clone(), f.clone())
     let show_search = f.is_empty() || local_contains_ci("search marlin aliases synonyms saved token filters analytics trending index bookmarks history".clone(), f.clone())
     let show_stream = f.is_empty() || local_contains_ci("streaming tmdb api key metadata language source webview player theater".clone(), f.clone())
-    let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles opensubtitles organize organizer rescan theater player mpv tinyasr asr offline transcription speech language model audio normalize normalization loudness volume dynaudnorm loudnorm limiter".clone(), f.clone())
+    let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles subtitle manager opensubtitles organize organizer rescan theater player mpv tinyasr asr offline transcription speech language model audio normalize normalization loudness volume dynaudnorm loudnorm limiter enhanced pull duplicate replace pills".clone(), f.clone())
     let show_ai = f.is_empty() || local_contains_ci("ai assistant subscription opencode hermes openai chatgpt model metadata organize suggestions daily automations".clone(), f.clone())
     let show_folder = f.is_empty() || local_contains_ci("download folder path directory browse save destination".clone(), f.clone())
     let show_trackers = f.is_empty() || local_contains_ci("trackers announce magnet udp".clone(), f.clone())
@@ -3791,6 +3796,9 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         }
         if s.local_ctx_open {
             draw_local_overlay(s, mut v)
+        }
+        if s.submgr_open {
+            draw_subtitle_manager_overlay(s, mut v)
         }
         if s.ai_sug_ctx_open {
             draw_ai_sug_overlay(s, mut v)

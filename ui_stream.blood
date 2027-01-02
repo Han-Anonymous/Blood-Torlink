@@ -1358,7 +1358,7 @@ fn local_card(s: AppState, it: LocalItem, width: f32, key: str, mut v: ui.View<M
                 }
                 v.space()
                 v.row("${key}_pbot", ui.Box { h: .Hug, align: .End, gap: 4.0 }) { mut v =>
-                    let has_chips = it.played || it.progress_ticks > 0u64 || it.subs.len() > 0u64 || it.favorite || it.series_favorite
+                    let has_chips = it.played || it.progress_ticks > 0u64 || it.subs.len() > 0u64 || it.enhanced_audio || it.favorite || it.series_favorite
                     if has_chips {
                         v.col("${key}_pstack", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Start }) { mut v =>
                             if it.played {
@@ -1373,7 +1373,11 @@ fn local_card(s: AppState, it: LocalItem, width: f32, key: str, mut v: ui.View<M
                                 poster_badge(mut v, "resume", "play.fill", resume_lbl, c_warn())
                             }
                             if it.subs.len() > 0u64 {
-                                poster_badge(mut v, "subs", "captions.bubble", "${it.subs.len()}", c_accent2())
+                                let sub_lbl = if narrow { "Subs ${it.subs.len()}".clone() } else { "Subtitles ${it.subs.len()}".clone() }
+                                poster_badge(mut v, "subs", "captions.bubble", sub_lbl, c_accent2())
+                            }
+                            if it.enhanced_audio {
+                                poster_badge(mut v, "enh", "waveform", if narrow { "Enhanced".clone() } else { "Enhanced audio".clone() }, c_cyan())
                             }
                             if it.favorite {
                                 poster_badge(mut v, "fav", "star.fill", "Favorite", c_warn())
@@ -1427,8 +1431,8 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
     if it.id.is_empty() { return }
     let tone = if it.kind == "episode" { ui.Color.srgb(96u8, 165u8, 250u8, 1.0) } else { ui.Color.srgb(52u8, 211u8, 153u8, 1.0) }
     let vp = v.vp()
-    let menu_w = 286.0
-    let est_h = 500.0
+    let menu_w = 312.0
+    let est_h = 570.0
     let max_x = if vp.w - menu_w - 10.0 > 10.0 { vp.w - menu_w - 10.0 } else { 10.0 }
     let max_y = if vp.h - est_h - 10.0 > 10.0 { vp.h - est_h - 10.0 } else { 10.0 }
     let mx = s.local_ctx_x.clamp(10.0, max_x)
@@ -1475,9 +1479,22 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
                     let pop_lbl = if it.remote { "Stream in standalone window" } else { "Play in standalone window" }
                     ctx_item(mut v, "lctx_play_window", "arrow.up.right.square", c_accent2(), pop_lbl, "New window".clone(), .LocalPlayStandalone(it.clone()))
                     if it.remote {
-                        ctx_item(mut v, "lctx_dl_dev", "arrow.down.to.line", c_cyan(), "Download to this device", "Copy media + subtitles".clone(), .LocalDownloadToDevice(it.clone()))
+                        let dl_hint = if it.enhanced_audio { "Enhanced audio + subs".clone() } else { "Copy media + subtitles".clone() }
+                        ctx_item(mut v, "lctx_dl_dev", "arrow.down.to.line", c_cyan(), "Download to this device", dl_hint, .LocalDownloadToDevice(it.clone()))
                     }
                     if !it.remote {
+                        let rdup = s.local_ctx_remote_dup.clone()
+                        if rdup.remote && !rdup.id.is_empty() {
+                            let pull_lbl = "Pull enhanced copy from ${truncate(rdup.peer_name.clone(), 18u64)}".clone()
+                            ctx_item(mut v, "lctx_pull_enh", "waveform", c_cyan(), pull_lbl, "Replace local".clone(), .LocalPullRemoteCopy { local: it.clone(), remote: rdup.clone() })
+                        }
+                        let sub_hint = if it.subs.len() > 0u64 {
+                            let word = if it.subs.len() == 1u64 { "track".clone() } else { "tracks".clone() }
+                            "${it.subs.len()} ${word}".clone()
+                        } else {
+                            "Add subtitles".clone()
+                        }
+                        ctx_item(mut v, "lctx_submgr", "captions.bubble", c_accent2(), "Manage subtitles", sub_hint, .LocalOpenSubtitleManager(it.clone()))
                         let asr_busy_this = s.asr_busy && s.asr_item_id == it.id
                         let asr_label = if asr_busy_this { "Generating subtitles..." } else { "Generate subtitles (TinyASR)" }
                         let asr_hint = if asr_busy_this {
@@ -1489,9 +1506,11 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
                         }
                         ctx_item(mut v, "lctx_asr", "sparkles", c_accent2(), asr_label, asr_hint, .LocalGenerateSubtitles(it.clone()))
                         let norm_busy_this = s.audnorm_busy && s.audnorm_item_id == it.id
-                        let norm_label = if norm_busy_this { "Normalizing audio..." } else { "Normalize audio" }
+                        let norm_label = if norm_busy_this { "Normalizing audio..." } else if it.enhanced_audio { "Re-normalize audio" } else { "Normalize audio" }
                         let norm_hint = if norm_busy_this {
                             "${s.audnorm_pct}%".clone()
+                        } else if it.enhanced_audio {
+                            "Enhanced".clone()
                         } else if !local_audio_norm_supported(it.path.clone()) {
                             "MKV/MP4 only".clone()
                         } else {
@@ -1506,6 +1525,120 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
                     ctx_item(mut v, "lctx_played", "checkmark.circle", c_good(), played_lbl, "Shared with Streamyfin".clone(), .LocalTogglePlayed(it.clone()))
                     let fav_lbl = if it.favorite { "Remove from favorites".clone() } else { "Add to favorites".clone() }
                     ctx_item(mut v, "lctx_fav", if it.favorite { "star.fill" } else { "star" }, c_warn(), fav_lbl, "Shared with Streamyfin & Android TV".clone(), .LocalToggleFavorite(it.clone()))
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_subtitle_manager_overlay(s: AppState, mut v: ui.View<Msg>) {
+    if !s.submgr_open { return }
+    let it = match local_item_by_id(s.local_items, s.submgr_item_id.clone()) {
+        .Some(x) => x,
+        .None => LocalItem {},
+    }
+    let tone = c_accent2()
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("submgr_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.LocalSubtitleManagerClose)
+        let bd_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(4u8, 3u8, 9u8, 0.58)) })
+        v.col("submgr_backdrop", ui.Box { w: .Fill, h: .Fill, style: bd_st }) { mut v =>
+            v.on_click(Msg.LocalSubtitleManagerClose)
+        }
+        v.col("submgr_pos", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(20.0, 20.0) }) { mut v =>
+            let panel_st = v.style(ui.Style {
+                overlay: true,
+                blocks_input: true,
+                bg: .Some(c_panel()),
+                border_w: 1.0,
+                border: .Some(tone.scale_alpha(0.55)),
+                radius: 16.0,
+                pad: ui.Insets.all(14.0),
+                shadow_blur: 34.0,
+                shadow_dy: 12.0,
+                shadow_alpha: 0.55,
+                fade_enter: true,
+                enter_dy: 6.0,
+                animate: true,
+            })
+            v.col("submgr_panel", ui.Box { w: .Fixed { pt: 780.0 }, h: .Hug, gap: 9.0, style: panel_st }) { mut v =>
+                v.row("submgr_head", ui.Box { h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                    icon_tile(mut v, "submgr_ic", "captions.bubble", tone.scale_alpha(0.15), tone, 34.0, 9.0)
+                    v.col("submgr_titles", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                        v.text("submgr_title", "Subtitle manager", ts(mut v, 16.0, ui.FACE_SEMIBOLD, c_text()))
+                        let sub_lbl = if it.id.is_empty() { "Item is no longer in the library".clone() } else { local_item_label(it.clone()) }
+                        v.text("submgr_sub", truncate(sub_lbl, 80u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                    }
+                    v.space()
+                    if !it.id.is_empty() {
+                        let track_word = if it.subs.len() == 1u64 { "track".clone() } else { "tracks".clone() }
+                        icon_pill(mut v, "submgr_cnt", "captions.bubble", "${it.subs.len()} subtitle ${track_word}", tone, 9.5)
+                        if it.enhanced_audio {
+                            icon_pill(mut v, "submgr_enh", "waveform", "Enhanced audio", c_cyan(), 9.5)
+                        }
+                    }
+                    action_button(mut v, "submgr_close", "xmark", "Close", .Hug, 30.0, 3u64, .LocalSubtitleManagerClose)
+                }
+                if it.id.is_empty() {
+                    v.text("submgr_missing", "Rescan the Local Library, then open the subtitle manager again.", ts(mut v, 12.0, ui.FACE_REGULAR, c_muted()))
+                } else {
+                    v.row("submgr_actions", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        action_button(mut v, "submgr_add", "plus.circle", "Add subtitle file", .Hug, 34.0, 0u64, .LocalSubtitleAdd)
+                        let busy_this = s.asr_busy && s.asr_item_id == it.id
+                        let gen_lbl = if busy_this { "Generating..." } else { "Generate subtitles (TinyASR)" }
+                        action_button(mut v, "submgr_gen", "sparkles", gen_lbl, .Hug, 34.0, if busy_this { 4u64 } else { 1u64 }, .LocalGenerateSubtitles(it.clone()))
+                        action_button(mut v, "submgr_folder", "folder", "Open folder", .Hug, 34.0, 3u64, .LocalOpenFolder(it.clone()))
+                        action_button(mut v, "submgr_rescan", "arrow.clockwise", "Rescan", .Hug, 34.0, 3u64, .LocalRefresh)
+                        v.space()
+                        action_button(mut v, "submgr_play", "play.circle", "Play video", .Hug, 34.0, 1u64, .LocalPlay(it.clone()))
+                    }
+                    if s.asr_busy && s.asr_item_id == it.id {
+                        v.row("submgr_asr_row", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
+                            ui.kit.spinner(mut v, "submgr_asr_spin", 14.0, c_accent2())
+                            let pct = if s.asr_percent > 100u64 { 100u64 } else { s.asr_percent }
+                            let msg = "TinyASR ${s.asr_stage} - ${truncate(s.asr_detail.clone(), 62u64)} - ${pct}%".clone()
+                            v.text("submgr_asr_txt", msg, ts(mut v, 11.0, ui.FACE_MEDIUM, c_accent2()))
+                        }
+                    }
+                    let desc = "Sidecar subtitles live beside the app-library video and are shared with the native player, Jellyfin/Streamyfin and Android TV. Remove keeps the track hidden from the library and prevents organize/peer sync from restoring it; the original download file is untouched.".clone()
+                    v.text("submgr_desc", desc, ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+                    let list_st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 12.0, pad: ui.Insets.xy(8.0, 8.0) })
+                    v.col("submgr_list_box", ui.Box { w: .Fill, h: .Hug, style: list_st }) { mut v =>
+                        if it.subs.len() == 0u64 {
+                            v.col("submgr_empty", ui.Box { w: .Fill, h: .Fixed { pt: 230.0 }, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                                icon_tile(mut v, "submgr_empty_ic", "captions.bubble", tone.scale_alpha(0.14), tone, 44.0, 12.0)
+                                v.text("submgr_empty_t", "No subtitles for this video yet", ts(mut v, 14.5, ui.FACE_SEMIBOLD, c_text()))
+                                v.text("submgr_empty_d1", "Add an .srt, .vtt, .ass or .ssa subtitle file, or generate subtitles offline with TinyASR.".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
+                                v.text("submgr_empty_d2", "New tracks appear instantly in the native player, Jellyfin/Streamyfin and Android TV.".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
+                            }
+                        } else {
+                            let list_h: f32 = if it.subs.len() > 4u64 { 320.0 } else { 22.0 + it.subs.len().to_f32() * 76.0 }
+                            v.scroll("submgr_scroll", ui.Box { h: .Fixed { pt: list_h }, gap: 6.0, pad: ui.Insets { right: SCROLLBAR_GUTTER } }) { mut v =>
+                                for i in 0..it.subs.len() {
+                                    let sub = it.subs[i].clone()
+                                    let (_, fname) = local_split_path(sub.path.clone())
+                                    let label = if !sub.title.is_empty() { sub.title.clone() } else if !fname.is_empty() { fname.clone() } else { "Subtitle ${sub.index}".clone() }
+                                    let lang_lbl = if sub.lang.is_empty() { "und".clone() } else { sub.lang.clone() }
+                                    let codec_lbl = if sub.codec.is_empty() { "SUB".clone() } else { std.text.ascii_upper_str(sub.codec.clone()) }
+                                    let row_st = v.style(ui.Style { bg: .Some(c_field()), border_w: 1.0, border: .Some(c_border()), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0), animate: true })
+                                    v.row("submgr_tr_${i}", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                                        icon_tile(mut v, "submgr_tr_ic_${i}", "captions.bubble", tone.scale_alpha(0.15), tone, 30.0, 8.0)
+                                        v.col("submgr_tr_txt_${i}", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                            v.row("submgr_tr_top_${i}", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                                v.text("submgr_tr_t_${i}", truncate(label.clone(), 42u64), ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                                                icon_pill(mut v, "submgr_tr_lang_${i}", "globe", lang_lbl, tone, 9.0)
+                                                icon_pill(mut v, "submgr_tr_codec_${i}", "captions.bubble", codec_lbl, c_cyan(), 9.0)
+                                            }
+                                            let file_line = if fname.is_empty() { "Subtitle track ${sub.index}".clone() } else { fname.clone() }
+                                            v.text("submgr_tr_f_${i}", truncate(file_line, 78u64), ts(mut v, 10.5, ui.FACE_MEDIUM, c_muted()))
+                                            v.text("submgr_tr_p_${i}", truncate(sub.path.clone(), 92u64), ts(mut v, 9.5, ui.FACE_REGULAR, c_faint()))
+                                        }
+                                        action_button(mut v, "submgr_tr_del_${i}", "trash", "Remove", .Hug, 30.0, 2u64, .LocalSubtitleRemove { item_id: it.id.clone(), path: sub.path.clone() })
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1587,7 +1720,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
                 action_button(mut v, "ll_save_filter", "star.fill", "Save", .Hug, 32.0, 1u64, .SearchSave(s.local_filter.clone()))
                 action_button(mut v, "ll_clear_filter", "xmark", "Clear", .Hug, 32.0, 3u64, .LocalFilterChanged("".clone()))
             }
-            v.text("ll_ctx_hint", "Search title, cast, genre, overview + filters like genre:horror year:2022 studio:a24 - right-click a card: normalize audio / subtitles / folder".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+            v.text("ll_ctx_hint", "Search title, cast, genre, overview + filters like genre:horror year:2022 studio:a24 - right-click a card: audio / subtitles / enhanced copy / folder".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             v.space()
             if s.local_mpv {
                 icon_pill(mut v, "ll_ff_pill", "checkmark.circle.fill", "Native player ready (instant codecs)", c_good(), 10.0)

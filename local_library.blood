@@ -10,6 +10,7 @@ pub struct LocalSub {
     pub codec: str = "",
     pub title: str = "",
     pub path: str = "",
+    pub suffix: str = "",
 }
 
 pub struct LocalItem {
@@ -51,6 +52,7 @@ pub struct LocalItem {
     pub remote: bool = false,
     pub remote_item_id: str = "",
     pub canonical_key: str = "",
+    pub enhanced_audio: bool = false,
 }
 
 struct LocalStateRow {
@@ -165,6 +167,147 @@ pub fn local_audio_norm_temp_path(path: str) -> str {
     "${path}.torlink-norm".clone()
 }
 
+pub fn local_audio_enhanced_marker_path(path: str) -> str {
+    "${path}.torlink-enhanced".clone()
+}
+
+pub fn local_audio_is_enhanced(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    std.sys.Fs.exists(local_audio_enhanced_marker_path(path)) ?? false
+}
+
+pub fn local_set_audio_enhanced(path: str, on: bool) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let marker = local_audio_enhanced_marker_path(path)
+    if on {
+        match (try std.sys.Fs.write(marker, std.bytes.of_str("normalized-v1\n".clone()))) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    } else if std.sys.Fs.exists(marker.clone()) ?? false {
+        match (try std.sys.Fs.remove(marker)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+pub fn local_ignored_subs_path(video_path: str) -> str {
+    "${video_path}.torlink-ignored-subs".clone()
+}
+
+pub fn local_sub_suffix_valid(suffix: str) -> bool {
+    let s = suffix.trim().clone()
+    if s.len() < 2u64 || s.len() > 200u64 { return false }
+    if s.byte(0u64) != 46u8 { return false }
+    if s.contains("..") || s.contains("\\") || s.contains("/") || s.contains(":") || s.contains("\t") || s.contains("\n") || s.contains("\r") { return false }
+    true
+}
+
+/// Suffix after the video stem for a matching sidecar, e.g. ".en.srt".
+pub fn local_sub_suffix_for_path(video_path: str, sub_path: str) -> str {
+    if video_path.is_empty() || sub_path.is_empty() { return "".clone() }
+    let (_, vf) = local_split_path(video_path)
+    let (_, sf) = local_split_path(sub_path)
+    let vcut = vf.len()
+    for i in 0..vf.len() {
+        if vf.byte(i) == 46u8 { vcut = i }
+    }
+    if vcut == 0u64 || vcut >= vf.len() { return "".clone() }
+    let stem_low = std.text.ascii_lower_str(vf[0u64..vcut].clone())
+    let sf_low = std.text.ascii_lower_str(sf)
+    if sf_low.len() <= stem_low.len() { return "".clone() }
+    if sf_low[0u64..stem_low.len()].clone() != stem_low { return "".clone() }
+    let suffix = sf_low[stem_low.len()..sf_low.len()].clone()
+    if local_sub_suffix_valid(suffix.clone()) { suffix } else { "".clone() }
+}
+
+fn local_ignored_subs_read(video_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if video_path.is_empty() { return out }
+    let text = match local_read_text(local_ignored_subs_path(video_path)) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    for line in text.lines() {
+        let s = std.text.ascii_lower_str(line.trim().clone())
+        if local_sub_suffix_valid(s.clone()) && !out.contains(s.clone()) { out.push(s) }
+    }
+    out
+}
+
+pub fn local_sub_ignored(video_path: str, suffix: str) -> bool needs { std.sys.Fs } {
+    let s = std.text.ascii_lower_str(suffix.trim().clone())
+    if !local_sub_suffix_valid(s.clone()) { return false }
+    for x in local_ignored_subs_read(video_path) {
+        if x == s { return true }
+    }
+    false
+}
+
+pub fn local_ignore_sub(video_path: str, suffix: str) -> bool needs { std.sys.Fs } {
+    let s = std.text.ascii_lower_str(suffix.trim().clone())
+    if video_path.is_empty() || !local_sub_suffix_valid(s.clone()) { return false }
+    let list = local_ignored_subs_read(video_path.clone())
+    if !list.contains(s.clone()) { list.push(s) }
+    let text = ""
+    for x in list { text.push("${x}\n") }
+    match (try std.sys.Fs.write(local_ignored_subs_path(video_path), std.bytes.of_str(text))) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+pub fn local_unignore_sub(video_path: str, suffix: str) needs { std.sys.Fs } {
+    let s = std.text.ascii_lower_str(suffix.trim().clone())
+    if video_path.is_empty() || !local_sub_suffix_valid(s.clone()) { return }
+    let old = local_ignored_subs_read(video_path.clone())
+    if !old.contains(s.clone()) { return }
+    let keep = ""
+    for x in old { if x != s { keep.push("${x}\n") } }
+    let path = local_ignored_subs_path(video_path)
+    if keep.is_empty() {
+        if std.sys.Fs.exists(path.clone()) ?? false {
+            match (try std.sys.Fs.remove(path)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+        }
+    } else {
+        match (try std.sys.Fs.write(path, std.bytes.of_str(keep))) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Removes app-library sidecars the user explicitly removed in the subtitle manager
+/// (they may be re-linked by organize from the original download or peer sync).
+pub fn local_prune_ignored_subs() needs { std.sys.Env, std.sys.Fs } {
+    let items = load_local_library()
+    for it in items {
+        if it.remote || it.path.is_empty() { continue }
+        let ignored = local_ignored_subs_read(it.path.clone())
+        if ignored.len() == 0u64 { continue }
+        let (folder, file) = local_split_path(it.path.clone())
+        let cut = file.len()
+        for i in 0..file.len() {
+            if file.byte(i) == 46u8 { cut = i }
+        }
+        if cut == 0u64 || cut >= file.len() { continue }
+        let stem = file[0u64..cut].clone()
+        for suffix in ignored {
+            let p = "${folder}\\${stem}${suffix}".clone()
+            if std.sys.Fs.exists(p.clone()) ?? false {
+                match (try std.sys.Fs.remove(p)) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+}
+
 pub fn local_media_needs_transcode(path: str) -> bool needs { AppSys } {
     if path.is_empty() { return false }
     let pb: Vec<u8> = std.bytes.of_str(path.clone())
@@ -249,6 +392,7 @@ pub fn load_local_library() -> Vec<LocalItem> needs { std.sys.Env, std.sys.Fs } 
         it.path = f[8u64].clone()
         it.container = f[9u64].clone()
         it.size = parse_u64_loose(f[10u64].clone())
+        it.enhanced_audio = local_audio_is_enhanced(it.path.clone())
         let meta_key = if kind == "episode" { it.series_id.clone() } else { it.id.clone() }
         let matched_tmdb = false
         for m in meta_rows {
@@ -1201,6 +1345,13 @@ test "local audio normalization support and temp paths" {
     assert !local_audio_norm_supported("C:\\lib\\Movie.avi".clone())
     assert !local_audio_norm_supported("C:\\lib\\Movie.webm".clone())
     assert local_audio_norm_temp_path("C:\\lib\\Movie.mkv".clone()) == "C:\\lib\\Movie.mkv.torlink-norm"
+    assert local_audio_enhanced_marker_path("C:\\lib\\Movie.mkv".clone()) == "C:\\lib\\Movie.mkv.torlink-enhanced"
+    assert local_sub_suffix_for_path("C:\\lib\\Movie.mkv".clone(), "C:\\lib\\Movie.en.tinyasr.srt".clone()) == ".en.tinyasr.srt"
+    assert local_sub_suffix_for_path("C:\\lib\\Movie (2024).mkv".clone(), "C:\\lib\\Movie (2024).ass".clone()) == ".ass"
+    assert local_sub_suffix_for_path("C:\\lib\\Movie.mkv".clone(), "D:\\subs\\Other.en.srt".clone()).is_empty()
+    assert local_sub_suffix_valid(".en.srt".clone())
+    assert !local_sub_suffix_valid("..\\evil.srt".clone())
+    assert !local_sub_suffix_valid("no-dot.srt".clone())
 }
 
 test "local SRT to VTT conversion and path split" {

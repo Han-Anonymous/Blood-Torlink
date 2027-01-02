@@ -567,6 +567,7 @@ static void peer_respond_library(Req *r) {
         sb_kv_ll(&b, "episode", it->ep_num, 1);
         sb_kv_str(&b, "container", it->container, 1);
         sb_kv_ll(&b, "size", (long long)it->file_size, 1);
+        sb_kv_bool(&b, "enhanced_audio", it->enhanced_audio ? 1 : 0, 1);
         sb_kv_ll(&b, "runtime_ticks", (long long)it->meta_runtime_ticks, 1);
         sb_kv_ll(&b, "runtime_mins", runtime, 1);
         sb_kv_str(&b, "overview", it->meta_overview[0] ? it->meta_overview : it->overview, 1);

@@ -500,6 +500,13 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 let base = asr_base_lang(language.clone())
                 let lang_show = if base.is_empty() { if language.is_empty() { "subtitle".clone() } else { language.clone() } } else { base.clone() }
                 s.asr_last = "Saved ${lang_show} subtitles (${cues} cues): ${truncate(label.clone(), 42u64)}".clone()
+                match local_item_by_id(s.local_items.clone(), item_id.clone()) {
+                    .Some(mit) => {
+                        let suffix = local_sub_suffix_for_path(mit.path.clone(), out_path.clone())
+                        if !suffix.is_empty() { local_unignore_sub(mit.path.clone(), suffix) }
+                    },
+                    .None => (),
+                }
                 local_rescan(mut s, false, false)
                 set_notice(mut s, "TinyASR subtitles saved (${lang_show}, ${cues} cues) for ${truncate(label.clone(), 38u64)}.", 1u64)
                 let _ = notify_user("Subtitles ready", truncate("TinyASR generated ${lang_show} subtitles for ${label}", 160u64))
@@ -1552,6 +1559,7 @@ priv fn local_rescan(mut s: AppState, organize: bool, announce: bool) needs { st
     let media = s.config.download_dir.clone()
     let lib = serve_library_dir()
     let linked = if organize { local_organize_downloads(media.clone(), lib.clone()) } else { 0u64 }
+    local_prune_ignored_subs()
     let n = local_run_scan(media.clone(), lib.clone())
     s.local_items = local_library_with_peers()
     s.local_loaded = true
@@ -1613,36 +1621,30 @@ fn local_player_item(s: AppState) -> Option<LocalItem> {
     local_item_by_id(s.local_items.clone(), s.player_local_id.clone())
 }
 
-fn local_apply_subtitle_file(mut s: AppState, src_path: str) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys } {
-    if !s.player_active || s.player_local_id.is_empty() {
-        set_notice(mut s, "Start a Local Library video before loading a subtitle.", 2u64)
-        return
+fn local_import_subtitle_for(mut s: AppState, current: LocalItem, clean: str) -> str needs { std.sys.Env, std.sys.Fs, ServeSys } {
+    if current.remote {
+        set_notice(mut s, "Subtitles for remote items are managed on the owning PC.", 2u64)
+        return "".clone()
     }
-    let clean = src_path.trim().clone()
+    if current.path.is_empty() || !(std.sys.Fs.exists(current.path.clone()) ?? false) {
+        set_notice(mut s, "The media file for this item was not found on disk.", 3u64)
+        return "".clone()
+    }
     if local_sub_kind_from_path(clean.clone()).is_empty() {
         set_notice(mut s, "Unsupported subtitle file - use .srt, .vtt, .ass or .ssa.", 3u64)
-        return
+        return "".clone()
     }
     if !(std.sys.Fs.exists(clean.clone()) ?? false) {
         set_notice(mut s, "Subtitle file was not found.", 3u64)
-        return
-    }
-    let found = local_player_item(s.clone())
-    if found is .None {
-        s.local_items = local_library_with_peers()
-    }
-    let current = match local_player_item(s.clone()) {
-        .Some(it) => it,
-        .None => {
-            set_notice(mut s, "Could not find the playing Local Library item for this subtitle.", 3u64)
-            return
-        },
+        return "".clone()
     }
     let dst = local_import_subtitle_target(current.path.clone(), clean.clone())
     if dst.is_empty() {
         set_notice(mut s, "Could not choose a subtitle path in the app library.", 3u64)
-        return
+        return "".clone()
     }
+    let suffix = local_sub_suffix_for_path(current.path.clone(), dst.clone())
+    if !suffix.is_empty() { local_unignore_sub(current.path.clone(), suffix) }
     let same = std.text.ascii_lower_str(dst.clone()) == std.text.ascii_lower_str(clean.clone())
     if !same {
         if std.sys.Fs.exists(dst.clone()) ?? false {
@@ -1655,10 +1657,32 @@ fn local_apply_subtitle_file(mut s: AppState, src_path: str) needs { std.sys.Env
         let db = std.bytes.of_str(dst.clone())
         if ServeSys.link_file(sb.view_of(), db.view_of()) == 0 {
             set_notice(mut s, "Could not copy the subtitle into the app library.", 3u64)
-            return
+            return "".clone()
         }
     }
     local_rescan(mut s, false, false)
+    dst
+}
+
+fn local_apply_subtitle_file(mut s: AppState, src_path: str) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys } {
+    if !s.player_active || s.player_local_id.is_empty() {
+        set_notice(mut s, "Start a Local Library video before loading a subtitle.", 2u64)
+        return
+    }
+    let clean = src_path.trim().clone()
+    let found = local_player_item(s.clone())
+    if found is .None {
+        s.local_items = local_library_with_peers()
+    }
+    let current = match local_player_item(s.clone()) {
+        .Some(it) => it,
+        .None => {
+            set_notice(mut s, "Could not find the playing Local Library item for this subtitle.", 3u64)
+            return
+        },
+    }
+    let dst = local_import_subtitle_for(mut s, current.clone(), clean.clone())
+    if dst.is_empty() { return }
     let sub_count = match local_item_by_id(s.local_items.clone(), current.id.clone()) {
         .Some(fresh) => fresh.subs.len(),
         .None => s.player_sub_count + 1u64,
@@ -1947,6 +1971,7 @@ fn local_play_item_standalone(mut s: AppState, it: LocalItem) needs { std.sys.En
 }
 
 fn local_play_item_mode(mut s: AppState, it: LocalItem, standalone: bool) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys, std.sys.Clock } {
+    s.submgr_open = false
     if it.remote {
         let _ = local_play_remote(mut s, it.clone(), standalone, it.progress_ticks / 10000u64, true);
         return
@@ -2252,6 +2277,7 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
                 s.audnorm_pct = 100u64
                 s.audnorm_last = "Audio normalized: ${truncate(label.clone(), 46u64)}".clone()
                 s.audnorm_last_ok = true
+                local_set_audio_enhanced(target.clone(), true)
                 local_rescan(mut s, false, false)
                 set_notice(mut s, "Audio normalized for ${truncate(label.clone(), 38u64)} - ready in native player, Streamyfin & Android TV.", 1u64)
                 let _ = notify_user("Audio normalized", truncate("Normalized loudness for ${label} - ready in the native player, Streamyfin and Android TV.", 160u64))
@@ -5427,13 +5453,114 @@ fn handle_msg(
                         if peer_enqueue_transfer(p.clone(), it.clone()) {
                             s.peer_transfers = peer_load_transfers()
                             let _ = ServeSys.launch_serve()
-                            set_notice(mut s, "Downloading ${truncate(local_item_label(it), 42u64)} from ${p.name} to this device...", 1u64)
+                            let what = if it.enhanced_audio { "enhanced copy of ".clone() } else { "".clone() }
+                            set_notice(mut s, "Downloading ${what}${truncate(local_item_label(it), 38u64)} from ${p.name} to this device...", 1u64)
                         } else {
                             set_notice(mut s, "This item is already queued for download to this device.", 0u64)
                         }
                     },
                     .None => set_notice(mut s, "The machine that owns this item is no longer paired.", 3u64),
                 }
+            }
+        }
+        Msg.LocalPullRemoteCopy { local, remote } => {
+            s.local_ctx_open = false
+            let label = local_item_label(local.clone())
+            if !remote.remote || remote.peer_id.is_empty() {
+                set_notice(mut s, "No remote enhanced copy is available for this title.", 2u64)
+            } else if local.remote || local.path.is_empty() {
+                set_notice(mut s, "Local duplicate file could not be located.", 2u64)
+            } else if s.audnorm_busy && s.audnorm_item_id == local.id {
+                set_notice(mut s, "Audio normalization is still running for this title - remove that job before replacing it.", 2u64)
+            } else if s.player_active && s.player_local_id == local.id {
+                set_notice(mut s, "Stop playback before replacing this local copy with the enhanced remote copy.", 2u64)
+            } else {
+                match peer_by_id(remote.peer_id.clone()) {
+                    .Some(p) => {
+                        if peer_enqueue_transfer_replace(p.clone(), remote.clone(), local.path.clone()) {
+                            s.peer_transfers = peer_load_transfers()
+                            let _ = ServeSys.launch_serve()
+                            set_notice(mut s, "Pulling enhanced copy of ${truncate(label, 34u64)} from ${p.name} - local copy will be replaced...", 1u64)
+                        } else {
+                            set_notice(mut s, "An enhanced copy transfer is already queued for this title.", 0u64)
+                        }
+                    },
+                    .None => set_notice(mut s, "The machine that owns this enhanced copy is no longer paired.", 3u64),
+                }
+            }
+        }
+        Msg.LocalOpenSubtitleManager(it) => {
+            s.local_ctx_open = false
+            if it.remote {
+                set_notice(mut s, "Subtitles for remote items are managed on the owning PC.", 2u64)
+            } else if it.path.is_empty() || !(std.sys.Fs.exists(it.path.clone()) ?? false) {
+                set_notice(mut s, "The media file for this item was not found on disk.", 3u64)
+            } else {
+                s.submgr_item_id = it.id.clone()
+                s.submgr_open = true
+                local_rescan(mut s, false, false)
+            }
+        }
+        Msg.LocalSubtitleManagerClose => {
+            s.submgr_open = false
+            s.submgr_item_id = "".clone()
+        }
+        Msg.LocalSubtitleAdd => {
+            let id = s.submgr_item_id.clone()
+            match local_item_by_id(s.local_items.clone(), id) {
+                .Some(it) => {
+                    if it.remote {
+                        set_notice(mut s, "Subtitles for remote items are managed on the owning PC.", 2u64)
+                    } else if it.path.is_empty() || !(std.sys.Fs.exists(it.path.clone()) ?? false) {
+                        set_notice(mut s, "The media file for this item was not found on disk.", 3u64)
+                    } else {
+                        let (start, _file) = local_split_path(it.path.clone())
+                        match pick_subtitle_dialog(start) {
+                            .Some(path) => {
+                                let dst = local_import_subtitle_for(mut s, it.clone(), path.trim().clone())
+                                if !dst.is_empty() {
+                                    let (_, fname) = local_split_path(dst)
+                                    set_notice(mut s, "Subtitle added to the library and shared with Jellyfin/Android TV: ${truncate(fname, 46u64)}", 1u64)
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => set_notice(mut s, "The item for this subtitle manager is no longer in the library.", 3u64),
+            }
+        }
+        Msg.LocalSubtitleRemove { item_id, path } => {
+            let target_low = std.text.ascii_lower_str(path.trim().clone())
+            let handled = false
+            match local_item_by_id(s.local_items.clone(), item_id.clone()) {
+                .Some(it) => {
+                    if it.remote {
+                        set_notice(mut s, "Subtitles for remote items are managed on the owning PC.", 2u64)
+                        handled = true
+                    } else {
+                        let allowed = false
+                        for sub in it.subs.clone() {
+                            if std.text.ascii_lower_str(sub.path.trim().clone()) == target_low {
+                                allowed = true
+                                break
+                            }
+                        }
+                        if allowed {
+                            let suffix = local_sub_suffix_for_path(it.path.clone(), path.clone())
+                            if !suffix.is_empty() { let _ = local_ignore_sub(it.path.clone(), suffix) }
+                            local_remove_quiet(path.clone())
+                            local_rescan(mut s, false, false)
+                            let (_, fname) = local_split_path(path.clone())
+                            set_notice(mut s, "Subtitle removed from the library: ${truncate(fname, 46u64)}", 1u64)
+                            handled = true
+                        }
+                    }
+                },
+                .None => (),
+            }
+            if !handled {
+                set_notice(mut s, "That subtitle track could not be removed - rescan the library and try again.", 3u64)
             }
         }
         Msg.LocalRefresh => {
@@ -5456,13 +5583,21 @@ fn handle_msg(
         }
         Msg.LocalCardMenu { item, x, y } => {
             s.play_menu_open = false
-            s.local_ctx_item = item
+            s.local_ctx_item = item.clone()
+            s.local_ctx_remote_dup = LocalItem {}
+            if !item.remote {
+                match peer_find_enhanced_duplicate(item.clone()) {
+                    .Some(remote_dup) => s.local_ctx_remote_dup = remote_dup,
+                    .None => (),
+                }
+            }
             s.local_ctx_x = x
             s.local_ctx_y = y
             s.local_ctx_open = true
         }
         Msg.LocalContextClose => {
             s.local_ctx_open = false
+            s.local_ctx_remote_dup = LocalItem {}
         }
         Msg.LocalOpenExternal(it) => {
             s.local_ctx_open = false

@@ -268,6 +268,41 @@ try {
     $bServeLib = Get-Content (Get-ProfileFile 'b' 'data\serve-library.tsv') -Raw -ErrorAction SilentlyContinue
     Assert ($bServeLib -match 'Alpha') "transferred item not rescanned into B library"
     Write-Host 'ok: Download to this device resumed from partial Range file, copied media + sidecar and rescanned'
+    # Enhanced-audio duplicate replace flow: A marks Alpha enhanced, B pulls via dest override.
+    $alphaA = Join-Path $alphaDir 'Alpha (2024).mkv'
+    $alphaEnhMarker = "$alphaA.torlink-enhanced"
+    [IO.File]::WriteAllText($alphaEnhMarker, "normalized-v1`n")
+    [IO.File]::AppendAllText((Get-ProfileFile 'a' 'data\serve-control.txt'), "rescan`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    $enhSeen = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $pl = Get-ProfileFile 'b' 'data\peer-library.tsv'
+        if (Test-Path $pl) {
+            $line = (Get-Content $pl | Where-Object { $_ -match "`tAlpha`t" } | Select-Object -First 1)
+            if ($line) {
+                $parts = $line -split "`t"
+                if ($parts.Length -gt 22 -and $parts[22] -eq '1') { $enhSeen = $true; break }
+            }
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    Assert $enhSeen "B did not receive enhanced_audio flag for Alpha"
+    $oldB = [byte[]]::new(4096)
+    [IO.File]::WriteAllBytes($destVideo, $oldB)
+    Remove-Item -LiteralPath "$destVideo.torlink-enhanced" -Force -ErrorAction SilentlyContinue
+    $trRep = "trreplace01`t$('a' * 32)`tMachine A`t$alphaRemoteId`tAlpha`t0`t0`t0`t`t$destVideo`n"
+    [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\peer-transfers.tsv'), $trRep)
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    $repDone = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $trTxt = Get-Content (Get-ProfileFile 'b' 'data\peer-transfers.tsv') -Raw -ErrorAction SilentlyContinue
+        if ($trTxt -and $trTxt -match "trreplace01`t.*`t2`t" -and (Test-Path "$destVideo.torlink-enhanced")) {
+            if ((Get-FileHash $destVideo).Hash -eq (Get-FileHash $alphaA).Hash) { $repDone = $true; break }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    Assert $repDone "enhanced copy replace transfer did not overwrite the local duplicate"
+    Write-Host 'ok: enhanced copy transfer replaced the local duplicate and kept the enhanced marker'
     # Automatic subtitle sidecar sync between matching library items (A -> B, updates, and B -> A).
     $tinyA = Join-Path $alphaDir 'Alpha (2024).en.tinyasr.srt'
     $tinyB = Join-Path $destDir 'Alpha (2024).en.tinyasr.srt'

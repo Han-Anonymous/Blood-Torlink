@@ -69,6 +69,7 @@ pub struct PeerTransfer {
     pub total_bytes: u64 = 0u64,
     pub done_bytes: u64 = 0u64,
     pub error: str = "",
+    pub dest_path: str = "",
 }
 
 struct PeerSidecarState {
@@ -777,6 +778,7 @@ struct PeerItemDTO {
     genres: str = "",
     rating: str = "",
     tmdb_id: str = "",
+    enhanced_audio: bool = false,
     subs: Vec<PeerSubDTO> = [],
 }
 
@@ -869,6 +871,7 @@ pub fn peer_load_remote_items() -> Vec<LocalItem> needs { std.sys.Env, std.sys.F
         it.poster = f[18u64].clone()
         it.peer_name = f[19u64].clone()
         it.peer_url = f[20u64].clone()
+        it.enhanced_audio = f.len() > 22u64 && f[22u64].trim() == "1"
         // subtitles encoded as index|lang|codec|title^...
         if f.len() > 21u64 && !f[21u64].is_empty() {
             for s in f[21u64].split("^") {
@@ -880,6 +883,7 @@ pub fn peer_load_remote_items() -> Vec<LocalItem> needs { std.sys.Env, std.sys.F
                     codec: sf[2u64].clone(),
                     title: sf[3u64].clone(),
                     path: "".clone(),
+                    suffix: if sf.len() > 4u64 { sf[4u64].clone() } else { "".clone() },
                 })
             }
         }
@@ -940,7 +944,7 @@ pub fn peer_save_remote_items(peer: PeerInfo, items: Vec<PeerItemDTO>) -> bool n
             subs_s.push("${s.index}|${peer_clean(s.lang.clone())}|${peer_clean(s.codec.clone())}|${peer_clean(s.title.clone())}|${peer_clean(s.suffix.clone())}|${s.size}|${s.mtime}|${peer_clean(s.hash.clone())}")
         }
         let title = if !d.title.is_empty() { d.title.clone() } else if !d.name.is_empty() { d.name.clone() } else { d.base_name.clone() }
-        add.push("${peer.id}\t${d.id}\t${peer_canonical_key_fields(d.kind.clone(), d.tmdb_id.clone(), if d.kind == "episode" { d.series_name.clone() } else { title.clone() }, d.year, d.season, d.episode)}\t${d.kind}\t${peer_clean(title)}\t${peer_clean(d.base_name.clone())}\t${peer_clean(d.name.clone())}\t${d.year}\t${peer_clean(d.series_name.clone())}\t${d.season}\t${d.episode}\t${peer_clean(d.container.clone())}\t${d.size}\t${d.runtime_ticks}\t${peer_clean(d.overview.clone())}\t${peer_clean(d.genres.clone())}\t${peer_clean(d.rating.clone())}\t${peer_clean(d.tmdb_id.clone())}\t${poster_state}\t${peer_clean(peer.name.clone())}\t${peer_clean(peer.url.clone())}\t${peer_clean(subs_s)}\n")
+        add.push("${peer.id}\t${d.id}\t${peer_canonical_key_fields(d.kind.clone(), d.tmdb_id.clone(), if d.kind == "episode" { d.series_name.clone() } else { title.clone() }, d.year, d.season, d.episode)}\t${d.kind}\t${peer_clean(title)}\t${peer_clean(d.base_name.clone())}\t${peer_clean(d.name.clone())}\t${d.year}\t${peer_clean(d.series_name.clone())}\t${d.season}\t${d.episode}\t${peer_clean(d.container.clone())}\t${d.size}\t${d.runtime_ticks}\t${peer_clean(d.overview.clone())}\t${peer_clean(d.genres.clone())}\t${peer_clean(d.rating.clone())}\t${peer_clean(d.tmdb_id.clone())}\t${poster_state}\t${peer_clean(peer.name.clone())}\t${peer_clean(peer.url.clone())}\t${peer_clean(subs_s)}\t${if d.enhanced_audio { "1" } else { "0" }}\n")
     }
     peer_write_text(peer_library_path(), "${keep}${add}".clone())
 }
@@ -1157,6 +1161,7 @@ fn peer_sync_sidecars(peer: PeerInfo, items: Vec<PeerItemDTO>) -> u64 needs { ht
         for sub in d.subs.clone() {
             let suffix = peer_sidecar_suffix_for(sub.clone())
             if suffix.is_empty() { continue }
+            if local_sub_ignored(lpath.clone(), suffix.clone()) { continue }
             let dest = "${folder}\\${stem}${suffix}".clone()
             let rhash = std.text.ascii_lower_str(sub.hash.trim().clone())
             let has_rhash = peer_hash_valid(rhash.clone())
@@ -2822,6 +2827,28 @@ pub fn local_library_with_peers() -> Vec<LocalItem> needs { std.sys.Env, std.sys
     peer_merge_library(load_local_library(), peer_load_remote_items())
 }
 
+/// Pick a remote enhanced-audio duplicate for a local item, preferring the largest
+/// remote copy and skipping when the local copy is already enhanced at the same size.
+pub fn peer_pick_enhanced_duplicate(local_item: LocalItem, remote_items: Vec<LocalItem>) -> Option<LocalItem> {
+    if local_item.remote || local_item.id.is_empty() { return .None }
+    let lk = if local_item.canonical_key.is_empty() { peer_canonical_key(local_item.clone()) } else { local_item.canonical_key.clone() }
+    if lk.is_empty() { return .None }
+    let best = LocalItem {}
+    for r in remote_items {
+        if !r.remote || !r.enhanced_audio { continue }
+        let rk = if r.canonical_key.is_empty() { peer_canonical_key(r.clone()) } else { r.canonical_key.clone() }
+        if rk.is_empty() || rk != lk { continue }
+        if !local_item.container.is_empty() && !r.container.is_empty() && std.text.ascii_lower_str(local_item.container.clone()) != std.text.ascii_lower_str(r.container.clone()) { continue }
+        if local_item.enhanced_audio && r.size == local_item.size { continue }
+        if best.id.is_empty() || r.size > best.size { best = r.clone() }
+    }
+    if best.id.is_empty() { .None } else { .Some(best) }
+}
+
+pub fn peer_find_enhanced_duplicate(local_item: LocalItem) -> Option<LocalItem> needs { std.sys.Env, std.sys.Fs } {
+    peer_pick_enhanced_duplicate(local_item, peer_load_remote_items())
+}
+
 fn peer_media_query(peer: PeerInfo, path: str, ttl: u64) -> str needs { std.sys.Env, std.sys.Fs, SecretSys, std.sys.Clock } {
     let local_id = peer_local_id()
     let exp = peer_now_secs() + ttl
@@ -2869,6 +2896,7 @@ pub fn peer_load_transfers() -> Vec<PeerTransfer> needs { std.sys.Env, std.sys.F
             item_id: f[3u64].clone(), name: f[4u64].clone(),
             status: parse_u64_loose(f[5u64].clone()), total_bytes: parse_u64_loose(f[6u64].clone()),
             done_bytes: parse_u64_loose(f[7u64].clone()), error: f[8u64].clone(),
+            dest_path: if f.len() > 9u64 { f[9u64].clone() } else { "".clone() },
         })
     }
     out
@@ -2878,7 +2906,7 @@ pub fn peer_save_transfers(jobs: Vec<PeerTransfer>) -> bool needs { std.sys.Env,
     peer_data_dir_ensure()
     let text = ""
     for j in jobs {
-        text.push("${peer_clean(j.id.clone())}\t${peer_clean(j.peer_id.clone())}\t${peer_clean(j.peer_name.clone())}\t${peer_clean(j.item_id.clone())}\t${peer_clean(j.name.clone())}\t${j.status}\t${j.total_bytes}\t${j.done_bytes}\t${peer_clean(j.error.clone())}\n")
+        text.push("${peer_clean(j.id.clone())}\t${peer_clean(j.peer_id.clone())}\t${peer_clean(j.peer_name.clone())}\t${peer_clean(j.item_id.clone())}\t${peer_clean(j.name.clone())}\t${j.status}\t${j.total_bytes}\t${j.done_bytes}\t${peer_clean(j.error.clone())}\t${peer_clean(j.dest_path.clone())}\n")
     }
     peer_write_text(peer_transfers_path(), text)
 }
@@ -2942,17 +2970,31 @@ pub fn peer_retry_transfer(id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     found
 }
 
-pub fn peer_enqueue_transfer(peer: PeerInfo, item: LocalItem) -> bool needs { std.sys.Env, std.sys.Fs } {
+fn peer_enqueue_transfer_with_dest(peer: PeerInfo, item: LocalItem, dest_path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let jobs = peer_load_transfers()
-    let id = cache_hash_hex("transfer|${peer.id}|${item.id}".clone())
+    let dest = peer_clean(dest_path.clone())
+    let id = if dest.is_empty() {
+        cache_hash_hex("transfer|${peer.id}|${item.id}".clone())
+    } else {
+        cache_hash_hex("transfer-replace|${peer.id}|${item.id}|${dest}".clone())
+    }
     for j in jobs.clone() {
         if j.id == id && (j.status == 0u64 || j.status == 1u64 || j.status == 2u64) { return false }
     }
     let out = jobs.clone()
-    out.push(PeerTransfer { id, peer_id: peer.id.clone(), peer_name: peer.name.clone(), item_id: item.id.clone(), name: item.title.clone(), status: PEER_TRANSFER_QUEUED, total_bytes: 0u64, done_bytes: 0u64, error: "".clone() })
+    out.push(PeerTransfer { id, peer_id: peer.id.clone(), peer_name: peer.name.clone(), item_id: item.id.clone(), name: item.title.clone(), status: PEER_TRANSFER_QUEUED, total_bytes: 0u64, done_bytes: 0u64, error: "".clone(), dest_path: dest })
     let ok = peer_save_transfers(out)
     if ok { peer_request_sync() }
     ok
+}
+
+pub fn peer_enqueue_transfer(peer: PeerInfo, item: LocalItem) -> bool needs { std.sys.Env, std.sys.Fs } {
+    peer_enqueue_transfer_with_dest(peer, item, "".clone())
+}
+
+pub fn peer_enqueue_transfer_replace(peer: PeerInfo, item: LocalItem, dest_path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if dest_path.trim().is_empty() { return false }
+    peer_enqueue_transfer_with_dest(peer, item, dest_path)
 }
 
 fn peer_sanitize_filename(s: str) -> str {
@@ -3021,11 +3063,27 @@ fn peer_transfer_tick() needs { std.sys.Env, std.sys.Fs, ServeSys, SecretSys, Pe
             jobs[i].error = "remote item is no longer in the catalog".clone()
             continue
         }
-        let dest = peer_transfer_dest(item.clone())
+        let dest = if jobs[i].dest_path.is_empty() { peer_transfer_dest(item.clone()) } else { jobs[i].dest_path.clone() }
         if dest.is_empty() {
             jobs[i].status = PEER_TRANSFER_FAILED
             jobs[i].error = "could not build destination path".clone()
             continue
+        }
+        if !jobs[i].dest_path.is_empty() {
+            let lib_low = std.text.ascii_lower_str(serve_library_dir())
+            let dest_low = std.text.ascii_lower_str(dest.clone())
+            let inside_lib = !lib_low.is_empty() && dest_low.starts_with(lib_low.clone()) && dest_low.len() > lib_low.len()
+            let rel = if inside_lib { dest_low[lib_low.len()..dest_low.len()].clone() } else { "".clone() }
+            if !inside_lib || (!rel.starts_with("\\") && !rel.starts_with("/")) {
+                jobs[i].status = PEER_TRANSFER_FAILED
+                jobs[i].error = "replace destination is outside the app library".clone()
+                continue
+            }
+        }
+        let (dest_dir, _dest_file) = local_split_path(dest.clone())
+        match (try std.sys.Fs.make_dir_all(dest_dir)) {
+            .Ok(_) => (),
+            .Err(_) => (),
         }
         let id = jobs[i].id.clone()
         let cancel_path = peer_transfer_cancel_path(id.clone())
@@ -3086,6 +3144,7 @@ fn peer_transfer_tick() needs { std.sys.Env, std.sys.Fs, ServeSys, SecretSys, Pe
         }
         peer_remove_file(progress_path.clone())
         peer_remove_file(cancel_path.clone())
+        local_set_audio_enhanced(dest.clone(), item.enhanced_audio)
         jobs[i].done_bytes = n.to_u64()
         jobs[i].total_bytes = n.to_u64()
         // Fetch matching subtitles as local sidecars.
@@ -3099,6 +3158,14 @@ fn peer_transfer_tick() needs { std.sys.Env, std.sys.Fs, ServeSys, SecretSys, Pe
             if sub.codec.is_empty() { continue }
             let lang = if sub.lang.is_empty() || sub.lang == "und" { "und".clone() } else { sub.lang.clone() }
             let sdest = "${folder}\\${stem}.${lang}.${sub.codec}".clone()
+            let sub_suffix = local_sub_suffix_for_path(dest.clone(), sdest.clone())
+            if !sub_suffix.is_empty() && local_sub_ignored(dest.clone(), sub_suffix) { continue }
+            let remote_suffix = std.text.ascii_lower_str(sub.suffix.trim().clone())
+            if local_sub_suffix_valid(remote_suffix.clone()) {
+                if local_sub_ignored(dest.clone(), remote_suffix.clone()) { continue }
+                let existing_sidecar = "${folder}\\${stem}${remote_suffix}".clone()
+                if std.sys.Fs.exists(existing_sidecar) ?? false { continue }
+            }
             let spath = "/peer/v1/media/${item.id}/subtitles/${sub.index}".clone()
             let surl = peer_signed_media_url(p.clone(), p.url.clone(), spath)
             let sub_url_b: Vec<u8> = std.bytes.of_str(surl)
@@ -3112,6 +3179,7 @@ fn peer_transfer_tick() needs { std.sys.Env, std.sys.Fs, ServeSys, SecretSys, Pe
         let cfg = load_config()
         let lib = serve_library_dir()
         let _ = local_organize_downloads(cfg.download_dir.clone(), lib.clone())
+        local_prune_ignored_subs()
         let _ = local_run_scan(cfg.download_dir, lib);
     }
     let _ = peer_save_transfers(jobs);
@@ -3257,6 +3325,27 @@ pub fn peer_daemon_loop() needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.
             .Ok(_) => (),
             .Err(_) => break,
         }
+    }
+}
+
+test "peer enhanced duplicate picker finds enhanced remote copy for a local duplicate" {
+    let local = LocalItem { id: "local1".clone(), kind: "movie".clone(), title: "Avengers: Doomsday".clone(), year: 2026u64, tmdb_id: "1003596".clone(), path: "C:\\lib\\Avengers Doomsday (2026).mkv".clone(), size: 100u64 }
+    let plain = LocalItem { id: "r1".clone(), remote: true, peer_id: "peerA".clone(), peer_name: "Rtx-Azr".clone(), kind: "movie".clone(), title: "Avengers: Doomsday".clone(), year: 2026u64, tmdb_id: "1003596".clone(), canonical_key: "movie:tmdb:1003596".clone(), size: 100u64 }
+    let enh = LocalItem { id: "r2".clone(), remote: true, peer_id: "peerA".clone(), peer_name: "Rtx-Azr".clone(), kind: "movie".clone(), title: "Avengers: Doomsday".clone(), year: 2026u64, tmdb_id: "1003596".clone(), canonical_key: "movie:tmdb:1003596".clone(), enhanced_audio: true, size: 120u64 }
+    match peer_pick_enhanced_duplicate(local.clone(), [plain.clone()]) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    match peer_pick_enhanced_duplicate(local.clone(), [plain.clone(), enh.clone()]) {
+        .Some(v) => {
+            assert v.id == "r2" && v.enhanced_audio && v.peer_name == "Rtx-Azr"
+        },
+        .None => assert false,
+    }
+    let local_enh = LocalItem { id: "local1".clone(), kind: "movie".clone(), title: "Avengers: Doomsday".clone(), year: 2026u64, tmdb_id: "1003596".clone(), path: "C:\\lib\\Avengers Doomsday (2026).mkv".clone(), size: 120u64, enhanced_audio: true }
+    match peer_pick_enhanced_duplicate(local_enh, [enh]) {
+        .Some(_) => assert false,
+        .None => (),
     }
 }
 

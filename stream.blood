@@ -899,7 +899,7 @@ fn not_interested_entry_matches(entry: NotInterestedMovie, media_type: str, id: 
 
 pub fn stream_not_interested_index(entry_list: Vec<NotInterestedMovie>, media_type: str, id: u64, title: str, year: u64) -> Option<u64> {
     for i in 0..entry_list.len() {
-        if not_interested_entry_matches(entry_list[i].clone(), media_type.clone(), id, title.clone(), year) {
+        if not_interested_entry_matches(entry_list[i], media_type, id, title, year) {
             return .Some(i)
         }
     }
@@ -908,10 +908,10 @@ pub fn stream_not_interested_index(entry_list: Vec<NotInterestedMovie>, media_ty
 
 pub fn stream_not_interested_index_for_media(data: StreamData, media: StreamMedia) -> Option<u64> {
     stream_not_interested_index(
-        data.not_interested_movies.clone(),
-        media.media_type.clone(),
+        data.not_interested_movies,
+        media.media_type,
         media.id,
-        media_title(media.clone()),
+        media_title(media),
         parse_u64_loose(media_year(media)),
     )
 }
@@ -992,7 +992,7 @@ pub fn stream_filter_not_interested(data: StreamData, list: Vec<StreamMedia>) ->
 
 pub fn stream_not_interested_blocks_suggestion(data: StreamData, resolved: Vec<AiResolved>, sug: AiSuggestion) -> bool {
     if sug.media_type != "movie" { return false }
-    let rkey = ai_media_key(sug.title.clone(), sug.year, sug.media_type.clone())
+    let rkey = ai_media_key(sug.title, sug.year, sug.media_type)
     let rmedia = StreamMedia {}
     let has_rmedia = false
     for r in resolved {
@@ -1003,15 +1003,15 @@ pub fn stream_not_interested_blocks_suggestion(data: StreamData, resolved: Vec<A
         }
     }
     for e in data.not_interested_movies {
-        if not_interested_entry_matches(e.clone(), "movie".clone(), 0u64, sug.title.clone(), sug.year) {
+        if not_interested_entry_matches(e, "movie", 0u64, sug.title, sug.year) {
             return true
         }
         if has_rmedia && not_interested_entry_matches(
-            e.clone(),
-            rmedia.media_type.clone(),
+            e,
+            rmedia.media_type,
             rmedia.id,
-            media_title(rmedia.clone()),
-            parse_u64_loose(media_year(rmedia.clone())),
+            media_title(rmedia),
+            parse_u64_loose(media_year(rmedia)),
         ) {
             return true
         }
@@ -1022,7 +1022,7 @@ pub fn stream_not_interested_blocks_suggestion(data: StreamData, resolved: Vec<A
 pub fn stream_filter_not_interested_suggestions(data: StreamData, resolved: Vec<AiResolved>, list: Vec<AiSuggestion>) -> Vec<AiSuggestion> {
     let out: Vec<AiSuggestion> = []
     for sug in list {
-        if !stream_not_interested_blocks_suggestion(data.clone(), resolved.clone(), sug.clone()) {
+        if !stream_not_interested_blocks_suggestion(data, resolved, sug) {
             out.push(sug.clone())
         }
     }
@@ -1031,10 +1031,10 @@ pub fn stream_filter_not_interested_suggestions(data: StreamData, resolved: Vec<
 
 pub fn stream_not_interested_blocks_local(data: StreamData, it: LocalItem) -> bool {
     if it.kind != "movie" { return false }
-    let title = if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
-    let tid = parse_u64_loose(it.tmdb_id.clone())
+    let title = if !it.title.is_empty() { it.title } else { it.base_name }
+    let tid = parse_u64_loose(it.tmdb_id)
     for e in data.not_interested_movies {
-        if not_interested_entry_matches(e.clone(), "movie".clone(), tid, title.clone(), it.year) {
+        if not_interested_entry_matches(e, "movie", tid, title, it.year) {
             return true
         }
     }
@@ -1044,7 +1044,7 @@ pub fn stream_not_interested_blocks_local(data: StreamData, it: LocalItem) -> bo
 pub fn stream_filter_not_interested_local(data: StreamData, items: Vec<LocalItem>) -> Vec<LocalItem> {
     let out: Vec<LocalItem> = []
     for it in items {
-        if !stream_not_interested_blocks_local(data.clone(), it.clone()) {
+        if !stream_not_interested_blocks_local(data, it) {
             out.push(it.clone())
         }
     }

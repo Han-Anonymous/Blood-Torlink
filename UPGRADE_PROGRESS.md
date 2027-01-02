@@ -694,3 +694,12 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] **Anchored favorite action:** the circular favorite star stays anchored bottom-right, aligned to the status dock, for both Local Library and Stream cards; Stream cards now show a matching Favorite pill when active. Grid card widths were raised to a 164px minimum (roughly 164-190px across desktop sizes, 9 columns at 1920px) with matching Stream, Local, AI and skeleton grid metrics.
 - [x] **Verification:** isolated-profile visual checks at 1920x1080 maximized and 1096x639 default with a remote card carrying Resume 78m + 2 subtitles + Favorite, a series-favorite card, and Stream Favorites/Watch Later cards; quick-star click isolation still works; docs/plan updated and version bumped to **0.12.42**. `blood check`, `blood test` (68/68), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1`, `scripts/test_favorites_interop.ps1` PASS.
 - Release version: **0.12.42**.
+
+---
+
+# v0.12.43 - smooth Local Library scrolling
+
+- [x] **Local Library scroll performance:** removed the per-frame full watch-history sort and repeated vector clones from the recommendation path used while scrolling. "Because you watched" rows now pick the newest matching seeds in one pass, share a precomputed watched-state lookup across picks, sort candidates by index, and clone only the visible result items; duplicate detection stores item indices instead of cloning every library item, empty search/chip filters take a single-clone fast path, and AI-pick filtering skips work when no suggestions exist.
+- [x] **Regression coverage:** added a Blood unit test covering newest-seed ordering, duplicate-title dedupe, start-only event skipping and per-seed recommendation output.
+- [x] **Verification:** `blood check`, `blood test --offline` (69/69), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_favorites_interop.ps1`, `scripts/test_peer_interop.ps1` PASS. Isolated Local Library wheel benchmark (1,758 watch-history events, 5 library items, identical 12-notch scroll): process CPU dropped from ~1,281 ms (`v0.12.42`, saturated) to ~62 ms (`v0.12.43`), while content scrolled to the same position.
+- Release version: **0.12.43**.

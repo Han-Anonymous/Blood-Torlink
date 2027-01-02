@@ -846,8 +846,10 @@ fn local_sort_random(items: Vec<LocalItem>, seed: u64) -> Vec<LocalItem> {
 }
 
 pub fn local_apply_chip_with(items: Vec<LocalItem>, q: str, aliases: Vec<SearchAlias>, chip: u64, shuffle_seed: u64) -> Vec<LocalItem> {
-    let base_items = local_filter_items_with(items, q, aliases)
-    let filt = local_chip_filter(base_items, chip)
+    let q_empty = q.trim().is_empty()
+    if q_empty && chip == 0u64 { return items.clone() }
+    let base_items = if q_empty { items.clone() } else { local_filter_items_with(items, q, aliases) }
+    let filt = if chip == 0u64 { base_items } else { local_chip_filter(base_items, chip) }
     if chip == 5u64 { local_sort_random(filt, shuffle_seed) } else { filt }
 }
 
@@ -916,18 +918,19 @@ fn local_dup_key(it: LocalItem) -> str {
 struct LocalDupBuild {
     key: str = "",
     title: str = "",
-    items: Vec<LocalItem> = [],
+    idxs: Vec<u64> = [],
 }
 
 pub fn local_find_duplicates(items: Vec<LocalItem>) -> Vec<LocalDupGroup> {
     let builds: Vec<LocalDupBuild> = []
-    for it in items {
-        let key = local_dup_key(it.clone())
+    for ii in 0..items.len() {
+        let it = items[ii]
+        let key = local_dup_key(it)
         if key.is_empty() { continue }
         let found = false
         for i in 0..builds.len() {
             if builds[i].key == key {
-                builds[i].items.push(it.clone())
+                builds[i].idxs.push(ii)
                 found = true
                 break
             }
@@ -936,32 +939,31 @@ pub fn local_find_duplicates(items: Vec<LocalItem>) -> Vec<LocalDupGroup> {
             let title = if it.kind == "episode" {
                 "${it.series_name} S${it.season}E${it.episode}".clone()
             } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
-            builds.push(LocalDupBuild { key, title, items: [it.clone()] })
+            builds.push(LocalDupBuild { key, title, idxs: [ii] })
         }
     }
     let out: Vec<LocalDupGroup> = []
     for b in builds {
-        if b.items.len() < 2u64 { continue }
+        if b.idxs.len() < 2u64 { continue }
         let best = 0u64
         let best_score = 0u64
-        let scores: Vec<u64> = []
-        for i in 0..b.items.len() {
-            let sc = local_quality_score(b.items[i].clone())
-            scores.push(sc)
+        for i in 0..b.idxs.len() {
+            let sc = local_quality_score(items[b.idxs[i]])
             if sc > best_score {
                 best_score = sc
                 best = i
             }
         }
+        let best_it = items[b.idxs[best]]
         let g = LocalDupGroup {}
         g.key = b.key.clone()
         g.title = b.title.clone()
-        g.best_id = b.items[best].id.clone()
-        g.best_label = b.items[best].base_name.clone()
-        g.best_path = b.items[best].path.clone()
+        g.best_id = best_it.id.clone()
+        g.best_label = best_it.base_name.clone()
+        g.best_path = best_it.path.clone()
         g.best_score = best_score
-        for i in 0..b.items.len() {
-            if i != best { g.others.push(b.items[i].clone()) }
+        for i in 0..b.idxs.len() {
+            if i != best { g.others.push(items[b.idxs[i]].clone()) }
         }
         out.push(g)
     }

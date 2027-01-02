@@ -443,34 +443,41 @@ fn stats_sort_buckets_desc(mut list: Vec<StatsBucket>) {
     }
 }
 
-fn stats_find_item(items: Vec<LocalItem>, ev: WatchEvent) -> Option<LocalItem> {
+fn stats_find_item_index(items: Vec<LocalItem>, ev: WatchEvent) -> Option<u64> {
     if !ev.item_id.is_empty() {
-        for it in items.clone() {
-            if it.id == ev.item_id { return .Some(it.clone()) }
+        for i in 0..items.len() {
+            if items[i].id == ev.item_id { return .Some(i) }
         }
     }
     if !ev.tmdb_id.is_empty() {
-        for it in items.clone() {
-            if !it.tmdb_id.is_empty() && it.tmdb_id == ev.tmdb_id { return .Some(it.clone()) }
+        for i in 0..items.len() {
+            if !items[i].tmdb_id.is_empty() && items[i].tmdb_id == ev.tmdb_id { return .Some(i) }
         }
     }
     if !ev.title.is_empty() {
-        for it in items.clone() {
-            if it.kind == "movie" && (it.title == ev.title || it.base_name == ev.title || (!it.title.is_empty() && it.title == ev.title)) {
-                return .Some(it.clone())
+        for i in 0..items.len() {
+            if items[i].kind == "movie" && (items[i].title == ev.title || items[i].base_name == ev.title) {
+                return .Some(i)
             }
         }
     }
     if !ev.series_name.is_empty() {
-        for it in items {
-            if it.kind == "episode" && it.series_name == ev.series_name &&
-                (ev.season == 0u64 || it.season == ev.season) &&
-                (ev.episode == 0u64 || it.episode == ev.episode) {
-                return .Some(it.clone())
+        for i in 0..items.len() {
+            if items[i].kind == "episode" && items[i].series_name == ev.series_name &&
+                (ev.season == 0u64 || items[i].season == ev.season) &&
+                (ev.episode == 0u64 || items[i].episode == ev.episode) {
+                return .Some(i)
             }
         }
     }
     .None
+}
+
+fn stats_find_item(items: Vec<LocalItem>, ev: WatchEvent) -> Option<LocalItem> {
+    match stats_find_item_index(items, ev) {
+        .Some(i) => .Some(items[i].clone()),
+        .None => .None,
+    }
 }
 
 fn stats_item_people_names(people: str) -> Vec<(str, str)> {
@@ -1120,12 +1127,13 @@ pub fn watch_history_import_text(text: str, user_override: str) -> (u64, u64, st
 fn stats_preferences(events: Vec<WatchEvent>, items: Vec<LocalItem>) -> (Vec<StatsBucket>, Vec<StatsBucket>) {
     let genres: Vec<StatsBucket> = []
     let people: Vec<StatsBucket> = []
-    for ev in events {
-        let it_opt = stats_find_item(items.clone(), ev.clone())
+    for ei in 0..events.len() {
+        let ev = events[ei]
+        let it_idx = stats_find_item_index(items, ev)
         let wgt = if ev.watched_secs > 0u64 { ev.watched_secs } else if ev.event == "start" { 0u64 } else { 60u64 }
         if wgt == 0u64 { continue }
-        let gstr = match it_opt.clone() {
-            .Some(it) => stats_genres_of(it.clone(), ev.clone()),
+        let gstr = match it_idx {
+            .Some(ii) => stats_genres_of(items[ii], ev),
             .None => ev.genres.replace(",", "|"),
         }
         if !gstr.is_empty() {
@@ -1134,9 +1142,9 @@ fn stats_preferences(events: Vec<WatchEvent>, items: Vec<LocalItem>) -> (Vec<Sta
                 if !gn.is_empty() { stats_bucket_add(mut genres, gn, wgt) }
             }
         }
-        match it_opt {
-            .Some(it) => {
-                for p in stats_item_people_names(it.people.clone()) {
+        match it_idx {
+            .Some(ii) => {
+                for p in stats_item_people_names(items[ii].people) {
                     stats_bucket_add(mut people, p.0, wgt)
                 }
             }
@@ -1149,9 +1157,9 @@ fn stats_preferences(events: Vec<WatchEvent>, items: Vec<LocalItem>) -> (Vec<Sta
 }
 
 fn stats_weight_of(list: Vec<StatsBucket>, name: str) -> u64 {
-    let nm = stats_lower(name.clone())
+    let nm = stats_lower(name)
     for b in list {
-        if stats_lower(b.name.clone()) == nm { return b.secs }
+        if stats_lower(b.name) == nm { return b.secs }
     }
     0u64
 }
@@ -1161,43 +1169,143 @@ fn stats_rated_score(rating_text: str) -> u64 {
     if n == 0u64 { 0u64 } else if n > 10u64 { 10u64 } else { n }
 }
 
-pub fn stats_recommendations(events: Vec<WatchEvent>, items: Vec<LocalItem>, limit: u64, runtime_max_min: u64, genre_filter: str) -> Vec<RecommendItem> {
-    let (pref_g, pref_p) = stats_preferences(events.clone(), items.clone())
+struct StatsWatchedSet {
+    ids: Vec<str> = [],
+    tmdb_ids: Vec<str> = [],
+    movie_titles: Vec<str> = [],
+    ep_series: Vec<(str, u64, u64)> = [],
+    ep_titles: Vec<str> = [],
+}
+
+fn stats_str_list_has(list: Vec<str>, value: str) -> bool {
+    if value.is_empty() { return false }
+    for i in 0..list.len() {
+        if list[i] == value { return true }
+    }
+    false
+}
+
+fn stats_str_list_add(mut list: Vec<str>, value: str) {
+    if value.is_empty() { return }
+    if stats_str_list_has(list, value) { return }
+    list.push(value.clone())
+}
+
+fn stats_build_watched(events: Vec<WatchEvent>) -> StatsWatchedSet {
+    let w = StatsWatchedSet {}
+    for ei in 0..events.len() {
+        let ev = events[ei]
+        if ev.watched_secs == 0u64 && ev.completion == 0u64 && ev.event != "played" { continue }
+        stats_str_list_add(mut w.ids, ev.item_id)
+        stats_str_list_add(mut w.tmdb_ids, ev.tmdb_id)
+        if !ev.title.is_empty() {
+            let et = stats_lower(ev.title)
+            stats_str_list_add(mut w.movie_titles, et)
+            stats_str_list_add(mut w.ep_titles, et)
+            if !ev.series_name.is_empty() {
+                let sn = stats_lower(ev.series_name)
+                let found = false
+                for k in 0..w.ep_series.len() {
+                    let e = w.ep_series[k]
+                    if e.0 == sn && e.1 == ev.season && e.2 == ev.episode {
+                        found = true
+                        break
+                    }
+                }
+                if !found { w.ep_series.push((sn, ev.season, ev.episode)) }
+            }
+        }
+    }
+    w
+}
+
+fn stats_watched_has(w: StatsWatchedSet, it: LocalItem) -> bool {
+    if stats_str_list_has(w.ids, it.id) { return true }
+    if !it.tmdb_id.is_empty() && stats_str_list_has(w.tmdb_ids, it.tmdb_id) { return true }
+    if it.kind == "movie" {
+        if stats_str_list_has(w.movie_titles, stats_lower(it.title)) { return true }
+        if stats_str_list_has(w.movie_titles, stats_lower(it.base_name)) { return true }
+    } else if it.kind == "episode" {
+        let sn = stats_lower(it.series_name)
+        if !sn.is_empty() {
+            for k in 0..w.ep_series.len() {
+                let e = w.ep_series[k]
+                if e.0 == sn && (e.1 == 0u64 || e.1 == it.season) && (e.2 == 0u64 || e.2 == it.episode) {
+                    return true
+                }
+            }
+        }
+        if stats_str_list_has(w.ep_titles, stats_lower(it.name)) { return true }
+    }
+    false
+}
+
+fn stats_recommend_order(out: Vec<RecommendItem>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let titles: Vec<str> = []
+    for i in 0..out.len() {
+        order.push(i)
+        titles.push(stats_lower(out[i].item.title))
+    }
+    let n = order.len()
+    if n > 1u64 {
+        let i = 1u64
+        while i < n {
+            let key_i = order[i]
+            let key_score = out[key_i].score
+            let key_title = titles[key_i]
+            let j = i
+            while j > 0u64 && (out[order[j - 1u64]].score < key_score
+                || (out[order[j - 1u64]].score == key_score && titles[order[j - 1u64]] > key_title)) {
+                order[j] = order[j - 1u64]
+                j -= 1u64
+            }
+            order[j] = key_i
+            i += 1u64
+        }
+    }
+    order
+}
+
+fn stats_recommendations_with(events: Vec<WatchEvent>, items: Vec<LocalItem>, limit: u64, runtime_max_min: u64, genre_filter: str, watched: StatsWatchedSet) -> Vec<RecommendItem> {
+    let (pref_g, pref_p) = stats_preferences(events, items)
     let out: Vec<RecommendItem> = []
-    for it in items.clone() {
+    for ii in 0..items.len() {
+        let it = items[ii]
         if it.played { continue }
-        if it.progress_ticks == 0u64 && stats_is_watched_in_history(events.clone(), it.clone()) { continue }
+        if it.progress_ticks == 0u64 && stats_watched_has(watched, it) { continue }
         if it.kind == "episode" && it.progress_ticks == 0u64 && false { continue }
-        if !genre_filter.trim().is_empty() && !stats_contains_ci(it.genres.clone(), genre_filter.clone()) { continue }
+        if !genre_filter.trim().is_empty() && !stats_contains_ci(it.genres, genre_filter) { continue }
         let mins = it.runtime_ticks / 600_000_000u64
         let use_mins = if mins > 0u64 { mins } else if it.kind == "episode" { 42u64 } else { 0u64 }
         if runtime_max_min > 0u64 && use_mins > runtime_max_min { continue }
-        let mut_score = stats_rated_score(it.rating_text.clone()) * 2u64
+        let mut_score = stats_rated_score(it.rating_text) * 2u64
         let mut_reason = "Unwatched in your library".clone()
         let mut_best = 0u64
         let mut_best_name = "".clone()
         for g in it.genres.split("|") {
-            let w = stats_weight_of(pref_g.clone(), g.clone())
+            let w = stats_weight_of(pref_g, g)
             if w > 0u64 {
                 let capped = if w > 360000u64 { 360000u64 } else { w }
                 mut_score += 30u64 + capped / 60u64
                 if capped > mut_best {
                     mut_best = capped
-                    mut_best_name = stats_clean_field(g.clone())
+                    mut_best_name = stats_clean_field(g)
                 }
             }
         }
         if !mut_best_name.is_empty() { mut_reason = "Because you like ${mut_best_name}".clone() }
         let mut_ppl_best = 0u64
         let mut_ppl_name = "".clone()
-        for pid in stats_item_people_ids(it.people.clone()) {
-            let w = stats_weight_of(pref_p.clone(), stats_person_name_by_id(it.people.clone(), pid.clone()))
+        for pid in stats_item_people_ids(it.people) {
+            let pname = stats_person_name_by_id(it.people, pid)
+            let w = stats_weight_of(pref_p, pname)
             if w > 0u64 {
                 let capped = if w > 360000u64 { 360000u64 } else { w }
                 mut_score += 40u64 + capped / 40u64
                 if capped > mut_ppl_best {
                     mut_ppl_best = capped
-                    mut_ppl_name = stats_person_name_by_id(it.people.clone(), pid)
+                    mut_ppl_name = stats_person_name_by_id(it.people, pid)
                 }
             }
         }
@@ -1211,27 +1319,19 @@ pub fn stats_recommendations(events: Vec<WatchEvent>, items: Vec<LocalItem>, lim
         if mut_reason.starts_with("Unwatched") && it.year >= 2020u64 { mut_score += 5u64 }
         out.push(RecommendItem { item: it.clone(), reason: mut_reason, score: mut_score })
     }
-    let n = out.len()
-    if n > 1u64 {
-        let i = 1u64
-        while i < n {
-            let key = out[i].clone()
-            let j = i
-            while j > 0u64 && (out[j - 1u64].score < key.score || (out[j - 1u64].score == key.score && stats_lower(out[j - 1u64].item.title.clone()) > stats_lower(key.item.title.clone()))) {
-                out[j] = out[j - 1u64].clone()
-                j -= 1u64
-            }
-            out[j] = key
-            i += 1u64
-        }
-    }
+    let order = stats_recommend_order(out)
     let mut_out: Vec<RecommendItem> = []
     let cap = if limit == 0u64 { 12u64 } else { limit }
-    for i in 0..n {
-        if i >= cap { break }
-        mut_out.push(out[i].clone())
+    for oi in 0..order.len() {
+        if oi >= cap { break }
+        mut_out.push(out[order[oi]].clone())
     }
     mut_out
+}
+
+pub fn stats_recommendations(events: Vec<WatchEvent>, items: Vec<LocalItem>, limit: u64, runtime_max_min: u64, genre_filter: str) -> Vec<RecommendItem> {
+    let watched = stats_build_watched(events)
+    stats_recommendations_with(events, items, limit, runtime_max_min, genre_filter, watched)
 }
 
 fn stats_person_name_by_id(people: str, pid: str) -> str {
@@ -1243,64 +1343,33 @@ fn stats_person_name_by_id(people: str, pid: str) -> str {
     "".clone()
 }
 
-fn stats_is_watched_in_history(events: Vec<WatchEvent>, it: LocalItem) -> bool {
-    for ev in events {
-        if ev.watched_secs == 0u64 && ev.completion == 0u64 && ev.event != "played" { continue }
-        if !ev.item_id.is_empty() && ev.item_id == it.id { return true }
-        if !ev.tmdb_id.is_empty() && !it.tmdb_id.is_empty() && ev.tmdb_id == it.tmdb_id { return true }
-        if !ev.title.is_empty() {
-            let et = stats_lower(ev.title.clone())
-            if it.kind == "movie" {
-                if et == stats_lower(it.title.clone()) || et == stats_lower(it.base_name.clone()) { return true }
-            } else if it.kind == "episode" {
-                if !ev.series_name.is_empty() && stats_lower(ev.series_name.clone()) == stats_lower(it.series_name.clone()) &&
-                    (ev.season == 0u64 || ev.season == it.season) && (ev.episode == 0u64 || ev.episode == it.episode) { return true }
-                if !ev.title.is_empty() && stats_lower(ev.title.clone()) == stats_lower(it.name.clone()) { return true }
-            }
-        }
-    }
-    false
-}
-
-fn stats_recommend_for_seed(seed: LocalItem, items: Vec<LocalItem>, events: Vec<WatchEvent>, limit: u64) -> Vec<RecommendItem> {
+fn stats_recommend_for_seed(seed: LocalItem, items: Vec<LocalItem>, limit: u64, watched: StatsWatchedSet) -> Vec<RecommendItem> {
     let out: Vec<RecommendItem> = []
-    for it in items.clone() {
+    for ii in 0..items.len() {
+        let it = items[ii]
         if it.played { continue }
-        if it.progress_ticks == 0u64 && stats_is_watched_in_history(events.clone(), it.clone()) { continue }
+        if it.progress_ticks == 0u64 && stats_watched_has(watched, it) { continue }
         if it.id == seed.id { continue }
         if seed.kind == "episode" && it.kind == "episode" && it.series_name == seed.series_name && it.season == seed.season && it.episode == seed.episode { continue }
-        let g_ov = local_genre_overlap_count(seed.genres.clone(), it.genres.clone())
-        let p_ov = stats_people_overlap(seed.people.clone(), it.people.clone())
+        let g_ov = local_genre_overlap_count(seed.genres, it.genres)
+        let p_ov = stats_people_overlap(seed.people, it.people)
         if g_ov == 0u64 && p_ov == 0u64 { continue }
-        let mut_score = g_ov * 25u64 + p_ov * 45u64 + stats_rated_score(it.rating_text.clone()) * 2u64
+        let mut_score = g_ov * 25u64 + p_ov * 45u64 + stats_rated_score(it.rating_text) * 2u64
         if seed.kind == "episode" && it.kind == "episode" && it.series_name == seed.series_name { continue }
         if it.progress_ticks > 0u64 { mut_score += 30u64 }
         let mut_reason = if p_ov > 0u64 && p_ov >= g_ov { "Shares cast/crew".clone() } else { "Shares genres".clone() }
-        if stats_contains_ci(it.genres.clone(), seed.genres.clone()) && g_ov > 0u64 {
+        if stats_contains_ci(it.genres, seed.genres) && g_ov > 0u64 {
             let first = seed.genres.split("|")
             if first.len() > 0u64 { mut_reason = "Shares ${stats_clean_field(first[0u64].clone())}".clone() }
         }
         out.push(RecommendItem { item: it.clone(), reason: mut_reason, score: mut_score })
     }
-    let n = out.len()
-    if n > 1u64 {
-        let i = 1u64
-        while i < n {
-            let key = out[i].clone()
-            let j = i
-            while j > 0u64 && (out[j - 1u64].score < key.score || (out[j - 1u64].score == key.score && stats_lower(out[j - 1u64].item.title.clone()) > stats_lower(key.item.title.clone()))) {
-                out[j] = out[j - 1u64].clone()
-                j -= 1u64
-            }
-            out[j] = key
-            i += 1u64
-        }
-    }
+    let order = stats_recommend_order(out)
     let mut_res: Vec<RecommendItem> = []
     let cap = if limit == 0u64 { 8u64 } else { limit }
-    for i in 0..n {
-        if i >= cap { break }
-        mut_res.push(out[i].clone())
+    for oi in 0..order.len() {
+        if oi >= cap { break }
+        mut_res.push(out[order[oi]].clone())
     }
     mut_res
 }
@@ -1336,42 +1405,106 @@ fn stats_people_overlap(a: str, b: str) -> u64 {
 
 pub fn stats_because_rows(events: Vec<WatchEvent>, items: Vec<LocalItem>, max_rows: u64, limit: u64) -> Vec<RecommendRow> {
     let rows: Vec<RecommendRow> = []
-    let mut_events: Vec<WatchEvent> = events.clone()
-    let n = mut_events.len()
-    if n > 1u64 {
-        let i = 1u64
-        while i < n {
-            let key = mut_events[i].clone()
-            let j = i
-            while j > 0u64 && mut_events[j - 1u64].ts < key.ts {
-                mut_events[j] = mut_events[j - 1u64].clone()
-                j -= 1u64
-            }
-            mut_events[j] = key
-            i += 1u64
-        }
-    }
-    let seeds: Vec<LocalItem> = []
+    let seeds: Vec<u64> = []
+    let seed_ts: Vec<u64> = []
     let seed_keys: Vec<str> = []
-    for ev in mut_events {
-        if seeds.len() >= max_rows { break }
-        let matched = stats_find_item(items.clone(), ev.clone())
-        if matched is .Some(it) {
+    if max_rows > 0u64 {
+        for ei in 0..events.len() {
+            let ev = events[ei]
+            let m_opt = stats_find_item_index(items, ev)
+            if m_opt is .None { continue }
+            let matched = match m_opt {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            let it = items[matched]
             if it.played == false && it.progress_ticks == 0u64 && ev.event == "start" { continue }
-            let label = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
-            let key = stats_lower(label.clone())
-            if key.is_empty() || seed_keys.contains(key.clone()) { continue }
             if it.genres.is_empty() && it.people.is_empty() { continue }
-            seed_keys.push(key)
-            seeds.push(it.clone())
+            let label = if it.kind == "episode" { it.series_name } else if !it.title.is_empty() { it.title } else { it.base_name }
+            let key = stats_lower(label)
+            if key.is_empty() { continue }
+            let has_dup = false
+            let dup_idx = 0u64
+            for k in 0..seed_keys.len() {
+                if seed_keys[k] == key {
+                    has_dup = true
+                    dup_idx = k
+                    break
+                }
+            }
+            if has_dup {
+                if ev.ts <= seed_ts[dup_idx] { continue }
+                seeds[dup_idx] = matched
+                seed_ts[dup_idx] = ev.ts
+                seed_keys[dup_idx] = key
+                let p = dup_idx
+                while p > 0u64 && seed_ts[p - 1u64] < seed_ts[p] {
+                    let ts_tmp = seed_ts[p]
+                    seed_ts[p] = seed_ts[p - 1u64]
+                    seed_ts[p - 1u64] = ts_tmp
+                    let si_tmp = seeds[p]
+                    seeds[p] = seeds[p - 1u64]
+                    seeds[p - 1u64] = si_tmp
+                    let k_tmp = seed_keys[p].clone()
+                    seed_keys[p] = seed_keys[p - 1u64].clone()
+                    seed_keys[p - 1u64] = k_tmp
+                    p -= 1u64
+                }
+                continue
+            }
+            let pos = 0u64
+            let limit_pos = if seeds.len() < max_rows { seeds.len() } else { max_rows }
+            while pos < limit_pos && seed_ts[pos] >= ev.ts { pos += 1u64 }
+            if pos >= max_rows && seeds.len() >= max_rows { continue }
+            if seeds.len() < max_rows {
+                seeds.push(matched)
+                seed_ts.push(ev.ts)
+                seed_keys.push(key)
+                let p = seeds.len() - 1u64
+                while p > pos {
+                    let ts_tmp = seed_ts[p]
+                    seed_ts[p] = seed_ts[p - 1u64]
+                    seed_ts[p - 1u64] = ts_tmp
+                    let si_tmp = seeds[p]
+                    seeds[p] = seeds[p - 1u64]
+                    seeds[p - 1u64] = si_tmp
+                    let k_tmp = seed_keys[p].clone()
+                    seed_keys[p] = seed_keys[p - 1u64].clone()
+                    seed_keys[p - 1u64] = k_tmp
+                    p -= 1u64
+                }
+            } else {
+                let last = max_rows - 1u64
+                seeds[last] = matched
+                seed_ts[last] = ev.ts
+                seed_keys[last] = key
+                let p = last
+                while p > pos {
+                    let ts_tmp = seed_ts[p]
+                    seed_ts[p] = seed_ts[p - 1u64]
+                    seed_ts[p - 1u64] = ts_tmp
+                    let si_tmp = seeds[p]
+                    seeds[p] = seeds[p - 1u64]
+                    seeds[p - 1u64] = si_tmp
+                    let k_tmp = seed_keys[p].clone()
+                    seed_keys[p] = seed_keys[p - 1u64].clone()
+                    seed_keys[p - 1u64] = k_tmp
+                    p -= 1u64
+                }
+            }
         }
     }
-    for seed in seeds {
-        let mut_recs = stats_recommend_for_seed(seed.clone(), items.clone(), events.clone(), limit)
-        if mut_recs.is_empty() { continue }
-        let label = if seed.kind == "episode" { seed.series_name.clone() } else if !seed.title.is_empty() { seed.title.clone() } else { seed.base_name.clone() }
-        let sub = if !seed.genres.is_empty() { seed.genres.replace("|", " · ") } else { "Similar cast & crew".clone() }
-        rows.push(RecommendRow { title: "Because you watched ${truncate(label, 48u64)}".clone(), subtitle: truncate(sub, 64u64), items: mut_recs })
+    if seeds.len() > 0u64 {
+        let watched = stats_build_watched(events)
+        for si in 0..seeds.len() {
+            let seed_i = seeds[si]
+            let seed = items[seed_i]
+            let mut_recs = stats_recommend_for_seed(seed, items, limit, watched)
+            if mut_recs.is_empty() { continue }
+            let label = if seed.kind == "episode" { seed.series_name } else if !seed.title.is_empty() { seed.title } else { seed.base_name }
+            let sub = if !seed.genres.is_empty() { seed.genres.replace("|", " · ") } else { "Similar cast & crew".clone() }
+            rows.push(RecommendRow { title: "Because you watched ${truncate(label, 48u64)}".clone(), subtitle: truncate(sub, 64u64), items: mut_recs })
+        }
     }
     if rows.is_empty() {
         let recs = stats_recommendations(events, items, limit, 0u64, "".clone())
@@ -2023,4 +2156,24 @@ test "favorites collections include local and mapped stream favorites" {
     assert cols[fav].item_ids.contains(movie_b.id.clone())
     assert cols[fav].item_ids.contains(ep.series_id.clone())
     assert !cols[fav].item_ids.contains(ep.id.clone())
+}
+
+test "because rows picks newest seeds without sorting all history" {
+    let a = LocalItem { id: "a".clone(), kind: "movie".clone(), title: "Alpha".clone(), genres: "Action".clone(), people: "p1|Actor A|Role|Actor|0".clone(), rating_text: "8".clone() }
+    let b = LocalItem { id: "b".clone(), kind: "movie".clone(), title: "Beta".clone(), genres: "Drama".clone(), people: "p2|Actor B|Role|Actor|0".clone(), rating_text: "7".clone() }
+    let g = LocalItem { id: "g".clone(), kind: "movie".clone(), title: "Gamma".clone(), genres: "Action".clone(), people: "p3|Actor C|Role|Actor|0".clone(), rating_text: "9".clone() }
+    let d = LocalItem { id: "d".clone(), kind: "movie".clone(), title: "Delta".clone(), genres: "Drama".clone(), people: "p4|Actor D|Role|Actor|0".clone(), rating_text: "8".clone() }
+    let items = [a.clone(), b.clone(), g.clone(), d.clone()].to_vec()
+    let evs = [
+        WatchEvent { ts: 100u64, event: "progress".clone(), item_id: "a".clone(), title: "Alpha".clone(), watched_secs: 60u64 },
+        WatchEvent { ts: 300u64, event: "progress".clone(), item_id: "b".clone(), title: "Beta".clone(), watched_secs: 60u64 },
+        WatchEvent { ts: 200u64, event: "progress".clone(), item_id: "a".clone(), title: "Alpha".clone(), watched_secs: 60u64 },
+        WatchEvent { ts: 500u64, event: "start".clone(), item_id: "d".clone(), title: "Delta".clone(), watched_secs: 0u64 },
+    ].to_vec()
+    let rows = stats_because_rows(evs, items, 2u64, 4u64)
+    assert rows.len() == 2u64
+    assert rows[0u64].title == "Because you watched Beta"
+    assert rows[1u64].title == "Because you watched Alpha"
+    assert rows[0u64].items.len() == 1u64 && rows[0u64].items[0u64].item.id == "d"
+    assert rows[1u64].items.len() == 1u64 && rows[1u64].items[0u64].item.id == "g"
 }

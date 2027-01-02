@@ -527,14 +527,19 @@ fn stats_ui_rec_to_items(list: Vec<RecommendItem>) -> Vec<LocalItem> {
 
 pub fn draw_local_recs(s: AppState, mut v: ui.View<Msg>) {
     if s.local_items.len() == 0u64 { return }
-    let events = if s.stats_loaded { s.stats_events.clone() } else { [] }
-    let local_pool = stream_filter_not_interested_local(s.stream_data.clone(), s.local_items.clone())
-    let rows = stats_because_rows(events, local_pool, 2u64, 4u64)
+    let rows: Vec<RecommendRow> = if !s.stats_loaded {
+        stats_because_rows([], s.local_items, 2u64, 4u64)
+    } else if s.stream_data.not_interested_movies.len() == 0u64 {
+        stats_because_rows(s.stats_events, s.local_items, 2u64, 4u64)
+    } else {
+        let local_pool = stream_filter_not_interested_local(s.stream_data, s.local_items)
+        stats_because_rows(s.stats_events, local_pool, 2u64, 4u64)
+    }
     for ri in 0..rows.len() {
-        let r = rows[ri].clone()
-        let its = stats_ui_rec_to_items(r.items.clone())
+        let its: Vec<LocalItem> = []
+        for r in rows[ri].items { its.push(r.item.clone()) }
         if its.len() == 0u64 { continue }
-        stats_ui_section(mut v, "local_rec_${ri}_head", "sparkles", r.title.clone(), r.subtitle.clone())
+        stats_ui_section(mut v, "local_rec_${ri}_head", "sparkles", rows[ri].title, rows[ri].subtitle)
         local_grid(s, its, "local_rec_${ri}", mut v)
         v.spacer("local_rec_${ri}_gap", .Fill, .Fixed { pt: 4.0 })
     }

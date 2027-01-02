@@ -69,6 +69,7 @@ pub enum Msg {
     StreamToggleWatchlist,
     StreamToggleWatched { season: u64, episode: u64 },
     StreamFindTorrents,
+    StreamDownloadMovie,
     StreamRefreshHome,
     StreamRetryBrowse,
     StreamRetryDetails,
@@ -371,6 +372,11 @@ pub struct AppState {
     pub stream_episodes: Vec<TmdbEpisode> = [],
     pub stream_episode_error: str = "",
     pub stream_play_error: str = "",
+    pub movie_dl_pending: bool = false,
+    pub movie_dl_gen: u64 = 0u64,
+    pub movie_dl_title: str = "",
+    pub movie_dl_year: u64 = 0u64,
+    pub movie_dl_result: Option<TorrentResult> = Option.None,
     pub stream_setup_key: str = "",
     pub stream_setup_error: str = "",
     pub stream_setup_checking: bool = false,
@@ -688,6 +694,21 @@ pub fn rebuild_visible(mut s: AppState) {
         }
     }
     if !found { s.selected = 0u64 }
+}
+
+pub fn local_library_match_movie(items: Vec<LocalItem>, media: StreamMedia) -> Option<LocalItem> {
+    let want = search_norm_text(media_title(media.clone()))
+    let year = parse_u64_loose(media_year(media.clone()))
+    let tmdb = "${media.id}"
+    for it in items {
+        if it.remote || it.kind != "movie" { continue }
+        if media.id > 0u64 && !it.tmdb_id.is_empty() && it.tmdb_id == tmdb { return .Some(it.clone()) }
+        if !want.is_empty() && search_norm_text(it.title.clone()) == want
+            && (year == 0u64 || it.year == 0u64 || it.year == year) {
+            return .Some(it.clone())
+        }
+    }
+    .None
 }
 
 pub fn selected_result(s: AppState) -> Option<TorrentResult> {
@@ -1092,4 +1113,21 @@ test "rebuild_visible filters by category and follows selected hash" {
     assert s.visible.len() == 1u64
     assert s.visible[0u64].info_hash == "t1"
     assert s.selected == 0u64
+}
+
+test "local library match finds downloaded movie by tmdb or title" {
+    let media = StreamMedia { id: 940009u64, media_type: "movie".clone(), title: "Ray Gunn".clone(), release_date: "2026-01-01".clone() }
+    let local_item = LocalItem { id: "a".clone(), kind: "movie".clone(), title: "Ray Gunn".clone(), year: 2026u64, tmdb_id: "940009".clone() }
+    let remote_item = LocalItem { id: "b".clone(), kind: "movie".clone(), title: "Ray Gunn".clone(), year: 2026u64, tmdb_id: "940009".clone(), remote: true }
+    assert local_library_match_movie([remote_item.clone()].to_vec(), media.clone()) is .None
+    match local_library_match_movie([remote_item, local_item.clone()].to_vec(), media) {
+        .Some(v) => assert v.id == "a",
+        .None => assert false,
+    }
+    let by_title = StreamMedia { id: 1u64, media_type: "movie".clone(), title: "The Northman".clone(), release_date: "2022-01-01".clone() }
+    let local2 = LocalItem { id: "c".clone(), kind: "movie".clone(), title: "The Northman".clone(), year: 2022u64 }
+    match local_library_match_movie([local2].to_vec(), by_title) {
+        .Some(v) => assert v.id == "c",
+        .None => assert false,
+    }
 }

@@ -598,3 +598,14 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] Interop adds sync-status field assertions, an event-wake propagation test across three profiles, and a full-resync test that re-pushes merged records.
 - Verification baseline: `blood check`, `blood test` (55/55), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
 - Release version: **0.12.34**.
+
+---
+
+# v0.12.35 - Download button on movie details page
+
+- [x] **Download button:** movie details actions now include a **Download** button next to **Find torrents**. If the movie is already in the local app library it shows **Downloaded** and opens the Local Library filtered to that title.
+- [x] **Best-match torrent queueing:** otherwise Torlink searches the configured torrent sources for `Title Year`, picks the most trustworthy movie release (matching title/year, skipping wrong-year, TV episode, cam/sample/low-size and dead rows, preferring healthy seeded 1080p/4K WEB/BluRay releases) and queues it automatically using the configured download destination and sequential setting. If no release matches confidently, it leaves the results view open for manual selection instead of guessing.
+- [x] Details hint and Streaming settings note clarify that embedded providers are iframe players (not direct media files) and direct downloads use Torlink's torrent pipeline.
+- [x] Unit coverage for best-match selection and local-library matching; total tests 57/57.
+- Verification baseline: `blood check`, `blood test` (57/57), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1` PASS.
+- Release version: **0.12.35**.

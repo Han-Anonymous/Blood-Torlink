@@ -297,6 +297,83 @@ fn extract_tv_title(name: str) -> str {
     thumb_normalize_title(thumb_trim_title(base.clone(), cut))
 }
 
+/// Picks the most trustworthy movie torrent for a title/year when the user presses
+/// the direct Download button on the movie details page. Returns None when no
+/// release matches the title words/year confidently (the UI then leaves the
+/// results list for manual selection instead of guessing).
+pub fn best_movie_torrent(results: Vec<TorrentResult>, title: str, year: u64) -> Option<TorrentResult> {
+    let want = search_norm_text(title.clone())
+    if want.is_empty() { return Option.None }
+    let best: Option<TorrentResult> = Option.None
+    let best_score = 0u64
+    let best_seeders = 0u64
+    for r in results.clone() {
+        if r.info_hash.is_empty() || r.magnet.is_empty() { continue }
+        if (r.groups & GROUP_MOVIES) == 0u64 { continue }
+        if r.reports_health && r.seeders == 0u64 { continue }
+        let low = std.text.ascii_lower_str(r.name.clone())
+        let bad = false
+        for word in ["camrip".clone(), "hdcam".clone(), "hdts".clone(), "telesync".clone(), "telecine".clone(), "sample".clone(), "trailer".clone(), "soundtrack".clone(), " ost ".clone()] {
+            if low.contains(word.clone()) { bad = true; break }
+        }
+        if bad { continue }
+        let marks = thumb_scan_markers(low.clone())
+        if marks.season_at != std.u64.MAX { continue }
+        let parsed = extract_movie_title(r.name.clone())
+        let got = search_norm_text(parsed.title.clone())
+        let hay = search_norm_text(r.name.clone())
+        let score = 0u64
+        let title_ok = false
+        if got == want {
+            score = 240u64
+            title_ok = true
+        } else if hay.contains(want.clone()) {
+            score = 200u64
+            title_ok = true
+        } else {
+            let total = 0u64
+            let hits = 0u64
+            for w in want.split(" ") {
+                let ww = w.trim().clone()
+                if ww.is_empty() { continue }
+                total += 1u64
+                if hay.contains(ww) { hits += 1u64 }
+            }
+            if total > 0u64 && hits > 0u64 {
+                let pct = hits * 100u64 / total
+                if pct >= 75u64 {
+                    score = 100u64 + pct / 2u64
+                    title_ok = true
+                }
+            }
+        }
+        if !title_ok { continue }
+        if r.size_bytes > 0u64 && r.size_bytes < 50u64 * 1024u64 * 1024u64 { continue }
+        if year > 0u64 {
+            if parsed.year == year { score += 180u64 }
+            else if parsed.year == 0u64 { score += 20u64 }
+            else { continue }
+        }
+        if low.contains("2160p") || low.contains("4k") { score += 35u64 }
+        else if low.contains("1080p") { score += 28u64 }
+        else if low.contains("720p") { score += 12u64 }
+        if low.contains("bluray") || low.contains("blu-ray") || low.contains("web-dl") || low.contains("webrip") || low.contains("brrip") { score += 18u64 }
+        let seeds = if r.seeders > 400u64 { 400u64 } else { r.seeders }
+        score += seeds
+        if r.source == "yts" || r.source == "tpb-movies" || r.source == "bittorrented" { score += 10u64 }
+        let better = false
+        if best is .None { better = true }
+        else if score > best_score { better = true }
+        else if score == best_score && r.seeders > best_seeders { better = true }
+        if better {
+            best = Option.Some(r.clone())
+            best_score = score
+            best_seeders = r.seeders
+        }
+    }
+    best
+}
+
 // ---------------- thumbnail plan ----------------
 
 fn thumb_plan(name: str, groups: u64, poster_url: str) -> ThumbPlan {
@@ -744,6 +821,33 @@ test "thumbnail plans choose direct art or metadata lookup" {
     assert p2.kind == 2u64 && p2.title == "Severance"
     let p3 = thumb_plan("Some Game FitGirl Repack", GROUP_GAMES, "")
     assert p3.kind == 4u64
+}
+
+test "best_movie_torrent picks correct movie title/year and skips false matches" {
+    let gb = 1024u64 * 1024u64 * 1024u64
+    let wrong_year = TorrentResult { info_hash: "wrongyear", name: "In the Lost Lands (2024) 1080p BluRay x264", size_bytes: 2u64 * gb, seeders: 900u64, leechers: 1u64, source: "yts", magnet: "magnet:?xt=wrong", added: 0u64, groups: GROUP_MOVIES, reports_health: true, num_files: 1u64, poster_url: "" }
+    let sample = TorrentResult { info_hash: "sample", name: "In the Lost Lands (2025) sample 1080p", size_bytes: 20u64 * 1024u64 * 1024u64, seeders: 500u64, leechers: 1u64, source: "yts", magnet: "magnet:?xt=sample", added: 0u64, groups: GROUP_MOVIES, reports_health: true, num_files: 1u64, poster_url: "" }
+    let cam = TorrentResult { info_hash: "cam", name: "In the Lost Lands (2025) HDCAM 1080p", size_bytes: 2u64 * gb, seeders: 600u64, leechers: 1u64, source: "tpb-movies", magnet: "magnet:?xt=cam", added: 0u64, groups: GROUP_MOVIES, reports_health: true, num_files: 1u64, poster_url: "" }
+    let ep = TorrentResult { info_hash: "episode", name: "In the Lost Lands S01E01 2025 1080p", size_bytes: 2u64 * gb, seeders: 500u64, leechers: 1u64, source: "bittorrented", magnet: "magnet:?xt=ep", added: 0u64, groups: GROUP_MOVIES, reports_health: true, num_files: 1u64, poster_url: "" }
+    let good720 = TorrentResult { info_hash: "good720", name: "In.the.Lost.Lands.2025.720p.WEB-DL.x264", size_bytes: 1500u64 * 1024u64 * 1024u64, seeders: 40u64, leechers: 5u64, source: "tpb-movies", magnet: "magnet:?xt=720", added: 0u64, groups: GROUP_MOVIES, reports_health: true, num_files: 1u64, poster_url: "" }
+    let good1080 = TorrentResult { info_hash: "good1080", name: "In the Lost Lands (2025) [1080p] [WEBRip] [5.1]", size_bytes: 2u64 * gb, seeders: 120u64, leechers: 9u64, source: "yts", magnet: "magnet:?xt=1080", added: 0u64, groups: GROUP_MOVIES, reports_health: true, num_files: 1u64, poster_url: "" }
+    let wrong_title = TorrentResult { info_hash: "wrongtitle", name: "Some Other Movie (2025) 1080p WEB-DL", size_bytes: 2u64 * gb, seeders: 800u64, leechers: 1u64, source: "yts", magnet: "magnet:?xt=wt", added: 0u64, groups: GROUP_MOVIES, reports_health: true, num_files: 1u64, poster_url: "" }
+    let parsed1080 = extract_movie_title(good1080.name.clone())
+    assert parsed1080.title == "In the Lost Lands" && parsed1080.year == 2025u64
+    let list = [wrong_title.clone(), wrong_year.clone(), sample.clone(), cam.clone(), ep.clone(), good720.clone(), good1080.clone()].to_vec()
+    match best_movie_torrent(list.clone(), "In the Lost Lands".clone(), 2025u64) {
+        .Some(v) => assert v.info_hash == "good1080",
+        .None => assert false,
+    }
+    assert best_movie_torrent(list.clone(), "Nonexistent Film".clone(), 2025u64) is .None
+    match best_movie_torrent(list.clone(), "In the Lost Lands".clone(), 2024u64) {
+        .Some(v) => assert v.info_hash == "wrongyear",
+        .None => assert false,
+    }
+    match best_movie_torrent(list, "In the Lost Lands".clone(), 2025u64) {
+        .Some(v) => assert v.info_hash == "good1080",
+        .None => assert false,
+    }
 }
 
 test "unicode release names are safe" {

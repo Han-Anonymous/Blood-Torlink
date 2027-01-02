@@ -1535,6 +1535,8 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                 let ni_blocked = ni_idx is .Some(_)
                 let wl_label = if in_wl { "In Watch Later" } else { "Add to Watch Later" }
                 let movie_watched = !tv && stream_is_watched(s.stream_data.clone(), watch_key("movie".clone(), media.id, 0u64, 0u64))
+                let local_copy = !tv && local_library_match_movie(s.local_items.clone(), media.clone()) is .Some(_)
+                let dl_busy = !tv && s.movie_dl_pending && s.stream_selected.id == media.id
                 let score = format_score(d.vote_average)
                 let tagline = clean_text(d.tagline.clone())
                 let watch_ep = if tv {
@@ -1590,6 +1592,11 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                             action_button(mut v, "sd_copy_btn", "doc.on.doc", "Copy link", .Hug, 34.0, 1u64, .StreamCopyLink { season: if tv { s.stream_season } else { 0u64 }, episode: watch_ep })
                         }
                         v.row("sd_actions_b", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                            if !tv {
+                                let dl_lbl = if local_copy { "Downloaded" } else if dl_busy { "Finding torrent..." } else { "Download" }
+                                let dl_sym = if local_copy { "checkmark.circle.fill" } else if dl_busy { "arrow.triangle.2.circlepath" } else { "arrow.down.circle.fill" }
+                                action_button(mut v, "sd_download", dl_sym, dl_lbl, .Hug, 32.0, if local_copy { 4u64 } else { 0u64 }, .StreamDownloadMovie)
+                            }
                             action_button(mut v, "sd_torrents", "arrow.down.to.line", "Find torrents", .Hug, 32.0, 1u64, .StreamFindTorrents)
                             if !tv {
                                 if ni_idx is .Some(ni_at) {
@@ -1599,9 +1606,9 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                                 }
                                 action_button(mut v, "sd_watched", if movie_watched { "checkmark.circle.fill" } else { "checkmark" }, if movie_watched { "Watched" } else { "Mark watched" }, .Hug, 32.0, if movie_watched { 4u64 } else { 1u64 }, .StreamToggleWatched { season: 0u64, episode: 0u64 })
                             }
-                            let hint = if tv { "Pick an episode below to watch or track progress.".clone() } else { "Streams play in the embedded WebView2 player; torrents can be downloaded in the Torrents workspace.".clone() }
-                            v.text("sd_hint", truncate(hint, 80u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
                         }
+                        let hint = if tv { "Pick an episode below to watch or track progress.".clone() } else { "Streams play embedded; Download finds and queues the best movie torrent automatically. Use Find torrents to choose a release yourself.".clone() }
+                        v.text("sd_hint", truncate(hint, 110u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
                         if !s.stream_play_error.is_empty() {
                             v.row("sd_play_err_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                                 v.system_symbol("sd_play_err_ic", "exclamationmark.triangle.fill", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_warn() })
@@ -1973,7 +1980,7 @@ pub fn draw_stream_settings_card(s: AppState, mut v: ui.View<Msg>) {
             }
             v.text("cs2_ni_hint", "Hidden from Discover, Browse, AI picks and recommendations; restore from My Library.".clone(), small_st)
         }
-        v.text("cs2_note", "Playback uses an embedded WebView2 player inside the Torlink window (falls back to the default browser if the WebView2 Runtime is missing). Portable downloads stay in the Torrents workspace via Find torrents on any title.", desc_st)
+        v.text("cs2_note", "Playback uses an embedded WebView2 player inside the Torlink window (falls back to the default browser if the WebView2 Runtime is missing). Embedded providers are iframe players, not direct files; Download on movie details finds and queues the best torrent automatically, while Find torrents lets you pick a release manually.", desc_st)
     }
 }
 

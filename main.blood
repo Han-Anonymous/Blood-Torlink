@@ -94,6 +94,11 @@ fn start_search(mut s: AppState, net_sink: std.sync.Sink<NetReq>, raw_query: str
     s.visible = []
     s.selected = 0u64
     s.user_selected = false
+    s.movie_dl_pending = false
+    s.movie_dl_gen = 0u64
+    s.movie_dl_title = "".clone()
+    s.movie_dl_year = 0u64
+    s.movie_dl_result = Option.None
     // Retire the previous result set's poster textures; in-flight worker events are
     // dropped by the generation check.
     for t in s.thumbs {
@@ -190,6 +195,25 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
         AppEvent.SearchDone { generation } => {
             if generation != s.search_gen { return }
             s.searching = false
+            let auto_pick = false
+            if s.movie_dl_pending && generation == s.movie_dl_gen {
+                s.movie_dl_pending = false
+                s.movie_dl_gen = 0u64
+                match best_movie_torrent(s.results.clone(), s.movie_dl_title.clone(), s.movie_dl_year) {
+                    .Some(r) => {
+                        s.movie_dl_result = Option.Some(r)
+                        auto_pick = true
+                    },
+                    .None => {
+                        s.movie_dl_title = "".clone()
+                        if !s.results.is_empty() {
+                            set_notice(mut s, "No confident movie match - pick a release below and press Download torrent.", 2u64)
+                            return
+                        }
+                    },
+                }
+            }
+            if auto_pick { return }
             if s.results.is_empty() {
                 if s.update_ready {
                     set_notice(mut s, "No results found  ·  Update v${s.update_ready_version} ready - installs automatically on exit", 2u64)
@@ -2180,6 +2204,26 @@ fn handle_msg(
             s.ticks += 1u64
             s.now_secs = now_secs_now()
             drain_events(mut s, evt_ch)
+            if s.movie_dl_result is .Some(r) {
+                let pick = r.clone()
+                s.movie_dl_result = Option.None
+                s.movie_dl_title = "".clone()
+                let dir = s.config.download_dir.clone()
+                let seq = s.config.sequential_download
+                let local_dest = s.download_dest.is_empty() || s.download_dest == "__local"
+                if queue_download(mut s, pick.info_hash.clone(), pick.name.clone(), pick.magnet.clone(), pick.source.clone(), dir, seq, eng_sink) {
+                    for i in 0..s.visible.len() {
+                        if s.visible[i].info_hash == pick.info_hash {
+                            s.selected = i
+                            s.user_selected = true
+                            break
+                        }
+                    }
+                    if local_dest {
+                        set_notice(mut s, "Downloading best match: ${truncate(clean_text(pick.name.clone()), 54u64)}", 1u64)
+                    }
+                }
+            }
             ai_control_poll(mut s, eng_sink)
             if !s.ai_busy && !s.config.ai_provider.trim().is_empty() && s.config.ai_daily_suggestions
                 && (s.ai_daily_tick == 0u64 || s.ticks - s.ai_daily_tick >= 3000u64) && ai_daily_due() {
@@ -2955,6 +2999,51 @@ fn handle_msg(
             let _ = save_stream_data(s.stream_data.clone())
             if marked { set_notice(mut s, "Marked as watched.", 1u64) }
             else { set_notice(mut s, "Marked as unwatched.", 0u64) }
+        }
+        Msg.StreamDownloadMovie => {
+            if s.stream_selected.id == 0u64 { return }
+            let media = s.stream_selected.clone()
+            if media.media_type == "tv" {
+                set_notice(mut s, "Direct Download is for movies - use Find torrents for TV episodes.", 0u64)
+                return
+            }
+            match local_library_match_movie(s.local_items.clone(), media.clone()) {
+                .Some(it) => {
+                    s.workspace = 1u64
+                    s.screen = CAT_STREAM
+                    s.stream_view = STREAM_VIEW_LOCAL
+                    s.local_filter = it.title.clone()
+                    s.local_chip = 0u64
+                    s.local_machine = "__local".clone()
+                    s.local_ctx_open = false
+                    reset_stream_images(mut s)
+                    set_notice(mut s, "Already in your Local Library: ${truncate(it.title.clone(), 48u64)}", 1u64)
+                },
+                .None => {
+                    stop_stream_player(mut s)
+                    s.stream_ctx_open = false
+                    s.ai_sug_ctx_open = false
+                    s.local_ctx_open = false
+                    s.palette_open = false
+                    let media = media.clone()
+                    let title = media_title(media.clone())
+                    let year_s = media_year(media.clone())
+                    let year_n = parse_u64_loose(year_s.clone())
+                    let q = if year_s.is_empty() { title.clone() } else { "${title} ${year_s}".clone() }
+                    s.workspace = 0u64
+                    s.screen = CAT_ALL
+                    s.cat = CAT_ALL
+                    s.query = q.clone()
+                    reset_stream_images(mut s)
+                    start_search(mut s, net_sink, q.clone())
+                    s.movie_dl_pending = true
+                    s.movie_dl_gen = s.search_gen
+                    s.movie_dl_title = title.clone()
+                    s.movie_dl_year = year_n
+                    s.movie_dl_result = Option.None
+                    set_notice(mut s, "Finding best torrent for \"${truncate(title, 40u64)}\"...", 2u64)
+                },
+            }
         }
         Msg.StreamFindTorrents => {
             stop_stream_player(mut s)

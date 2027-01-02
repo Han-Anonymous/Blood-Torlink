@@ -71,6 +71,16 @@ pub struct PeerTransfer {
     pub error: str = "",
 }
 
+struct PeerSidecarState {
+    peer_id: str = "",
+    key: str = "",
+    suffix: str = "",
+    remote_sig: str = "",
+    local_hash: str = "",
+    local_size: u64 = 0u64,
+    local_mtime_ns: u64 = 0u64,
+}
+
 struct PeerSyncRec {
     key: str = "",
     value: str = "",
@@ -89,6 +99,7 @@ pub struct PeerSyncStatus {
     pub trigger: str = "",
     pub pulled: u64 = 0u64,
     pub pushed: u64 = 0u64,
+    pub subtitles: u64 = 0u64,
     pub local_changed: u64 = 0u64,
     pub peers_online: u64 = 0u64,
     pub peers_total: u64 = 0u64,
@@ -125,6 +136,7 @@ pub fn peer_actions_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-d
 pub fn peer_local_downloads_json_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-local-downloads.json" }
 pub fn peer_sync_records_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-sync-records.tsv" }
 pub fn peer_transfers_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-transfers.tsv" }
+pub fn peer_sidecars_state_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-sidecars.tsv" }
 pub fn peer_remote_secrets_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-remote-secrets.tsv" }
 pub fn peer_secret_sent_path() -> str needs { std.sys.Env } { "${data_dir()}\\peer-secret-sent.tsv" }
 pub fn peer_transfer_cache_dir() -> str needs { std.sys.Env } { "${local_app_data()}\\torlink\\cache\\peer-transfers" }
@@ -174,6 +186,7 @@ pub fn peer_load_sync_status() -> PeerSyncStatus needs { std.sys.Env, std.sys.Fs
         else if k == "trigger" { st.trigger = peer_clean(v) }
         else if k == "pulled" { st.pulled = parse_u64_loose(v) }
         else if k == "pushed" { st.pushed = parse_u64_loose(v) }
+        else if k == "subtitles" { st.subtitles = parse_u64_loose(v) }
         else if k == "local_changed" { st.local_changed = parse_u64_loose(v) }
         else if k == "peers_online" { st.peers_online = parse_u64_loose(v) }
         else if k == "peers_total" { st.peers_total = parse_u64_loose(v) }
@@ -193,6 +206,7 @@ fn peer_save_sync_status(st: PeerSyncStatus) needs { std.sys.Env, std.sys.Fs } {
     text.push("trigger\t${peer_clean(st.trigger.clone())}\n")
     text.push("pulled\t${st.pulled}\n")
     text.push("pushed\t${st.pushed}\n")
+    text.push("subtitles\t${st.subtitles}\n")
     text.push("local_changed\t${st.local_changed}\n")
     text.push("peers_online\t${st.peers_online}\n")
     text.push("peers_total\t${st.peers_total}\n")
@@ -219,7 +233,9 @@ pub fn peer_sync_status_detail(st: PeerSyncStatus, online: u64, total: u64, now:
     if st.trigger == "manual" { trig = "manual".clone() }
     else if st.trigger == "full" { trig = "full resync".clone() }
     else if st.trigger == "event" { trig = "after change".clone() }
-    let out = "Last sync ${peer_sync_ago(st.last_sync, now)} - pulled ${st.pulled}, pushed ${st.pushed} - ${trig} - ${st.duration_ms} ms".clone()
+    let out = "Last sync ${peer_sync_ago(st.last_sync, now)} - pulled ${st.pulled}, pushed ${st.pushed}".clone()
+    if st.subtitles > 0u64 { out.push(", ${st.subtitles} subtitles synced") }
+    out.push(" - ${trig} - ${st.duration_ms} ms")
     if !st.message.is_empty() { out.push(" - ${st.message}") }
     out
 }
@@ -734,6 +750,10 @@ struct PeerSubDTO {
     lang: str = "",
     codec: str = "",
     title: str = "",
+    suffix: str = "",
+    size: u64 = 0u64,
+    mtime: u64 = 0u64,
+    hash: str = "",
 }
 
 @derive(std.Json)
@@ -916,7 +936,7 @@ pub fn peer_save_remote_items(peer: PeerInfo, items: Vec<PeerItemDTO>) -> bool n
         let subs_s = ""
         for s in d.subs.clone() {
             if !subs_s.is_empty() { subs_s.push("^") }
-            subs_s.push("${s.index}|${peer_clean(s.lang.clone())}|${peer_clean(s.codec.clone())}|${peer_clean(s.title.clone())}")
+            subs_s.push("${s.index}|${peer_clean(s.lang.clone())}|${peer_clean(s.codec.clone())}|${peer_clean(s.title.clone())}|${peer_clean(s.suffix.clone())}|${s.size}|${s.mtime}|${peer_clean(s.hash.clone())}")
         }
         let title = if !d.title.is_empty() { d.title.clone() } else if !d.name.is_empty() { d.name.clone() } else { d.base_name.clone() }
         add.push("${peer.id}\t${d.id}\t${peer_canonical_key_fields(d.kind.clone(), d.tmdb_id.clone(), if d.kind == "episode" { d.series_name.clone() } else { title.clone() }, d.year, d.season, d.episode)}\t${d.kind}\t${peer_clean(title)}\t${peer_clean(d.base_name.clone())}\t${peer_clean(d.name.clone())}\t${d.year}\t${peer_clean(d.series_name.clone())}\t${d.season}\t${d.episode}\t${peer_clean(d.container.clone())}\t${d.size}\t${d.runtime_ticks}\t${peer_clean(d.overview.clone())}\t${peer_clean(d.genres.clone())}\t${peer_clean(d.rating.clone())}\t${peer_clean(d.tmdb_id.clone())}\t${poster_state}\t${peer_clean(peer.name.clone())}\t${peer_clean(peer.url.clone())}\t${peer_clean(subs_s)}\n")
@@ -944,17 +964,298 @@ fn peer_fetch_poster(peer: PeerInfo, item_id: str) -> bool needs { http.Client, 
     match (try std.sys.Fs.write(jp, bytes)) { .Ok(_) => true, .Err(_) => false }
 }
 
-pub fn peer_refresh_library(peer: PeerInfo) -> u64 needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys, std.sys.Clock } {
+fn peer_sidecars_state_load() -> Vec<PeerSidecarState> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<PeerSidecarState> = []
+    let text = match peer_read_opt(peer_sidecars_state_path()) {
+        .Some(t) => t,
+        .None => return out,
+    }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let f = line.split("\t")
+        if f.len() < 7u64 { continue }
+        out.push(PeerSidecarState {
+            peer_id: f[0u64].clone(),
+            key: f[1u64].clone(),
+            suffix: f[2u64].clone(),
+            remote_sig: f[3u64].clone(),
+            local_hash: f[4u64].clone(),
+            local_size: parse_u64_loose(f[5u64].clone()),
+            local_mtime_ns: parse_u64_loose(f[6u64].clone()),
+        })
+    }
+    out
+}
+
+fn peer_sidecars_state_save(items: Vec<PeerSidecarState>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let text = ""
+    for s in items {
+        text.push("${peer_clean(s.peer_id.clone())}\t${peer_clean(s.key.clone())}\t${peer_clean(s.suffix.clone())}\t${peer_clean(s.remote_sig.clone())}\t${peer_clean(s.local_hash.clone())}\t${s.local_size}\t${s.local_mtime_ns}\n")
+    }
+    peer_write_text(peer_sidecars_state_path(), text)
+}
+
+fn peer_sidecars_state_find(items: Vec<PeerSidecarState>, peer_id: str, key: str, suffix: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].peer_id == peer_id && items[i].key == key && items[i].suffix == suffix { return .Some(i) }
+    }
+    .None
+}
+
+fn peer_sidecars_state_set(items: Vec<PeerSidecarState>, peer_id: str, key: str, suffix: str, remote_sig: str, local_hash: str, local_size: u64, local_mtime_ns: u64) -> (Vec<PeerSidecarState>, bool) {
+    let out = items.clone()
+    match peer_sidecars_state_find(out.clone(), peer_id.clone(), key.clone(), suffix.clone()) {
+        .Some(i) => {
+            if out[i].remote_sig == remote_sig && out[i].local_hash == local_hash
+                && out[i].local_size == local_size && out[i].local_mtime_ns == local_mtime_ns {
+                return (out, false)
+            }
+            out[i].remote_sig = remote_sig.clone()
+            out[i].local_hash = local_hash.clone()
+            out[i].local_size = local_size
+            out[i].local_mtime_ns = local_mtime_ns
+            (out, true)
+        },
+        .None => {
+            out.push(PeerSidecarState { peer_id: peer_id.clone(), key: key.clone(), suffix: suffix.clone(), remote_sig: remote_sig.clone(), local_hash: local_hash.clone(), local_size, local_mtime_ns })
+            (out, true)
+        },
+    }
+}
+
+fn peer_sidecar_suffix_valid(suffix: str) -> bool {
+    let s = suffix.trim().clone()
+    if s.len() < 3u64 || s.len() > 200u64 { return false }
+    if s.byte(0u64) != '.' { return false }
+    if s.contains("..") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    let low = std.text.ascii_lower_str(s)
+    low.ends_with(".srt") || low.ends_with(".vtt") || low.ends_with(".ass") || low.ends_with(".ssa")
+}
+
+fn peer_sidecar_suffix_for(sub: PeerSubDTO) -> str {
+    let s = std.text.ascii_lower_str(sub.suffix.trim().clone())
+    if peer_sidecar_suffix_valid(s.clone()) { return s }
+    let codec = std.text.ascii_lower_str(sub.codec.trim().clone())
+    if codec.is_empty() { return "".clone() }
+    let lang = std.text.ascii_lower_str(sub.lang.trim().clone())
+    let fallback = if lang.is_empty() || lang == "und" { ".${codec}".clone() } else { ".${lang}.${codec}".clone() }
+    if peer_sidecar_suffix_valid(fallback.clone()) { fallback } else { "".clone() }
+}
+
+fn peer_hash_valid(h: str) -> bool {
+    if h.len() != 16u64 { return false }
+    for i in 0..h.len() {
+        let c = h.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+fn peer_bytes_hash_hex(bytes: Vec<u8>) -> str {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3u64)
+    }
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let d = (h >> shift) & 0xFu64
+        out.push(hex[d..d + 1u64].clone())
+    }
+    out
+}
+
+fn peer_file_hash_hex(path: str) -> Option<str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path.clone())) {
+        .Ok(bytes) => {
+            if bytes.len() > 16u64 * 1024u64 * 1024u64 { return .None }
+            .Some(peer_bytes_hash_hex(bytes))
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn peer_file_stat_info(path: str) -> (bool, u64, u64) needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path.clone())) {
+        .Ok(st) => {
+            let ns = st.modified.ns
+            let mt = if ns > 0i64 { ns.to_u64() } else { 0u64 }
+            (true, st.len, mt)
+        },
+        .Err(_) => (false, 0u64, 0u64),
+    }
+}
+
+fn peer_media_path_stem(video_path: str) -> (str, str) {
+    let (folder, file) = local_split_path(video_path.clone())
+    let cut = file.len()
+    for i in 0..file.len() {
+        if file.byte(i) == '.' { cut = i }
+    }
+    (folder, file[0u64..cut].clone())
+}
+
+fn peer_fetch_bytes(url: str, max_bytes: u64, timeout_ms: u64) -> Result<Vec<u8>, str> needs { http.Client } {
+    let raw = http.ClientRequest.get(url)
+    let h1 = match (try raw.with_header("User-Agent", USER_AGENT)) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header".clone()),
+    }
+    let h2 = match (try h1.with_header("Accept", "*/*")) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("bad request header".clone()),
+    }
+    let req = h2
+        .with_timeout(http.ClientTimeout { total_ms: timeout_ms, connect_ms: 5000u64, headers_ms: 8000u64, idle_ms: 8000u64 })
+        .with_max_response_bytes(max_bytes)
+    let resp = match (try http.execute_with_redirects(req, http.RedirectConfig {})) {
+        .Ok(r) => r,
+        .Err(_) => return .Err("peer subtitle download failed".clone()),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("peer subtitle HTTP ${resp.status}".clone())
+    }
+    .Ok(resp.bytes().to_vec())
+}
+
+fn peer_sync_sidecars(peer: PeerInfo, items: Vec<PeerItemDTO>) -> u64 needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys, std.sys.Clock } {
+    let local_items = load_local_library()
+    if local_items.len() == 0u64 || items.len() == 0u64 { return 0u64 }
+    let states0 = peer_sidecars_state_load()
+    let states = states0.clone()
+    let states_changed = false
+    let downloaded = 0u64
+    for d in items {
+        if d.subs.len() == 0u64 { continue }
+        let dtitle = if d.kind == "episode" { d.series_name.clone() } else if !d.title.is_empty() { d.title.clone() } else { d.name.clone() }
+        let dkey = peer_canonical_key_fields(d.kind.clone(), d.tmdb_id.clone(), dtitle, d.year, d.season, d.episode)
+        let lidx = 0u64
+        let lfound = false
+        for i in 0..local_items.len() {
+            if peer_canonical_key(local_items[i].clone()) == dkey {
+                lidx = i
+                lfound = true
+                break
+            }
+        }
+        if !lfound { continue }
+        let lpath = local_items[lidx].path.clone()
+        if lpath.is_empty() || !(std.sys.Fs.exists(lpath.clone()) ?? false) { continue }
+        let (folder, stem) = peer_media_path_stem(lpath.clone())
+        for sub in d.subs.clone() {
+            let suffix = peer_sidecar_suffix_for(sub.clone())
+            if suffix.is_empty() { continue }
+            let dest = "${folder}\\${stem}${suffix}".clone()
+            let rhash = std.text.ascii_lower_str(sub.hash.trim().clone())
+            let has_rhash = peer_hash_valid(rhash.clone())
+            let remote_sig = if has_rhash { rhash.clone() } else { "s:${sub.size}:${sub.mtime}".clone() }
+            let (exists, lsize, lmtime_ns) = peer_file_stat_info(dest.clone())
+            let idx_opt = peer_sidecars_state_find(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone())
+            let s_remote_sig = "".clone()
+            let s_local_hash = "".clone()
+            let s_lsize = 0u64
+            let s_lmtime = 0u64
+            if idx_opt is .Some(si) {
+                s_remote_sig = states[si].remote_sig.clone()
+                s_local_hash = states[si].local_hash.clone()
+                s_lsize = states[si].local_size
+                s_lmtime = states[si].local_mtime_ns
+            }
+            if exists && idx_opt is .Some(_) && s_remote_sig == remote_sig && s_lsize == lsize && s_lmtime == lmtime_ns {
+                continue
+            }
+            let local_hash = "".clone()
+            let local_hash_ok = false
+            if exists && has_rhash {
+                match peer_file_hash_hex(dest.clone()) {
+                    .Some(v) => {
+                        local_hash = v
+                        local_hash_ok = true
+                    },
+                    .None => (),
+                }
+            }
+            let need = false
+            if !exists {
+                need = true
+            } else if has_rhash && local_hash_ok {
+                if local_hash == rhash {
+                    need = false
+                } else if idx_opt is .None {
+                    let lm_sec = if lmtime_ns > 0u64 { lmtime_ns / 1_000_000_000u64 } else { 0u64 }
+                    if sub.mtime > lm_sec { need = true } else { need = false }
+                } else if s_remote_sig == remote_sig && s_local_hash == local_hash {
+                    need = false
+                } else if s_remote_sig == remote_sig && s_local_hash != local_hash {
+                    need = false
+                } else if s_remote_sig != remote_sig && s_local_hash == local_hash {
+                    need = true
+                } else {
+                    let lm_sec = if lmtime_ns > 0u64 { lmtime_ns / 1_000_000_000u64 } else { 0u64 }
+                    if sub.mtime > lm_sec { need = true } else { need = false }
+                }
+            } else {
+                if idx_opt is .Some(_) && s_remote_sig == remote_sig {
+                    need = false
+                } else {
+                    let lm_sec = if lmtime_ns > 0u64 { lmtime_ns / 1_000_000_000u64 } else { 0u64 }
+                    if sub.mtime > lm_sec { need = true } else { need = false }
+                }
+            }
+            if need {
+                let path = "/peer/v1/media/${d.id}/subtitles/${sub.index}".clone()
+                let url = peer_signed_media_url(peer.clone(), peer.url.clone(), path)
+                match peer_fetch_bytes(url, 16u64 * 1024u64 * 1024u64, 10000u64) {
+                    .Ok(bytes) => {
+                        let size_ok = sub.size == 0u64 || bytes.len() == sub.size
+                        let bh = peer_bytes_hash_hex(bytes.clone())
+                        let hash_ok = !has_rhash || bh == rhash
+                        if size_ok && hash_ok {
+                            match (try std.sys.Fs.write_atomic(dest.clone(), bytes)) {
+                                .Ok(_) => {
+                                    let (_e2, sz2, mt2) = peer_file_stat_info(dest.clone())
+                                    let (st2, ch2) = peer_sidecars_state_set(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone(), remote_sig.clone(), bh.clone(), sz2, mt2)
+                                    states = st2
+                                    if ch2 { states_changed = true }
+                                    downloaded += 1u64
+                                },
+                                .Err(_) => (),
+                            }
+                        }
+                    },
+                    .Err(_) => (),
+                }
+            } else if exists {
+                let record_hash = if local_hash_ok { local_hash.clone() } else { s_local_hash.clone() }
+                let (st2, ch2) = peer_sidecars_state_set(states.clone(), peer.id.clone(), dkey.clone(), suffix.clone(), remote_sig.clone(), record_hash, lsize, lmtime_ns)
+                states = st2
+                if ch2 { states_changed = true }
+            }
+        }
+    }
+    if states_changed { let _ = peer_sidecars_state_save(states) }
+    downloaded
+}
+
+pub fn peer_refresh_library(peer: PeerInfo) -> (u64, u64) needs { http.Client, std.sys.Env, std.sys.Fs, SecretSys, std.sys.Clock } {
     let url = "${peer.url}/peer/v1/library"
     let local_id = peer_local_id()
     let (status, text) = match peer_http_json("GET".clone(), url, local_id, peer.secret.clone(), "".clone(), 10000u64) {
         .Ok(v) => v,
-        .Err(_) => return 0u64,
+        .Err(_) => return (0u64, 0u64),
     }
-    if status < 200u16 || status >= 300u16 { return 0u64 }
+    if status < 200u16 || status >= 300u16 { return (0u64, 0u64) }
     let dto = match (try std.json.decode<PeerLibraryDTO>(text.clone())) {
         .Ok(v) => v,
-        .Err(_) => return 0u64,
+        .Err(_) => return (0u64, 0u64),
     }
     let count = dto.items.len()
     let poster_n = if count < 80u64 { count } else { 80u64 }
@@ -962,8 +1263,9 @@ pub fn peer_refresh_library(peer: PeerInfo) -> u64 needs { http.Client, std.sys.
         let it = dto.items[i].clone()
         let _ = peer_fetch_poster(peer.clone(), it.id.clone())
     }
+    let subs_n = peer_sync_sidecars(peer.clone(), dto.items.clone())
     let _ = peer_save_remote_items(peer.clone(), dto.items)
-    count
+    (count, subs_n)
 }
 
 // ---------------- remote download queue / local aria2 bridge ----------------
@@ -2853,14 +3155,21 @@ pub fn peer_sync_tick_once_mode(trigger: str) needs { http.Client, std.sys.Env, 
         if !ok && pp.online { push_fail += 1u64 }
     }
     // Refresh remote catalogs and remote download proxy for online peers.
+    let subtitles_total = 0u64
     for i in 0..peers.len() {
         let pp = peers[i].clone()
         if pp.online {
-            let lib_n = peer_refresh_library(pp.clone())
+            let (lib_n, subs_n) = peer_refresh_library(pp.clone())
             peers[i].library_count = lib_n
+            subtitles_total += subs_n
             let final_peer = peers[i].clone()
             let _ = peer_remote_downloads_tick(final_peer.clone())
         }
+    }
+    if subtitles_total > 0u64 {
+        let cfg = load_config()
+        let lib = serve_library_dir()
+        let _ = local_run_scan(cfg.download_dir, lib);
     }
     peer_transfer_tick()
     if !peers.is_empty() { let _ = peer_save_peers(peers.clone()) }
@@ -2880,6 +3189,7 @@ pub fn peer_sync_tick_once_mode(trigger: str) needs { http.Client, std.sys.Env, 
     status.trigger = trigger.clone()
     status.pulled = pulled_total
     status.pushed = pushed_total
+    status.subtitles = subtitles_total
     status.local_changed = if snapshot_changed { 1u64 } else { 0u64 }
     status.peers_online = online
     status.peers_total = total
@@ -3028,6 +3338,28 @@ test "peer pairing labels the remote machine instead of our own name" {
     assert peer_remote_display_name("".clone(), "".clone(), "A".clone()) == "Torlink PC"
 }
 
+test "peer sidecar suffixes, hashes and stem helpers" {
+    assert peer_sidecar_suffix_valid(".en.tinyasr.srt".clone())
+    assert peer_sidecar_suffix_valid(".srt".clone())
+    assert peer_sidecar_suffix_valid(".eng.forced.ass".clone())
+    assert !peer_sidecar_suffix_valid("..\\evil.srt".clone())
+    assert !peer_sidecar_suffix_valid("..".clone())
+    assert !peer_sidecar_suffix_valid(".en.exe".clone())
+    assert !peer_sidecar_suffix_valid("no-dot.srt".clone())
+    let old = PeerSubDTO { index: 2u64, lang: "eng".clone(), codec: "srt".clone() }
+    assert peer_sidecar_suffix_for(old.clone()) == ".eng.srt"
+    let und = PeerSubDTO { index: 2u64, lang: "und".clone(), codec: "ass".clone() }
+    assert peer_sidecar_suffix_for(und.clone()) == ".ass"
+    let modern = PeerSubDTO { index: 2u64, lang: "eng".clone(), codec: "srt".clone(), suffix: ".en.tinyasr.srt".clone() }
+    assert peer_sidecar_suffix_for(modern) == ".en.tinyasr.srt"
+    assert peer_bytes_hash_hex(std.bytes.of_str("abc".clone())) == "e71fa2190541574b"
+    assert peer_hash_valid("e71fa2190541574b".clone())
+    assert !peer_hash_valid("E71FA2190541574B".clone())
+    assert !peer_hash_valid("abc".clone())
+    let (folder, stem) = peer_media_path_stem("C:\\lib\\Movies\\Movie (2024).mkv".clone())
+    assert folder == "C:\\lib\\Movies" && stem == "Movie (2024)"
+}
+
 test "peer sync status labels and detail describe pull-first sync state" {
     assert peer_sync_status_label(PeerSyncStatus {}, 0u64, 0u64, false) == "Not paired"
     let running = PeerSyncStatus { running: true, tick_id: 4u64 }
@@ -3038,6 +3370,8 @@ test "peer sync status labels and detail describe pull-first sync state" {
     assert detail.contains("pulled 3, pushed 2")
     assert detail.contains("manual")
     assert detail.contains("42 ms")
+    let with_subs = PeerSyncStatus { tick_id: 3u64, last_attempt: 100u64, last_sync: 100u64, last_ok: true, trigger: "manual".clone(), pulled: 1u64, pushed: 1u64, subtitles: 2u64, duration_ms: 10u64 }
+    assert peer_sync_status_detail(with_subs, 1u64, 1u64, 105u64, false).contains("2 subtitles synced")
     let partial = PeerSyncStatus { tick_id: 3u64, last_attempt: 100u64, last_sync: 100u64, last_ok: false, trigger: "auto".clone(), message: "1 machine(s) offline".clone() }
     assert peer_sync_status_label(partial.clone(), 1u64, 2u64, false) == "1/2 synced"
     assert peer_sync_status_detail(partial, 1u64, 2u64, 102u64, false).contains("1 machine(s) offline")

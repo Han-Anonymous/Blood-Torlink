@@ -121,6 +121,10 @@ typedef struct {
     char lang[8];
     char codec[8];
     char title[80];
+    char suffix[256];   /* filename suffix after the video stem, e.g. ".en.tinyasr.srt" */
+    char hash[17];      /* FNV-1a 64-bit content hash, 16 lowercase hex */
+    uint64_t size;
+    uint64_t mtime;     /* Unix seconds */
 } SubEntry;
 
 typedef struct {
@@ -2189,7 +2193,29 @@ static void sub_lang_normalize(char *lang, size_t cap) {
     }
 }
 
-static void subs_add_locked(const char *item_id, const char *path, const char *lang, const char *codec, const char *title) {
+static void file_hash_hex(const char *path, char out[17]) {
+    out[0] = 0;
+    wchar_t *wpath = NULL;
+    if (!utf8_to_wide_alloc(path, &wpath)) return;
+    HANDLE h = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) return;
+    uint64_t hsh = 0xcbf29ce484222325ULL;
+    unsigned char buf[65536];
+    DWORD n = 0;
+    while (ReadFile(h, buf, (DWORD)sizeof(buf), &n, NULL) && n > 0) {
+        for (DWORD i = 0; i < n; i++) {
+            hsh ^= (uint64_t)buf[i];
+            hsh *= 0x100000001b3ULL;
+        }
+    }
+    CloseHandle(h);
+    snprintf(out, 17, "%016llx", (unsigned long long)hsh);
+}
+
+static void subs_add_locked(const char *item_id, const char *path, const char *lang, const char *codec, const char *title,
+                            const char *suffix, uint64_t size, uint64_t mtime, const char *hash) {
     if (g_sub_count >= 2048) return;
     if (g_sub_count >= g_sub_cap) {
         int nc = g_sub_cap ? g_sub_cap * 2 : 64;
@@ -2204,6 +2230,10 @@ static void subs_add_locked(const char *item_id, const char *path, const char *l
     copy_str(e->lang, sizeof(e->lang), lang);
     copy_str(e->codec, sizeof(e->codec), codec);
     copy_str(e->title, sizeof(e->title), title);
+    copy_str(e->suffix, sizeof(e->suffix), suffix ? suffix : "");
+    copy_str(e->hash, sizeof(e->hash), hash ? hash : "");
+    e->size = size;
+    e->mtime = mtime;
 }
 
 static void collect_sidecars_locked(const char *video_path, const char *item_id) {
@@ -2265,6 +2295,8 @@ static void collect_sidecars_locked(const char *video_path, const char *item_id)
         }
         char full[2048];
         snprintf(full, sizeof(full), "%s\\%s", dir, filename);
+        char suffix[256] = "";
+        wide_to_utf8(rest, suffix, sizeof(suffix));
         char codec[8];
         for (int i = 0; i < 8 && ext[i]; i++) codec[i] = (char)tolower((unsigned char)ext[i]);
         codec[3 < sizeof(codec) ? 3 : 7] = 0;
@@ -2287,7 +2319,15 @@ static void collect_sidecars_locked(const char *video_path, const char *item_id)
             else if (sdh) snprintf(title, sizeof(title), "%s (SDH)", lang);
             else if (hi) snprintf(title, sizeof(title), "%s (HI)", lang);
         }
-        subs_add_locked(item_id, full, lang, codec, title);
+        uint64_t fsize = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+        ULARGE_INTEGER ft;
+        ft.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+        ft.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+        uint64_t fmtime = ft.QuadPart >= 116444736000000000ULL
+            ? (uint64_t)((ft.QuadPart - 116444736000000000ULL) / 10000000ULL) : 0ULL;
+        char fhash[17] = "";
+        file_hash_hex(full, fhash);
+        subs_add_locked(item_id, full, lang, codec, title, suffix, fsize, fmtime, fhash);
         added++;
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -8307,6 +8347,11 @@ static void process_control_file(void) {
                 else if (strcmp(op, "resume") == 0) send_session_command(sf[1], "Unpause", 0);
                 else if (strcmp(op, "seek") == 0) send_session_command(sf[1], "Seek", seek);
             }
+        } else if (strcmp(line, "rescan") == 0) {
+            EnterCriticalSection(&g_lock);
+            scan_library_locked(g_cfg.media_dir);
+            LeaveCriticalSection(&g_lock);
+            changed = 1;
         } else if (strcmp(line, "reload_states") == 0) {
             EnterCriticalSection(&g_lock);
             load_states_locked();

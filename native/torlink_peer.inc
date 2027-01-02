@@ -586,6 +586,10 @@ static void peer_respond_library(Req *r) {
             sb_kv_str(&b, "lang", g_subs[k].lang, 1);
             sb_kv_str(&b, "codec", g_subs[k].codec, 1);
             sb_kv_str(&b, "title", g_subs[k].title, 1);
+            sb_kv_str(&b, "suffix", g_subs[k].suffix, 1);
+            sb_kv_ll(&b, "size", (long long)g_subs[k].size, 1);
+            sb_kv_ll(&b, "mtime", (long long)g_subs[k].mtime, 1);
+            sb_kv_str(&b, "hash", g_subs[k].hash, 1);
             sb_ch(&b, '}');
             local++;
         }

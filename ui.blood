@@ -2245,7 +2245,7 @@ fn draw_machines_settings_card(s: AppState, mut v: ui.View<Msg>) {
     let sync_sym = machines_sync_symbol(sync_lbl.clone())
     let st = s.peer_sync_status.clone()
     v.col("card_machines", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
-        card_header(mut v, "cm_head", "desktopcomputer", "Machines", "Pair Torlink PCs peer-to-peer. User data and settings sync automatically (encrypted secrets included); media files stay on the machine that owns them unless you click Download to this device. Sync is event-driven after changes with a 2-second heartbeat, pulls from every remote machine first, merges, applies once, then pushes to every reachable machine.")
+        card_header(mut v, "cm_head", "desktopcomputer", "Machines", "Pair Torlink PCs peer-to-peer. User data, settings and matching subtitle sidecars sync automatically (encrypted secrets included); media files stay on the machine that owns them unless you click Download to this device. Sync is event-driven after changes with a 2-second heartbeat, pulls from every remote machine first, merges, applies once, then pushes to every reachable machine.")
         v.row("cm_this_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             icon_pill(mut v, "cm_this_pill", "checkmark.circle.fill", "This machine: ${truncate(local_name, 34u64)}", c_good(), 10.5)
             v.text("cm_id", "ID ${local_id}", small_st)
@@ -3234,7 +3234,7 @@ fn settings_section_subtitle(sec: u64) -> str {
         SETTINGS_SEC_AI => "Subscription provider, model, daily AI picks, memory tools and AI automation status.".clone(),
         SETTINGS_SEC_DOWNLOADS => "Download folder, extra announce trackers, aria2 engine status and sequential/seeding preferences.".clone(),
         SETTINGS_SEC_SOURCES => "Built-in torrent indexers and custom RSS feeds checked by every search.".clone(),
-        SETTINGS_SEC_MACHINES => "Pair Torlink PCs peer-to-peer: shared user data/settings, remote downloads, remote streaming and explicit download-to-device transfers. Media files never sync automatically.".clone(),
+        SETTINGS_SEC_MACHINES => "Pair Torlink PCs peer-to-peer: shared user data/settings, matching subtitle sidecars, remote downloads, remote streaming and explicit download-to-device transfers. Media files never sync automatically.".clone(),
         SETTINGS_SEC_ABOUT => "Version, credits, license information and the active config.json path.".clone(),
         _ => "Configure Torlink Desktop.".clone(),
     }

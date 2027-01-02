@@ -736,3 +736,14 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] **Regression coverage:** added Blood tests for language normalization/validation, model-list resolution/version filtering/special entries, helper JSON parsing and sidecar naming (77 tests total).
 - [x] **Verification:** `blood check`, `blood test --offline` (77/77), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_favorites_interop.ps1`, `scripts/test_peer_interop.ps1` PASS; UI automation generated English subtitles for *In the Lost Lands* (722 cues) in ~42 s including extraction, verified live progress, completion notice, Settings language save, sidecar rescan/Jellyfin exposure, and `--asr-gen` auto/explicit/unsupported-language paths.
 - Release version: **0.12.46**.
+
+---
+
+# v0.12.47 - peer subtitle sidecar sync
+
+- [x] **Peer catalog sidecar metadata:** `SubEntry` / peer `/peer/v1/library` now report each sidecar's filename suffix (e.g. `.en.tinyasr.srt`), size, mtime and FNV-1a content hash; the server rescans sidecars on its normal cycle and accepts a `rescan` control command for immediate refresh.
+- [x] **Bidirectional sidecar sync:** `peer_sync_sidecars` matches remote and local library items by canonical key and pulls missing/updated sidecar files through signed short-lived media URLs into the matching local video folder, preserving the original suffix. Per-peer state (`peer-sidecars.tsv`) plus content hashes propagate regenerated subtitles without overwrite ping-pong; automatic 2-second sync, **Sync now** and **Full resync** all perform subtitle sync, and downloaded sidecars trigger an immediate local library rescan.
+- [x] **UI/status integration:** sync status records and displays `N subtitles synced`; completion notices include subtitle count; local rescans ask the running server to rescan promptly; Machines settings card and peer docs describe sidecar sync while media files still require Download to this device.
+- [x] **Regression coverage:** added Blood tests for sidecar suffix validation/fallback, FNV-1a hash/stem helpers, status detail with subtitles, and extended `scripts/test_peer_interop.ps1` to verify A→B sidecar sync, content updates, B→A reverse sync and rescan into `serve-library-subs.tsv` (78 tests total).
+- [x] **Verification:** `blood check`, `blood test --offline` (78/78), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_favorites_interop.ps1`, `scripts/test_peer_interop.ps1` PASS. Deployed to local and `hanzalah-swift` and verified the generated *Avengers Doomsday* `.en.tinyasr.srt` sidecar synced to Swift.
+- Release version: **0.12.47**.

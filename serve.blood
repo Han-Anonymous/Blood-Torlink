@@ -515,6 +515,19 @@ pub fn serve_control_path() -> str needs { std.sys.Env } {
     "${data_dir()}\\serve-control.txt".clone()
 }
 
+/// Asks the running `--serve` process to rescan the library (and sidecars) now.
+pub fn serve_request_rescan() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = serve_control_path()
+    let previous = match serve_read_text(path.clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+    match (try std.sys.write_text(path, "${previous}rescan\n".clone())) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
 pub fn serve_revoke_client(key: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let clean = key.clone().replace("\t", " ").replace("\n", " ").replace("\r", " ")
     if clean.trim().is_empty() { return false }

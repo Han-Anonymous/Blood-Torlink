@@ -1559,6 +1559,9 @@ priv fn local_rescan(mut s: AppState, organize: bool, announce: bool) needs { st
     let extra = if organize { " - ${linked} newly organized" } else { "" }
     s.local_last_scan = "${n} items${extra}".clone()
     s.local_scan_dirty = false
+    if s.serve_status.running {
+        let _ = serve_request_rescan()
+    }
     if announce {
         set_notice(mut s, "Local Library rescanned: ${s.local_last_scan}", 1u64)
     }
@@ -2046,8 +2049,9 @@ fn peer_ui_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, SecretSys } {
             if st.tick_id > s.peer_sync_wait_tick && !st.running {
                 let mode_lbl = if s.peer_sync_wait_mode == "full" { "Full resync".clone() } else { "Sync".clone() }
                 let extra = if st.message.is_empty() { "".clone() } else { " - ${st.message}".clone() }
+                let sub_lbl = if st.subtitles > 0u64 { ", ${st.subtitles} subtitle(s)".clone() } else { "".clone() }
                 if st.last_ok {
-                    let msg = "${mode_lbl} complete: pulled ${st.pulled}, pushed ${st.pushed} in ${st.duration_ms} ms${extra}".clone()
+                    let msg = "${mode_lbl} complete: pulled ${st.pulled}, pushed ${st.pushed}${sub_lbl} in ${st.duration_ms} ms${extra}".clone()
                     s.peer_msg = msg.clone()
                     s.peer_msg_ok = true
                     set_notice(mut s, truncate(msg, 84u64), 1u64)
@@ -2057,7 +2061,7 @@ fn peer_ui_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, SecretSys } {
                     s.peer_msg_ok = false
                     set_notice(mut s, msg, 3u64)
                 } else {
-                    let msg = "Sync completed with issues: pulled ${st.pulled}, pushed ${st.pushed}${extra}".clone()
+                    let msg = "Sync completed with issues: pulled ${st.pulled}, pushed ${st.pushed}${sub_lbl}${extra}".clone()
                     s.peer_msg = msg.clone()
                     s.peer_msg_ok = false
                     set_notice(mut s, truncate(msg, 84u64), 3u64)

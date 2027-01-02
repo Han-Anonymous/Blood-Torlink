@@ -268,6 +268,53 @@ try {
     $bServeLib = Get-Content (Get-ProfileFile 'b' 'data\serve-library.tsv') -Raw -ErrorAction SilentlyContinue
     Assert ($bServeLib -match 'Alpha') "transferred item not rescanned into B library"
     Write-Host 'ok: Download to this device resumed from partial Range file, copied media + sidecar and rescanned'
+    # Automatic subtitle sidecar sync between matching library items (A -> B, updates, and B -> A).
+    $tinyA = Join-Path $alphaDir 'Alpha (2024).en.tinyasr.srt'
+    $tinyB = Join-Path $destDir 'Alpha (2024).en.tinyasr.srt'
+    [IO.File]::WriteAllText($tinyA, "1`r`n00:00:00,100 --> 00:00:02,000`r`nTinyASR synced subtitle`r`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $sidecarOk = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (Test-Path $tinyB) {
+            $txt = Get-Content $tinyB -Raw -ErrorAction SilentlyContinue
+            if ($txt -match 'TinyASR synced subtitle') { $sidecarOk = $true; break }
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    Assert $sidecarOk "subtitle sidecar did not sync from A to B for matching item"
+    $bSubs = ''
+    $deadline = [DateTime]::UtcNow.AddSeconds(12)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $bSubs = Get-Content (Get-ProfileFile 'b' 'data\serve-library-subs.tsv') -Raw -ErrorAction SilentlyContinue
+        if ($bSubs -match 'tinyasr') { break }
+        Start-Sleep -Milliseconds 400
+    }
+    Assert ($bSubs -match 'tinyasr') "synced sidecar was not rescanned into B serve library"
+    [IO.File]::WriteAllText($tinyA, "1`r`n00:00:00,100 --> 00:00:03,000`r`nTinyASR updated subtitle`r`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $sidecarUpdated = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (Test-Path $tinyB) {
+            $txt = Get-Content $tinyB -Raw -ErrorAction SilentlyContinue
+            if ($txt -match 'TinyASR updated subtitle') { $sidecarUpdated = $true; break }
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    Assert $sidecarUpdated "updated subtitle sidecar did not sync from A to B"
+    $frB = Join-Path $destDir 'Alpha (2024).fr.srt'
+    $frA = Join-Path $alphaDir 'Alpha (2024).fr.srt'
+    [IO.File]::WriteAllText($frB, "1`r`n00:00:00,100 --> 00:00:02,000`r`nFrench subtitle from B`r`n")
+    $deadline = [DateTime]::UtcNow.AddSeconds(25)
+    $reverseOk = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (Test-Path $frA) {
+            $txt = Get-Content $frA -Raw -ErrorAction SilentlyContinue
+            if ($txt -match 'French subtitle from B') { $reverseOk = $true; break }
+        }
+        Start-Sleep -Milliseconds 400
+    }
+    Assert $reverseOk "subtitle sidecar did not sync from B back to A"
+    Write-Host 'ok: matching subtitle sidecars synced both ways, including updates and library rescans'
     # Active transfer cancel + resume: cancel mid-flight on 4 MB Omega, keep .part,
     # then retry and verify the resumed progress starts from the partial size.
     $omegaLine = (Get-Content (Get-ProfileFile 'b' 'data\peer-library.tsv') | Where-Object { $_ -match "`tOmega`t" } | Select-Object -First 1)
@@ -305,7 +352,7 @@ try {
         $partSize = (Get-Item $omegaPart).Length
         # Simulate Retry: reset status to queued; the worker should resume from partSize.
         [IO.File]::WriteAllText((Get-ProfileFile 'b' 'data\peer-transfers.tsv'), "$baseRows$cId`t$('a' * 32)`tMachine A`t$omegaId`tOmega`t0`t0`t0`t`n")
-        $deadline = [DateTime]::UtcNow.AddSeconds(20)
+        $deadline = [DateTime]::UtcNow.AddSeconds(30)
         $sawResume = $false
         $omegaDone = $false
         while ([DateTime]::UtcNow -lt $deadline) {

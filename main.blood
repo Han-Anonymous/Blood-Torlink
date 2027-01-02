@@ -1963,12 +1963,20 @@ fn local_play_item_mode(mut s: AppState, it: LocalItem, standalone: bool) needs 
 
 fn local_play_item_now(mut s: AppState, it: LocalItem, standalone: bool) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys } {
     let start_ms = it.progress_ticks / 10000u64
+    if s.audnorm_busy && s.audnorm_item_id == it.id {
+        set_notice(mut s, "Audio normalization is still running for this title - wait for it to finish before playing.", 2u64)
+        return
+    }
     if Mpv.available() == 1 {
         stop_stream_player(mut s)
         if local_play_native(mut s, it.clone(), standalone, start_ms, true) { return }
     }
     if !s.local_pending_id.is_empty() {
         set_notice(mut s, "FFmpeg is still preparing another video - wait for it to finish.", 2u64)
+        return
+    }
+    if s.audnorm_busy {
+        set_notice(mut s, "FFmpeg is normalizing audio for another video - wait for it to finish.", 2u64)
         return
     }
     stop_stream_player(mut s)
@@ -2041,6 +2049,34 @@ fn local_poll_ffmpeg_progress(mut s: AppState) needs { AppSys } {
     s.local_pending_mode = parse_u64_loose(f[9u64].clone())
 }
 
+fn local_remove_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    if std.sys.Fs.exists(path.clone()) ?? false {
+        match (try std.sys.Fs.remove(path)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
+fn local_poll_audnorm_progress(mut s: AppState) needs { AppSys } {
+    let buf: Vec<u8> = Vec.filled(128u64, 0u8)
+    let dst = buf.slice_mut(0u64, 128u64)
+    let n = AppSys.ffmpeg_progress(mut dst)
+    if n <= 0 { return }
+    let text = match (try std.text.from_utf8(buf.slice(0u64, n.to_u64()))) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let f = text.split("\t")
+    if f.len() < 10u64 { return }
+    s.audnorm_pct = parse_u64_loose(f[3u64].clone())
+    s.audnorm_out_sec = parse_u64_loose(f[4u64].clone())
+    s.audnorm_dur_sec = parse_u64_loose(f[5u64].clone())
+    s.audnorm_speed = parse_u64_loose(f[6u64].clone())
+    s.audnorm_eta = parse_u64_loose(f[8u64].clone())
+}
+
 fn peer_ui_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, SecretSys } {
     if s.ticks % 5u64 == 0u64 {
         s.peer_sync_status = peer_load_sync_status()
@@ -2102,7 +2138,7 @@ fn peer_ui_tick(mut s: AppState) needs { std.sys.Env, std.sys.Fs, SecretSys } {
     }
 }
 
-fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs, AppSys, ServeSys, WebPlayer, Mpv } {
+fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs, AppSys, ServeSys, WebPlayer, Mpv, MpvSys } {
     if !s.local_loaded {
         s.local_items = local_library_with_peers()
         s.local_loaded = true
@@ -2189,6 +2225,59 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
                 s.local_pending_standalone = false
                 let extra = if std.sys.Fs.exists(log_path.clone()) ?? false { " See ${truncate(log_path, 60u64)}" } else { "" }
                 set_notice(mut s, "FFmpeg preparation failed for this file.${extra}", 3u64)
+            }
+        }
+    }
+    if s.audnorm_busy {
+        if s.audnorm_progress_tick == 0u64 || s.ticks - s.audnorm_progress_tick >= 2u64 {
+            s.audnorm_progress_tick = s.ticks
+            local_poll_audnorm_progress(mut s)
+        }
+        let tmp = s.audnorm_temp.clone()
+        let target = s.audnorm_target.clone()
+        if !tmp.is_empty() && (std.sys.Fs.exists(tmp.clone()) ?? false) {
+            let label = s.audnorm_item_label.clone()
+            let sb = std.bytes.of_str(tmp.clone())
+            let db = std.bytes.of_str(target.clone())
+            let moved = MpvSys.replace_file(sb.view_of(), db.view_of()) == 1
+            s.audnorm_busy = false
+            s.audnorm_progress_tick = 0u64
+            s.audnorm_target = "".clone()
+            s.audnorm_temp = "".clone()
+            s.audnorm_started_tick = 0u64
+            local_remove_quiet("${tmp}.part".clone())
+            local_remove_quiet("${tmp}.failed".clone())
+            local_remove_quiet("${tmp}.log".clone())
+            if moved {
+                s.audnorm_pct = 100u64
+                s.audnorm_last = "Audio normalized: ${truncate(label.clone(), 46u64)}".clone()
+                s.audnorm_last_ok = true
+                local_rescan(mut s, false, false)
+                set_notice(mut s, "Audio normalized for ${truncate(label.clone(), 38u64)} - ready in native player, Streamyfin & Android TV.", 1u64)
+                let _ = notify_user("Audio normalized", truncate("Normalized loudness for ${label} - ready in the native player, Streamyfin and Android TV.", 160u64))
+            } else {
+                local_remove_quiet(tmp.clone())
+                s.audnorm_last = "Audio normalization could not replace the library video: ${truncate(label.clone(), 38u64)}".clone()
+                s.audnorm_last_ok = false
+                set_notice(mut s, "Audio normalization finished, but the library video could not be replaced. Stop playback and retry.", 3u64)
+            }
+        } else {
+            let failed = !tmp.is_empty() && (std.sys.Fs.exists("${tmp}.failed".clone()) ?? false)
+            let timed_out = s.audnorm_started_tick > 0u64 && s.ticks - s.audnorm_started_tick > 108000u64
+            if failed || timed_out {
+                let label = s.audnorm_item_label.clone()
+                let log_path = "${tmp}.log".clone()
+                s.audnorm_busy = false
+                s.audnorm_progress_tick = 0u64
+                s.audnorm_target = "".clone()
+                s.audnorm_temp = "".clone()
+                s.audnorm_started_tick = 0u64
+                local_remove_quiet("${tmp}.part".clone())
+                local_remove_quiet("${tmp}.failed".clone())
+                let extra = if !tmp.is_empty() && (std.sys.Fs.exists(log_path.clone()) ?? false) { " See ${truncate(log_path, 60u64)}" } else { "" }
+                s.audnorm_last = "Audio normalization failed: ${truncate(label.clone(), 44u64)}.${extra}".clone()
+                s.audnorm_last_ok = false
+                set_notice(mut s, "Audio normalization failed for ${truncate(label, 36u64)}.${extra}", 3u64)
             }
         }
     }
@@ -2837,7 +2926,7 @@ fn handle_msg(
     ai_sink: std.sync.Sink<AiReq>,
     asr_sink: std.sync.Sink<AsrReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, AppSys, ServeSys, SecretSys, AiSys, CliSys, http.Client } {
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, MpvSys, AppSys, ServeSys, SecretSys, AiSys, CliSys, http.Client } {
     match move msg {
         Msg.Tick => {
             s.ticks += 1u64
@@ -5439,10 +5528,60 @@ fn handle_msg(
             if new_fav { set_notice(mut s, "Added to favorites (shared with Streamyfin & Android TV).", 1u64) }
             else { set_notice(mut s, "Removed from favorites.", 0u64) }
         }
+        Msg.LocalNormalizeAudio(it) => {
+            s.local_ctx_open = false
+            if s.audnorm_busy {
+                set_notice(mut s, "Audio normalization is already running for ${truncate(s.audnorm_item_label.clone(), 38u64)}.", 2u64)
+            } else if it.remote {
+                set_notice(mut s, "Audio normalization only works for media stored on this PC.", 2u64)
+            } else if it.path.is_empty() || !(std.sys.Fs.exists(it.path.clone()) ?? false) {
+                set_notice(mut s, "The media file for this item was not found on disk.", 3u64)
+            } else if !local_audio_norm_supported(it.path.clone()) {
+                set_notice(mut s, "Audio normalization supports MKV, MP4, M4V and MOV library files.", 2u64)
+            } else if !s.local_pending_id.is_empty() {
+                set_notice(mut s, "FFmpeg is still preparing another video - wait for it to finish.", 2u64)
+            } else if s.asr_busy && s.asr_item_id == it.id {
+                set_notice(mut s, "TinyASR is generating subtitles for this title - wait for it to finish before normalizing audio.", 2u64)
+            } else if s.player_active && s.player_local_id == it.id {
+                set_notice(mut s, "Stop playback before normalizing this title's audio.", 2u64)
+            } else if AppSys.ffmpeg_available() == 0 {
+                set_notice(mut s, "FFmpeg not found - place ffmpeg.exe in tools\\ffmpeg.exe or PATH to normalize audio.", 3u64)
+            } else {
+                let target = it.path.clone()
+                let tmp = local_audio_norm_temp_path(target.clone())
+                local_remove_quiet(tmp.clone())
+                local_remove_quiet("${tmp}.part".clone())
+                local_remove_quiet("${tmp}.failed".clone())
+                local_remove_quiet("${tmp}.log".clone())
+                let sb = std.bytes.of_str(target.clone())
+                let ob = std.bytes.of_str(tmp.clone())
+                if AppSys.ffmpeg_normalize(sb.view_of(), ob.view_of()) != 1 {
+                    set_notice(mut s, "Could not start FFmpeg audio normalization for this file.", 3u64)
+                } else {
+                    let label = local_item_label(it.clone())
+                    s.audnorm_busy = true
+                    s.audnorm_item_id = it.id.clone()
+                    s.audnorm_item_label = label.clone()
+                    s.audnorm_target = target
+                    s.audnorm_temp = tmp
+                    s.audnorm_started_tick = s.ticks
+                    s.audnorm_progress_tick = 0u64
+                    s.audnorm_pct = 0u64
+                    s.audnorm_speed = 0u64
+                    s.audnorm_out_sec = 0u64
+                    s.audnorm_dur_sec = 0u64
+                    s.audnorm_eta = 0u64
+                    s.audnorm_last = "".clone()
+                    set_notice(mut s, "Normalizing audio for ${truncate(label, 38u64)} - quiet dialogue and loud peaks will be evened out...", 2u64)
+                }
+            }
+        }
         Msg.LocalGenerateSubtitles(it) => {
             s.local_ctx_open = false
             if s.asr_busy {
                 set_notice(mut s, "TinyASR is already generating subtitles for ${truncate(s.asr_item_label.clone(), 38u64)}.", 2u64)
+            } else if s.audnorm_busy && s.audnorm_item_id == it.id {
+                set_notice(mut s, "Audio normalization is running for this title - wait for it to finish before generating subtitles.", 2u64)
             } else if it.remote {
                 set_notice(mut s, "TinyASR subtitles can only be generated for media stored on this PC.", 2u64)
             } else if it.path.is_empty() || !(std.sys.Fs.exists(it.path.clone()) ?? false) {
@@ -5846,7 +5985,7 @@ fn run_ui_turn(
     ai_sink: std.sync.Sink<AiReq>,
     asr_sink: std.sync.Sink<AsrReq>,
     evt_ch: std.sync.Channel<AppEvent>,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, AppSys, ServeSys, SecretSys, AiSys, CliSys, http.Client } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, ui.WindowHost, ui.desktop.Host, ClipboardSys, WebPlayer, Mpv, MpvSys, AppSys, ServeSys, SecretSys, AiSys, CliSys, http.Client } {
     if r.should_exit() { return false }
     let clean = false
     defer { if !clean { r.abort_turn() } }

@@ -532,7 +532,7 @@ static volatile LONG g_rm_dur_sec = 0;
 static volatile LONG g_rm_speed_x100 = 0;
 static volatile LONG g_rm_fps_x10 = 0;
 static volatile LONG g_rm_eta_sec = 0;
-static volatile LONG g_rm_mode = 0; /* 0 copy, 1 CPU x264, 2 GPU encoder */
+static volatile LONG g_rm_mode = 0; /* 0 copy, 1 CPU x264, 2 GPU encoder, 3 audio normalize */
 
 static void remux_progress_reset(void) {
     InterlockedExchange(&g_rm_active, 1);
@@ -807,6 +807,130 @@ __declspec(dllexport) int32_t torlink_ffmpeg_remux(const uint8_t *input, size_t 
     wcsncpy(job->output, wout, 2047);
     remux_progress_reset();
     HANDLE th = CreateThread(NULL, 0, remux_thread_proc, job, 0, NULL);
+    if (!th) { free(job); return 0; }
+    CloseHandle(th);
+    return 1;
+}
+
+/* ---------------- optional FFmpeg audio loudness normalization ---------------- */
+
+typedef struct {
+    wchar_t ffmpeg[4096];
+    wchar_t input[2048];
+    wchar_t output[2048];
+    int fmt; /* 0 matroska, 1 mp4, 2 mov */
+} NormalizeJob;
+
+static int normalize_fmt_from_input(const wchar_t *input) {
+    const wchar_t *dot = wcsrchr(input, L'.');
+    if (!dot) return -1;
+    if (_wcsicmp(dot, L".mkv") == 0) return 0;
+    if (_wcsicmp(dot, L".mp4") == 0 || _wcsicmp(dot, L".m4v") == 0) return 1;
+    if (_wcsicmp(dot, L".mov") == 0) return 2;
+    return -1;
+}
+
+static void normalize_fail_marker(const wchar_t *failed) {
+    HANDLE h = CreateFileW(failed, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    InterlockedExchange(&g_rm_active, 0);
+    InterlockedExchange(&g_rm_done, 0);
+    InterlockedExchange(&g_rm_failed, 1);
+}
+
+static DWORD WINAPI normalize_thread_proc(LPVOID arg) {
+    NormalizeJob *job = (NormalizeJob *)arg;
+    wchar_t temp[2200], failed[2200], logp[2200], cmd[12000];
+    swprintf(temp, 2200, L"%ls.part", job->output);
+    swprintf(failed, 2200, L"%ls.failed", job->output);
+    swprintf(logp, 2200, L"%ls.log", job->output);
+    DeleteFileW(failed);
+    DeleteFileW(temp);
+    DeleteFileW(logp);
+    char info[32768];
+    int probe_len = ffmpeg_capture_info(job->ffmpeg, job->input, info, sizeof(info));
+    int has_audio = probe_len > 0 && strstr(info, "Audio: ") != NULL;
+    int64_t dur_ms = probe_len > 0 ? media_parse_duration_ms(info) : 0;
+    int dur_sec = (int)(dur_ms / 1000);
+    if (dur_sec < 0) dur_sec = 0;
+    InterlockedExchange(&g_rm_dur_sec, dur_sec);
+    remux_progress_reset();
+    if (!has_audio) {
+        HANDLE lh = CreateFileW(logp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (lh != INVALID_HANDLE_VALUE) {
+            const char *msg = "No audio stream found in this file.\r\n";
+            DWORD wrote = 0;
+            WriteFile(lh, msg, (DWORD)strlen(msg), &wrote, NULL);
+            CloseHandle(lh);
+        }
+        normalize_fail_marker(failed);
+        free(job);
+        return 0;
+    }
+    const wchar_t *fmt = job->fmt == 1 ? L"mp4" : (job->fmt == 2 ? L"mov" : L"matroska");
+    const wchar_t *extra = job->fmt == 0 ? L"" : L"-movflags +faststart";
+    /* Downmix before processing so multichannel sources cannot clip after the limiter.
+       dynaudnorm with a target RMS evens out quiet dialogue and loud action peaks;
+       the look-ahead limiter catches transients, then loudnorm brings every movie to
+       a consistent -16 LUFS / -2 dBTP TV & mobile target. */
+    const wchar_t *filter = L"aresample=48000:ochl=stereo,dynaudnorm=f=300:g=11:p=0.90:m=40:r=0.135,alimiter=limit=0.75:attack=5:release=80:level=0,loudnorm=I=-16:TP=-2.0:LRA=11";
+    InterlockedExchange(&g_rm_mode, 3);
+    int ok = 0;
+    swprintf(cmd, 12000,
+             L"\"%ls\" -y -hide_banner -loglevel error -nostats -progress pipe:1 -i \"%ls\" "
+             L"-map 0:v:0? -map 0:a? -map 0:s? -map_metadata 0 -map_chapters 0 -c:v copy "
+             L"-af \"%ls\" -c:a aac -b:a 192k -ar 48000 -ac 2 -c:s copy "
+             L"-max_muxing_queue_size 4096 %ls -f %ls \"%ls\"",
+             job->ffmpeg, job->input, filter, extra, fmt, temp);
+    ok = remux_run_attempt(job->ffmpeg, cmd, temp, logp, dur_sec, 3);
+    if (!ok) {
+        DeleteFileW(temp);
+        swprintf(cmd, 12000,
+                 L"\"%ls\" -y -hide_banner -loglevel error -nostats -progress pipe:1 -i \"%ls\" "
+                 L"-map 0:v:0? -map 0:a? -map_metadata 0 -map_chapters 0 -c:v copy "
+                 L"-af \"%ls\" -c:a aac -b:a 192k -ar 48000 -ac 2 "
+                 L"-max_muxing_queue_size 4096 %ls -f %ls \"%ls\"",
+                 job->ffmpeg, job->input, filter, extra, fmt, temp);
+        ok = remux_run_attempt(job->ffmpeg, cmd, temp, logp, dur_sec, 3);
+    }
+    if (ok) {
+        if (MoveFileExW(temp, job->output, MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(logp);
+            InterlockedExchange(&g_rm_percent, 100);
+            InterlockedExchange(&g_rm_active, 0);
+            InterlockedExchange(&g_rm_done, 1);
+            InterlockedExchange(&g_rm_failed, 0);
+        } else {
+            DeleteFileW(temp);
+            ok = 0;
+        }
+    }
+    if (!ok) normalize_fail_marker(failed);
+    free(job);
+    return 0;
+}
+
+__declspec(dllexport) int32_t torlink_ffmpeg_normalize(const uint8_t *input, size_t input_len,
+                                                       const uint8_t *output, size_t output_len) {
+    if (!input || input_len == 0 || !output || output_len == 0) return 0;
+    if (input_len > 1800 || output_len > 1800) return 0;
+    wchar_t win[2048], wout[2048];
+    int n1 = MultiByteToWideChar(CP_UTF8, 0, (const char *)input, (int)input_len, win, 2047);
+    int n2 = MultiByteToWideChar(CP_UTF8, 0, (const char *)output, (int)output_len, wout, 2047);
+    if (n1 <= 0 || n2 <= 0) return 0;
+    win[n1] = 0; wout[n2] = 0;
+    int fmt = normalize_fmt_from_input(win);
+    if (fmt < 0) return 0;
+    if (GetFileAttributesW(win) == INVALID_FILE_ATTRIBUTES) return 0;
+    if (_wcsicmp(win, wout) == 0) return 0;
+    NormalizeJob *job = (NormalizeJob *)calloc(1, sizeof(NormalizeJob));
+    if (!job) return 0;
+    if (!find_ffmpeg_w(job->ffmpeg, 4096)) { free(job); return 0; }
+    wcsncpy(job->input, win, 2047);
+    wcsncpy(job->output, wout, 2047);
+    job->fmt = fmt;
+    remux_progress_reset();
+    HANDLE th = CreateThread(NULL, 0, normalize_thread_proc, job, 0, NULL);
     if (!th) { free(job); return 0; }
     CloseHandle(th);
     return 1;

@@ -1428,7 +1428,7 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
     let tone = if it.kind == "episode" { ui.Color.srgb(96u8, 165u8, 250u8, 1.0) } else { ui.Color.srgb(52u8, 211u8, 153u8, 1.0) }
     let vp = v.vp()
     let menu_w = 286.0
-    let est_h = 456.0
+    let est_h = 500.0
     let max_x = if vp.w - menu_w - 10.0 > 10.0 { vp.w - menu_w - 10.0 } else { 10.0 }
     let max_y = if vp.h - est_h - 10.0 > 10.0 { vp.h - est_h - 10.0 } else { 10.0 }
     let mx = s.local_ctx_x.clamp(10.0, max_x)
@@ -1488,6 +1488,16 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
                             "Language ${s.config.asr_language} / offline".clone()
                         }
                         ctx_item(mut v, "lctx_asr", "sparkles", c_accent2(), asr_label, asr_hint, .LocalGenerateSubtitles(it.clone()))
+                        let norm_busy_this = s.audnorm_busy && s.audnorm_item_id == it.id
+                        let norm_label = if norm_busy_this { "Normalizing audio..." } else { "Normalize audio" }
+                        let norm_hint = if norm_busy_this {
+                            "${s.audnorm_pct}%".clone()
+                        } else if !local_audio_norm_supported(it.path.clone()) {
+                            "MKV/MP4 only".clone()
+                        } else {
+                            "Even out volume".clone()
+                        }
+                        ctx_item(mut v, "lctx_norm", "waveform", c_cyan(), norm_label, norm_hint, .LocalNormalizeAudio(it.clone()))
                         ctx_item(mut v, "lctx_ext", "arrow.up.right.square", c_good(), "Open in external video player", "Default app".clone(), .LocalOpenExternal(it.clone()))
                         ctx_item(mut v, "lctx_folder", "folder", c_warn(), "Open containing folder", "".clone(), .LocalOpenFolder(it.clone()))
                         ctx_item(mut v, "lctx_copy", "doc.on.doc", c_accent2(), "Copy file path", "".clone(), .LocalCopyPath(it.clone()))
@@ -1577,7 +1587,7 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
                 action_button(mut v, "ll_save_filter", "star.fill", "Save", .Hug, 32.0, 1u64, .SearchSave(s.local_filter.clone()))
                 action_button(mut v, "ll_clear_filter", "xmark", "Clear", .Hug, 32.0, 3u64, .LocalFilterChanged("".clone()))
             }
-            v.text("ll_ctx_hint", "Search title, cast, genre, overview + filters like genre:horror year:2022 studio:a24 - right-click a card: external player / folder".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+            v.text("ll_ctx_hint", "Search title, cast, genre, overview + filters like genre:horror year:2022 studio:a24 - right-click a card: normalize audio / subtitles / folder".clone(), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             v.space()
             if s.local_mpv {
                 icon_pill(mut v, "ll_ff_pill", "checkmark.circle.fill", "Native player ready (instant codecs)", c_good(), 10.0)
@@ -1676,6 +1686,26 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
                         let eta_s = s.local_pending_eta
                         let detail = "${format_clock_ms(out_s * 1000u64)} / ${format_clock_ms(dur_s * 1000u64)}  -  ${sp}x  -  ETA ${format_clock_ms(eta_s * 1000u64)}".clone()
                         v.text("ll_remux_detail", detail, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
+                    }
+                }
+            }
+        }
+        if s.audnorm_busy {
+            v.row("ll_norm_row", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
+                ui.kit.spinner(mut v, "ll_norm_spin", 15.0, c_cyan())
+                v.col("ll_norm_col", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+                    let pct = if s.audnorm_pct > 100u64 { 100u64 } else { s.audnorm_pct }
+                    let head = "Normalizing audio - ${truncate(s.audnorm_item_label.clone(), 52u64)}  -  ${pct}%".clone()
+                    v.text("ll_norm_txt", head, ts(mut v, 11.5, ui.FACE_MEDIUM, c_cyan()))
+                    let pfrac: f32 = pct.to_f32() / 100.0
+                    v.row("ll_norm_prog_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        ui.kit.progress_bar(mut v, "ll_norm_prog", pfrac, 320.0, .Dark)
+                        let sp = s.audnorm_speed.to_f32() / 100.0
+                        let out_s = s.audnorm_out_sec
+                        let dur_s = s.audnorm_dur_sec
+                        let eta_s = s.audnorm_eta
+                        let detail = "${format_clock_ms(out_s * 1000u64)} / ${format_clock_ms(dur_s * 1000u64)}  -  ${sp}x  -  ETA ${format_clock_ms(eta_s * 1000u64)}".clone()
+                        v.text("ll_norm_detail", detail, ts(mut v, 10.5, ui.FACE_REGULAR, c_muted()))
                     }
                 }
             }

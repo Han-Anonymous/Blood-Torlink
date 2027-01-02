@@ -156,6 +156,15 @@ pub fn local_remux_path(id: str) -> str needs { std.sys.Env } {
     "${local_app_data()}\\torlink\\cache\\remux\\${id}.v2.mp4".clone()
 }
 
+pub fn local_audio_norm_supported(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path.trim().clone())
+    low.ends_with(".mkv") || low.ends_with(".mp4") || low.ends_with(".m4v") || low.ends_with(".mov")
+}
+
+pub fn local_audio_norm_temp_path(path: str) -> str {
+    "${path}.torlink-norm".clone()
+}
+
 pub fn local_media_needs_transcode(path: str) -> bool needs { AppSys } {
     if path.is_empty() { return false }
     let pb: Vec<u8> = std.bytes.of_str(path.clone())
@@ -1182,6 +1191,16 @@ pub fn local_organize_applied_count() -> u64 needs { std.sys.Env, std.sys.Fs } {
         }
         .None => 0u64,
     }
+}
+
+test "local audio normalization support and temp paths" {
+    assert local_audio_norm_supported("C:\\lib\\Movie (2024).mkv".clone())
+    assert local_audio_norm_supported("C:\\lib\\Movie (2024).MP4".clone())
+    assert local_audio_norm_supported("C:\\lib\\Movie.m4v".clone())
+    assert local_audio_norm_supported("C:\\lib\\Movie.mov".clone())
+    assert !local_audio_norm_supported("C:\\lib\\Movie.avi".clone())
+    assert !local_audio_norm_supported("C:\\lib\\Movie.webm".clone())
+    assert local_audio_norm_temp_path("C:\\lib\\Movie.mkv".clone()) == "C:\\lib\\Movie.mkv.torlink-norm"
 }
 
 test "local SRT to VTT conversion and path split" {

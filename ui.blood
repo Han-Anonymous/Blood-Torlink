@@ -2394,7 +2394,7 @@ fn draw_local_settings_card(s: AppState, mut v: ui.View<Msg>) {
     let lbl_st = ts(mut v, 11.5, ui.FACE_SEMIBOLD, c_text())
     let card = card_style(mut v)
     v.col("card_local", ui.Box { h: .Hug, gap: 10.0, style: card }) { mut v =>
-        card_header(mut v, "cl_head", "folder", "Local Library, organizer & subtitles", "Hardlink only Torlink-downloaded files into the app's Movies / TV Shows library, play them in the built-in theater, and optionally auto-fetch English subtitles with OpenSubtitles. Other media on this PC is never scanned or exposed.")
+        card_header(mut v, "cl_head", "folder", "Local Library, organizer, audio & subtitles", "Hardlink only Torlink-downloaded files into the app's Movies / TV Shows library, play them in the built-in theater, normalize quiet/loud movie audio, and optionally auto-fetch English subtitles with OpenSubtitles. Other media on this PC is never scanned or exposed.")
         v.row("cl_status_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
             icon_pill(mut v, "cl_items_pill", "folder", "${s.local_items.len()} local items", c_good(), 10.0)
             if s.local_ffmpeg {
@@ -2418,6 +2418,16 @@ fn draw_local_settings_card(s: AppState, mut v: ui.View<Msg>) {
             "FFmpeg not detected. MP4, M4V and WebM files play directly. Place ffmpeg.exe in tools\\ffmpeg.exe next to Torlink or on PATH to enable MKV/AVI/TS/MOV/WMV/FLV remux playback.".clone()
         }
         v.text("cl_ff_desc", ff_txt, desc_st)
+        v.rect("cl_norm_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_border()) }) })
+        v.text("cl_norm_lbl", "Audio loudness normalization (FFmpeg)", lbl_st)
+        v.text("cl_norm_desc", "Right-click a local movie or episode in the Local Library and choose Normalize audio. FFmpeg evens out quiet dialogue and sudden loud peaks with dynaudnorm + EBU R128 loudnorm (-16 LUFS), re-encodes every audio track as AAC stereo 48 kHz 192 kbps while copying the video stream untouched, and atomically replaces the app-library video. The native mpv player, Streamyfin/Jellyfin and Android TV then serve the enhanced audio; the original Torlink download stays untouched for seeding. Requires ffmpeg.exe in tools\\ffmpeg.exe or PATH and temporary free disk space roughly the size of the movie.", desc_st)
+        if s.audnorm_busy {
+            let norm_txt = "Normalizing audio - ${truncate(s.audnorm_item_label.clone(), 58u64)}  -  ${s.audnorm_pct}%".clone()
+            v.text("cl_norm_busy", norm_txt, ts(mut v, 11.5, ui.FACE_MEDIUM, c_cyan()))
+        } else if !s.audnorm_last.is_empty() {
+            let mc = if s.audnorm_last_ok { c_good() } else { c_bad() }
+            v.text("cl_norm_msg", truncate(s.audnorm_last.clone(), 150u64), ts(mut v, 11.5, ui.FACE_MEDIUM, mc))
+        }
         v.rect("cl_div", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(c_border()) }) })
         v.text("cl_os_lbl", "OpenSubtitles API key (optional auto-subtitles)", lbl_st)
         v.row("cl_os_row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -3230,7 +3240,7 @@ fn settings_section_subtitle(sec: u64) -> str {
         SETTINGS_SEC_ANDROIDTV => "Connect Jellyfin for Android TV, copy the TV setup and login, manage credentials and sign out TV devices.".clone(),
         SETTINGS_SEC_SEARCH => "Aliases, inline filters, saved searches, search analytics, Marlin token protection and admin index endpoints.".clone(),
         SETTINGS_SEC_STREAMING => "TMDB API key, metadata language, stream provider, embedded player and WebView behavior.".clone(),
-        SETTINGS_SEC_LIBRARY => "Organizer, FFmpeg fallback, bundled mpv theater, subtitle sidecars, OpenSubtitles and offline TinyASR transcription.".clone(),
+        SETTINGS_SEC_LIBRARY => "Organizer, FFmpeg fallback, audio loudness normalization, bundled mpv theater, subtitle sidecars, OpenSubtitles and offline TinyASR transcription.".clone(),
         SETTINGS_SEC_AI => "Subscription provider, model, daily AI picks, memory tools and AI automation status.".clone(),
         SETTINGS_SEC_DOWNLOADS => "Download folder, extra announce trackers, aria2 engine status and sequential/seeding preferences.".clone(),
         SETTINGS_SEC_SOURCES => "Built-in torrent indexers and custom RSS feeds checked by every search.".clone(),
@@ -3427,7 +3437,7 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
     let show_androidtv = f.is_empty() || local_contains_ci("android tv androidtv jellyfin tv television shield living room quick connect tv app connect device playback login credentials".clone(), f.clone())
     let show_search = f.is_empty() || local_contains_ci("search marlin aliases synonyms saved token filters analytics trending index bookmarks history".clone(), f.clone())
     let show_stream = f.is_empty() || local_contains_ci("streaming tmdb api key metadata language source webview player theater".clone(), f.clone())
-    let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles opensubtitles organize organizer rescan theater player mpv tinyasr asr offline transcription speech language model".clone(), f.clone())
+    let show_local = f.is_empty() || local_contains_ci("local library ffmpeg subtitles opensubtitles organize organizer rescan theater player mpv tinyasr asr offline transcription speech language model audio normalize normalization loudness volume dynaudnorm loudnorm limiter".clone(), f.clone())
     let show_ai = f.is_empty() || local_contains_ci("ai assistant subscription opencode hermes openai chatgpt model metadata organize suggestions daily automations".clone(), f.clone())
     let show_folder = f.is_empty() || local_contains_ci("download folder path directory browse save destination".clone(), f.clone())
     let show_trackers = f.is_empty() || local_contains_ci("trackers announce magnet udp".clone(), f.clone())

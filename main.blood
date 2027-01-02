@@ -1148,6 +1148,14 @@ fn stream_hover_reset(mut s: AppState) {
     s.stream_hover_key = "".clone()
     s.stream_hover_popup_key = "".clone()
     s.stream_hover_since = 0u64
+    s.stream_hover_x = 0.0
+    s.stream_hover_y = 0.0
+    s.stream_hover_w = 0.0
+    s.stream_hover_h = 0.0
+    s.stream_hover_is_ai = false
+    s.stream_hover_media = StreamMedia {}
+    s.stream_hover_sug = AiSuggestion {}
+    s.stream_hover_media_opt = Option.None
 }
 
 fn maybe_resolve_kinopoisk(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
@@ -1498,20 +1506,47 @@ fn local_apply_subtitle_file(mut s: AppState, src_path: str) needs { std.sys.Env
     }
 }
 
-fn local_play_native(mut s: AppState, it: LocalItem) -> bool needs { Mpv, AppSys, ServeSys } {
-    let start_ms = it.progress_ticks / 10000u64
+fn local_window_title(label: str, season: u64, episode: u64, trailer: bool) -> str {
+    let raw = if trailer {
+        if label.is_empty() { "Torlink Trailer".clone() } else { "Torlink Trailer - ${label}".clone() }
+    } else if label.is_empty() {
+        "Torlink Player".clone()
+    } else if season > 0u64 {
+        "Torlink Player - ${label} S${season}E${episode}".clone()
+    } else {
+        "Torlink Player - ${label}".clone()
+    }
+    truncate(clean_text(raw), 110u64)
+}
+
+fn apply_mpv_title(label: str, season: u64, episode: u64, trailer: bool) needs { Mpv } {
+    let tb = std.bytes.of_str(local_window_title(label, season, episode, trailer))
+    Mpv.set_title(tb.view_of())
+}
+
+fn apply_wv_title(label: str, season: u64, episode: u64, trailer: bool) needs { WebPlayer } {
+    let tb = std.bytes.of_str(local_window_title(label, season, episode, trailer))
+    WebPlayer.set_title(tb.view_of())
+}
+
+priv fn local_play_native(mut s: AppState, it: LocalItem, standalone: bool, start_ms: u64, log_start: bool) -> bool needs { Mpv, AppSys, ServeSys } {
     let audio_langs = local_probe_audio_langs(it.path.clone())
     let pref_lang = if audio_langs.is_empty() { "".clone() } else { audio_langs.split(",")[0u64].clone() }
     let ordered_subs = local_subs_ordered(it.clone(), pref_lang.clone())
     let pb = std.bytes.of_str(it.path.clone())
     let ab = std.bytes.of_str(pref_lang)
     let subs_b = std.bytes.of_str(local_subs_args(ordered_subs.clone()))
+    let pl_title = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+    Mpv.set_standalone(if standalone { 1i32 } else { 0i32 })
+    apply_mpv_title(pl_title.clone(), it.season, it.episode, false)
     if Mpv.play(pb.view_of(), start_ms, ab.view_of(), subs_b.view_of()) != 1 { return false }
     let (folder, file) = local_split_path(it.path.clone())
     s.player_active = true
     s.player_embedded = true
     s.player_native = true
-    s.player_title = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+    s.player_standalone = standalone
+    s.player_trailer = false
+    s.player_title = pl_title
     s.player_season = it.season
     s.player_episode = it.episode
     s.player_episode_name = if it.kind == "episode" { it.name.clone() } else { "".clone() }
@@ -1525,7 +1560,7 @@ fn local_play_native(mut s: AppState, it: LocalItem) -> bool needs { Mpv, AppSys
     s.player_playing = false
     s.player_paused = false
     s.player_ended = false
-    s.player_time_ms = 0u64
+    s.player_time_ms = start_ms
     s.player_duration_ms = 0u64
     s.player_blocked = 0u32
     s.player_local_id = it.id.clone()
@@ -1536,28 +1571,31 @@ fn local_play_native(mut s: AppState, it: LocalItem) -> bool needs { Mpv, AppSys
         truncate(local_sub_display_label(ordered_subs[0u64].clone()), 48u64)
     } else { "".clone() }
     s.player_local_logged_ms = 0u64
-    let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
-    let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
+    if log_start {
+        let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
+        let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
+    }
     s.workspace = 1u64
     s.screen = CAT_STREAM
     s.stream_view = STREAM_VIEW_PLAYER
     s.stream_ctx_open = false
     s.local_ctx_open = false
+    s.play_menu_open = false
     s.stream_play_error = "".clone()
     reset_stream_images(mut s)
     Mpv.clear_exit_fullscreen()
     Mpv.set_fullscreen(0i32)
-    Mpv.set_bounds(194i32, 111i32, 0i32, 90i32)
-    set_notice(mut s, "Playing from Local Library (native player): ${truncate(local_item_label(it), 40u64)}", 1u64)
+    if !standalone { Mpv.set_bounds(194i32, 111i32, 0i32, 90i32) }
+    let mode_lbl = if standalone { "standalone mpv window" } else { "native player" }
+    set_notice(mut s, "Playing from Local Library (${mode_lbl}): ${truncate(local_item_label(it), 40u64)}", 1u64)
     true
 }
 
-fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs { std.sys.Fs, WebPlayer, AppSys, ServeSys } {
+priv fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str, standalone: bool, start_ms: u64, log_start: bool) needs { std.sys.Fs, WebPlayer, AppSys, ServeSys } {
     if WebPlayer.available() == 0 {
         set_notice(mut s, "WebView2 Runtime not detected - install WebView2 to use the built-in theater player.", 3u64)
         return
     }
-    let start_ms = it.progress_ticks / 10000u64
     let audio_langs = local_probe_audio_langs(it.path.clone())
     let pref_lang = if audio_langs.is_empty() { "".clone() } else { audio_langs.split(",")[0u64].clone() }
     let ordered_subs = local_subs_ordered(it.clone(), pref_lang.clone())
@@ -1565,10 +1603,13 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
     let hb = std.bytes.of_str(html)
     let fb = std.bytes.of_str(folder.clone())
     if WebPlayer.open_html(hb.view_of(), fb.view_of()) == 1 {
+        let pl_title = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
         s.player_active = true
         s.player_embedded = true
         s.player_native = false
-        s.player_title = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+        s.player_standalone = standalone
+        s.player_trailer = false
+        s.player_title = pl_title
         s.player_season = it.season
         s.player_episode = it.episode
         s.player_episode_name = if it.kind == "episode" { it.name.clone() } else { "".clone() }
@@ -1582,7 +1623,7 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
         s.player_playing = false
         s.player_paused = false
         s.player_ended = false
-        s.player_time_ms = 0u64
+        s.player_time_ms = start_ms
         s.player_duration_ms = 0u64
         s.player_blocked = 0u32
         s.player_local_id = it.id.clone()
@@ -1593,24 +1634,35 @@ fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str) needs
             truncate(local_sub_display_label(ordered_subs[0u64].clone()), 48u64)
         } else { "".clone() }
         s.player_local_logged_ms = 0u64
-        let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
-        let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
+        if log_start {
+            let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
+            let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
+        }
         s.workspace = 1u64
         s.screen = CAT_STREAM
         s.stream_view = STREAM_VIEW_PLAYER
         s.stream_ctx_open = false
+        s.local_ctx_open = false
+        s.play_menu_open = false
         s.stream_play_error = "".clone()
         reset_stream_images(mut s)
         WebPlayer.clear_exit_fullscreen()
         WebPlayer.set_fullscreen(0i32)
-        WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
-        set_notice(mut s, "Playing from Local Library: ${truncate(local_item_label(it), 46u64)}", 1u64)
+        WebPlayer.set_standalone(if standalone { 1i32 } else { 0i32 })
+        apply_wv_title(s.player_title.clone(), s.player_season, s.player_episode, false)
+        if standalone {
+            WebPlayer.focus_window()
+        } else {
+            WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+        }
+        let mode_lbl = if standalone { "standalone window" } else { "Torlink theater" }
+        set_notice(mut s, "Playing from Local Library (${mode_lbl}): ${truncate(local_item_label(it), 46u64)}", 1u64)
     } else {
         set_notice(mut s, "Could not start the built-in local theater player.", 3u64)
     }
 }
 
-fn local_play_remote(mut s: AppState, it: LocalItem) -> bool needs { std.sys.Env, std.sys.Fs, Mpv, ServeSys, SecretSys, WebPlayer, std.sys.Clock } {
+priv fn local_play_remote(mut s: AppState, it: LocalItem, standalone: bool, start_ms: u64, log_start: bool) -> bool needs { std.sys.Env, std.sys.Fs, Mpv, ServeSys, SecretSys, WebPlayer, std.sys.Clock } {
     if Mpv.available() != 1 {
         set_notice(mut s, "The native mpv player is required to stream from another machine.", 3u64)
         return false
@@ -1620,7 +1672,6 @@ fn local_play_remote(mut s: AppState, it: LocalItem) -> bool needs { std.sys.Env
         set_notice(mut s, "Machine ${it.peer_name} is not paired or has no stream URL.", 3u64)
         return false
     }
-    let start_ms = it.progress_ticks / 10000u64
     let subs = it.subs.clone()
     let sub_lines = ""
     for sub in subs.clone() {
@@ -1634,6 +1685,9 @@ fn local_play_remote(mut s: AppState, it: LocalItem) -> bool needs { std.sys.Env
     let pb = std.bytes.of_str(url.clone())
     let ab = std.bytes.of_str("".clone())
     let sb = std.bytes.of_str(sub_lines.clone())
+    let pl_title = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+    Mpv.set_standalone(if standalone { 1i32 } else { 0i32 })
+    apply_mpv_title(pl_title.clone(), it.season, it.episode, false)
     if Mpv.play(pb.view_of(), start_ms, ab.view_of(), sb.view_of()) != 1 {
         set_notice(mut s, "Could not start remote stream from ${it.peer_name}.", 3u64)
         return false
@@ -1642,7 +1696,9 @@ fn local_play_remote(mut s: AppState, it: LocalItem) -> bool needs { std.sys.Env
     s.player_active = true
     s.player_embedded = true
     s.player_native = true
-    s.player_title = if it.kind == "episode" { it.series_name.clone() } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
+    s.player_standalone = standalone
+    s.player_trailer = false
+    s.player_title = pl_title
     s.player_season = it.season
     s.player_episode = it.episode
     s.player_episode_name = if it.kind == "episode" { it.name.clone() } else { "".clone() }
@@ -1656,7 +1712,7 @@ fn local_play_remote(mut s: AppState, it: LocalItem) -> bool needs { std.sys.Env
     s.player_playing = false
     s.player_paused = false
     s.player_ended = false
-    s.player_time_ms = 0u64
+    s.player_time_ms = start_ms
     s.player_duration_ms = 0u64
     s.player_blocked = 0u32
     s.player_local_id = it.id.clone()
@@ -1667,25 +1723,37 @@ fn local_play_remote(mut s: AppState, it: LocalItem) -> bool needs { std.sys.Env
         truncate(local_sub_display_label(subs[0u64].clone()), 48u64)
     } else { "".clone() }
     s.player_local_logged_ms = 0u64
-    let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
-    let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
+    if log_start {
+        let play_user = if s.serve_cfg.username.trim().is_empty() { "local".clone() } else { s.serve_cfg.username.clone() }
+        let _ = stats_local_play_event(it.clone(), "start".clone(), 0u64, it.progress_ticks, 0u64, play_user, s.now_secs)
+    }
     s.workspace = 1u64
     s.screen = CAT_STREAM
     s.stream_view = STREAM_VIEW_PLAYER
     s.stream_ctx_open = false
     s.local_ctx_open = false
+    s.play_menu_open = false
     s.stream_play_error = "".clone()
     reset_stream_images(mut s)
     Mpv.clear_exit_fullscreen()
     Mpv.set_fullscreen(0i32)
-    Mpv.set_bounds(194i32, 111i32, 0i32, 90i32)
-    set_notice(mut s, "Playing from ${source_lbl}: ${truncate(local_item_label(it), 38u64)}", 1u64)
+    if !standalone { Mpv.set_bounds(194i32, 111i32, 0i32, 90i32) }
+    let mode_lbl = if standalone { "standalone mpv window" } else { "native player" }
+    set_notice(mut s, "Playing from ${source_lbl} (${mode_lbl}): ${truncate(local_item_label(it), 38u64)}", 1u64)
     true
 }
 
 fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys, std.sys.Clock } {
+    local_play_item_mode(mut s, it, false)
+}
+
+fn local_play_item_standalone(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys, std.sys.Clock } {
+    local_play_item_mode(mut s, it, true)
+}
+
+fn local_play_item_mode(mut s: AppState, it: LocalItem, standalone: bool) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys, std.sys.Clock } {
     if it.remote {
-        let _ = local_play_remote(mut s, it);
+        let _ = local_play_remote(mut s, it.clone(), standalone, it.progress_ticks / 10000u64, true);
         return
     }
     // Pick up subtitle sidecars added after organizing (next to the app-library
@@ -1695,13 +1763,14 @@ fn local_play_item(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.
         .Some(v) => v,
         .None => it,
     }
-    local_play_item_now(mut s, fresh)
+    local_play_item_now(mut s, fresh, standalone)
 }
 
-fn local_play_item_now(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys } {
+fn local_play_item_now(mut s: AppState, it: LocalItem, standalone: bool) needs { std.sys.Env, std.sys.Fs, WebPlayer, Mpv, ServeSys, AppSys, SecretSys } {
+    let start_ms = it.progress_ticks / 10000u64
     if Mpv.available() == 1 {
         stop_stream_player(mut s)
-        if local_play_native(mut s, it.clone()) { return }
+        if local_play_native(mut s, it.clone(), standalone, start_ms, true) { return }
     }
     if !s.local_pending_id.is_empty() {
         set_notice(mut s, "FFmpeg is still preparing another video - wait for it to finish.", 2u64)
@@ -1711,13 +1780,13 @@ fn local_play_item_now(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.
     let needs_tx = local_media_needs_transcode(it.path.clone())
     if local_ext_playable(it.container.clone()) && !needs_tx {
         let (folder, file) = local_split_path(it.path.clone())
-        local_play_file(mut s, it, folder, file)
+        local_play_file(mut s, it, folder, file, standalone, start_ms, true)
         return
     }
     let out = local_remux_path(it.id.clone())
     if std.sys.Fs.exists(out.clone()) ?? false {
         let (folder, file) = local_split_path(out)
-        local_play_file(mut s, it, folder, file)
+        local_play_file(mut s, it, folder, file, standalone, start_ms, true)
         return
     }
     let legacy = "${local_app_data()}\\torlink\\cache\\remux\\${it.id}.mp4".clone()
@@ -1745,6 +1814,7 @@ fn local_play_item_now(mut s: AppState, it: LocalItem) needs { std.sys.Env, std.
     }
     s.local_pending_id = it.id.clone()
     s.local_pending_out = out
+    s.local_pending_standalone = standalone
     s.local_pending_started = s.ticks
     s.local_pending_pct = 0u64
     s.local_pending_speed = 0u64
@@ -1875,13 +1945,16 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
         let out = s.local_pending_out.clone()
         if std.sys.Fs.exists(out.clone()) ?? false {
             let id = s.local_pending_id.clone()
+            let pending_standalone = s.local_pending_standalone
             s.local_pending_id = "".clone()
             s.local_pending_out = "".clone()
+            s.local_pending_standalone = false
             match local_item_by_id(s.local_items.clone(), id.clone()) {
                 .Some(it) => {
                     if !s.player_active {
                         let (folder, file) = local_split_path(out.clone())
-                        local_play_file(mut s, it, folder, file)
+                        let start_ms = it.progress_ticks / 10000u64
+                        local_play_file(mut s, it, folder, file, pending_standalone, start_ms, true)
                     }
                 }
                 .None => (),
@@ -1894,6 +1967,7 @@ fn local_tick(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { st
                 let log_path = "${out}.log".clone()
                 s.local_pending_id = "".clone()
                 s.local_pending_out = "".clone()
+                s.local_pending_standalone = false
                 let extra = if std.sys.Fs.exists(log_path.clone()) ?? false { " See ${truncate(log_path, 60u64)}" } else { "" }
                 set_notice(mut s, "FFmpeg preparation failed for this file.${extra}", 3u64)
             }
@@ -1954,6 +2028,8 @@ fn stop_stream_player(mut s: AppState) needs { WebPlayer, Mpv, std.sys.Env, std.
         s.player_active = false
         s.player_embedded = false
         s.player_native = false
+        s.player_standalone = false
+        s.player_trailer = false
         s.player_fullscreen = false
         s.player_loading = false
         s.player_failed = false
@@ -1970,6 +2046,152 @@ fn stop_stream_player(mut s: AppState) needs { WebPlayer, Mpv, std.sys.Env, std.
     s.player_local_file = "".clone()
     s.player_sub_count = 0u64
     s.player_subtitle_name = "".clone()
+}
+
+fn start_stream_watch(mut s: AppState, season: u64, episode: u64, standalone: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, SecretSys, ui.desktop.Host, WebPlayer } {
+    let (url, err) = current_stream_url(s, season, episode)
+    if !err.is_empty() {
+        s.stream_play_error = err.clone()
+        set_notice(mut s, err, 3u64)
+        return
+    }
+    let media = s.stream_selected.clone()
+    let src_label = stream_source_label(s.stream_data.source.clone())
+    let title = media_title(media.clone())
+    let tv = media.media_type == "tv"
+    let se = if tv { if season == 0u64 { s.stream_season } else { season } } else { 0u64 }
+    let ep = if tv { episode } else { 0u64 }
+    let ep_name = if tv {
+        let nm = ""
+        for e in s.stream_episodes {
+            if e.episode_number == ep { nm = e.name.clone(); break }
+        }
+        nm
+    } else { "".clone() }
+    let hist_key = stream_history_add(mut s.stream_data, media.clone(), se, ep, ep_name.clone(), now_secs_now())
+    let _ = save_stream_data(s.stream_data.clone())
+    let label = if tv { "${title} S${se}E${ep}" } else { title.clone() }
+    let url_bytes = std.bytes.of_str(url.clone())
+    let opened = WebPlayer.available() != 0 && WebPlayer.open(url_bytes.view_of()) == 1
+    if opened {
+        s.player_active = true
+        s.player_embedded = true
+        s.player_native = false
+        s.player_standalone = standalone
+        s.player_trailer = false
+        s.player_url = url.clone()
+        s.player_source = src_label.clone()
+        s.player_title = title.clone()
+        s.player_season = se
+        s.player_episode = ep
+        s.player_episode_name = ep_name.clone()
+        s.player_history_key = hist_key.clone()
+        s.player_fullscreen = false
+        s.player_loading = true
+        s.player_failed = false
+        s.player_found = false
+        s.player_playing = false
+        s.player_paused = false
+        s.player_ended = false
+        s.player_time_ms = 0u64
+        s.player_duration_ms = 0u64
+        s.player_blocked = 0u32
+        s.player_local_id = "".clone()
+        s.player_local_folder = "".clone()
+        s.player_local_file = "".clone()
+        s.stream_play_error = "".clone()
+        s.stream_view = STREAM_VIEW_PLAYER
+        s.stream_ctx_open = false
+        s.play_menu_open = false
+        stream_hover_reset(mut s)
+        reset_stream_images(mut s)
+        WebPlayer.clear_exit_fullscreen()
+        WebPlayer.set_fullscreen(0i32)
+        WebPlayer.set_standalone(if standalone { 1i32 } else { 0i32 })
+        apply_wv_title(title.clone(), se, ep, false)
+        if standalone {
+            WebPlayer.focus_window()
+        } else {
+            WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+        }
+        return
+    }
+    // Fallback: WebView2 runtime unavailable or controller failed to start.
+    match open_url_safe(url.clone()) {
+        .Ok(_) => {
+            s.stream_play_error = "".clone()
+            let fb = if WebPlayer.available() != 0 { "embedded player failed; opened in your browser" } else { "WebView2 runtime unavailable; opened in your browser" }
+            set_notice(mut s, "${src_label}: ${fb} - ${truncate(label, 44u64)}", 2u64)
+        }
+        .Err(e) => {
+            s.stream_play_error = "Could not open your browser.".clone()
+            set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64)
+        }
+    }
+}
+
+fn start_trailer(mut s: AppState, standalone: bool) needs { WebPlayer, ui.desktop.Host } {
+    let key = s.stream_details.trailer_key.clone()
+    if key.is_empty() {
+        set_notice(mut s, "No trailer available for this title.", 0u64)
+        return
+    }
+    let watch_url = "https://www.youtube.com/watch?v=${key}"
+    let title = media_title(s.stream_selected.clone())
+    if title.is_empty() || title == "Untitled" { title = s.stream_details.title.clone() }
+    if WebPlayer.available() != 0 {
+        let ub = std.bytes.of_str(watch_url.clone())
+        if WebPlayer.open(ub.view_of()) == 1 {
+            s.player_active = true
+            s.player_embedded = true
+            s.player_native = false
+            s.player_standalone = standalone
+            s.player_trailer = true
+            s.player_url = watch_url.clone()
+            s.player_source = "YouTube trailer".clone()
+            s.player_title = title.clone()
+            s.player_season = 0u64
+            s.player_episode = 0u64
+            s.player_episode_name = "".clone()
+            s.player_history_key = "".clone()
+            s.player_fullscreen = false
+            s.player_loading = true
+            s.player_failed = false
+            s.player_found = false
+            s.player_playing = false
+            s.player_paused = false
+            s.player_ended = false
+            s.player_time_ms = 0u64
+            s.player_duration_ms = 0u64
+            s.player_blocked = 0u32
+            s.player_local_id = "".clone()
+            s.player_local_folder = "".clone()
+            s.player_local_file = "".clone()
+            s.stream_play_error = "".clone()
+            s.stream_view = STREAM_VIEW_PLAYER
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            s.play_menu_open = false
+            stream_hover_reset(mut s)
+            reset_stream_images(mut s)
+            WebPlayer.clear_exit_fullscreen()
+            WebPlayer.set_fullscreen(0i32)
+            WebPlayer.set_standalone(if standalone { 1i32 } else { 0i32 })
+            apply_wv_title(title.clone(), 0u64, 0u64, true)
+            if standalone {
+                WebPlayer.focus_window()
+            } else {
+                WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+            }
+            let where_txt = if standalone { "standalone window" } else { "Torlink player" }
+            set_notice(mut s, "Playing trailer in ${where_txt}: ${truncate(title, 44u64)}", 0u64)
+            return
+        }
+    }
+    match open_url_safe(watch_url.clone()) {
+        .Ok(_) => set_notice(mut s, "Trailer opened in your browser.", 0u64),
+        .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
+    }
 }
 
 fn stream_build_for(s: AppState, media: StreamMedia, season: u64, episode: u64, imdb_id: str, kp_id: str) -> (str, str) {
@@ -2548,9 +2770,11 @@ fn handle_msg(
                 }
             }
             if s.stream_view == STREAM_VIEW_PLAYER && s.player_active && s.player_embedded {
+                let closed_wnd = false
                 if s.player_native {
-                    Mpv.set_bounds(194i32, 111i32, 0i32, 90i32)
+                    if !s.player_standalone { Mpv.set_bounds(194i32, 111i32, 0i32, 90i32) }
                     let fl = Mpv.flags()
+                    if (fl & 512u32) != 0u32 { closed_wnd = true }
                     s.player_loading = (fl & 2u32) != 0u32
                     s.player_failed = (fl & 4u32) != 0u32
                     s.player_found = (fl & 8u32) != 0u32
@@ -2565,9 +2789,10 @@ fn handle_msg(
                     s.player_time_ms = Mpv.time_ms()
                     s.player_duration_ms = Mpv.duration_ms()
                 } else {
-                    WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+                    if !s.player_standalone { WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32) }
                     WebPlayer.ensure_audio()
                     let fl = WebPlayer.flags()
+                    if (fl & 512u32) != 0u32 { closed_wnd = true }
                     s.player_loading = (fl & 2u32) != 0u32
                     s.player_failed = (fl & 4u32) != 0u32
                     s.player_found = (fl & 8u32) != 0u32
@@ -2584,11 +2809,19 @@ fn handle_msg(
                     let blk = WebPlayer.blocked()
                     if blk > s.player_blocked { s.player_blocked = blk }
                 }
-                if !s.player_local_id.is_empty() {
+                if closed_wnd {
+                    let was_local = !s.player_local_id.is_empty()
+                    stop_stream_player(mut s)
+                    s.stream_view = if was_local { STREAM_VIEW_LOCAL } else { STREAM_VIEW_DETAILS }
+                    if was_local { s.local_scan_dirty = true }
+                    reset_stream_images(mut s)
+                    return
+                }
+                if !s.player_trailer && !s.player_local_id.is_empty() {
                     if s.ticks % 20u64 == 0u64 || s.player_ended {
                         local_save_player_progress(mut s)
                     }
-                } else if s.player_duration_ms > 0u64 {
+                } else if !s.player_trailer && s.player_duration_ms > 0u64 {
                     let newly_watched = stream_history_update_progress(mut s.stream_data, s.player_history_key.clone(), s.player_time_ms, s.player_duration_ms)
                     if newly_watched {
                         set_notice(mut s, "Finished: ${truncate(s.player_title.clone(), 44u64)} - added to watched", 1u64)
@@ -3083,6 +3316,7 @@ fn handle_msg(
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
+            s.play_menu_open = false
             s.stream_source_menu_open = false
             stream_hover_reset(mut s)
             s.workspace = 1u64
@@ -3157,6 +3391,7 @@ fn handle_msg(
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
+            s.play_menu_open = false
             s.stream_source_menu_open = false
             stream_hover_reset(mut s)
             if s.stream_view == STREAM_VIEW_PERSON {
@@ -3228,70 +3463,12 @@ fn handle_msg(
             maybe_resolve_kinopoisk(mut s, stream_sink)
         }
         Msg.StreamWatch { season, episode } => {
-            let (url, err) = current_stream_url(s, season, episode)
-            if !err.is_empty() {
-                s.stream_play_error = err.clone()
-                set_notice(mut s, err, 3u64)
-                return
-            }
-            let media = s.stream_selected.clone()
-            let src_label = stream_source_label(s.stream_data.source.clone())
-            let title = media_title(media.clone())
-            let tv = media.media_type == "tv"
-            let se = if tv { if season == 0u64 { s.stream_season } else { season } } else { 0u64 }
-            let ep = if tv { episode } else { 0u64 }
-            let ep_name = if tv {
-                let nm = ""
-                for e in s.stream_episodes {
-                    if e.episode_number == ep { nm = e.name.clone(); break }
-                }
-                nm
-            } else { "".clone() }
-            let hist_key = stream_history_add(mut s.stream_data, media.clone(), se, ep, ep_name.clone(), now_secs_now())
-            let _ = save_stream_data(s.stream_data.clone())
-            let label = if tv { "${title} S${se}E${ep}" } else { title.clone() }
-            let url_bytes = std.bytes.of_str(url.clone())
-            let embedded = WebPlayer.available() != 0 && WebPlayer.open(url_bytes.view_of()) == 1
-            if embedded {
-                s.player_active = true
-                s.player_embedded = true
-                s.player_url = url.clone()
-                s.player_source = src_label.clone()
-                s.player_title = title.clone()
-                s.player_season = se
-                s.player_episode = ep
-                s.player_episode_name = ep_name.clone()
-                s.player_history_key = hist_key.clone()
-                s.player_fullscreen = false
-                s.player_loading = true
-                s.player_failed = false
-                s.player_found = false
-                s.player_playing = false
-                s.player_paused = false
-                s.player_ended = false
-                s.player_time_ms = 0u64
-                s.player_duration_ms = 0u64
-                s.player_blocked = 0u32
-                s.stream_play_error = "".clone()
-                s.stream_view = STREAM_VIEW_PLAYER
-                reset_stream_images(mut s)
-                WebPlayer.clear_exit_fullscreen()
-                WebPlayer.set_fullscreen(0i32)
-                WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
-                return
-            }
-            // Fallback: WebView2 runtime unavailable or controller failed to start.
-            match open_url_safe(url.clone()) {
-                .Ok(_) => {
-                    s.stream_play_error = "".clone()
-                    let fb = if WebPlayer.available() != 0 { "embedded player failed; opened in your browser" } else { "WebView2 runtime unavailable; opened in your browser" }
-                    set_notice(mut s, "${src_label}: ${fb} - ${truncate(label, 44u64)}", 2u64)
-                }
-                .Err(e) => {
-                    s.stream_play_error = "Could not open your browser.".clone()
-                    set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64)
-                }
-            }
+            s.play_menu_open = false
+            start_stream_watch(mut s, season, episode, false)
+        }
+        Msg.StreamWatchMode { season, episode, standalone } => {
+            s.play_menu_open = false
+            start_stream_watch(mut s, season, episode, standalone)
         }
         Msg.StreamCopyLink { season, episode } => {
             let (url, err) = current_stream_url(s, season, episode)
@@ -3304,16 +3481,25 @@ fn handle_msg(
             }
         }
         Msg.StreamOpenTrailer => {
-            let key = s.stream_details.trailer_key.clone()
-            if key.is_empty() {
-                set_notice(mut s, "No trailer available for this title.", 0u64)
-            } else {
-                let url = "https://www.youtube.com/watch?v=${key}"
-                match open_url_safe(url.clone()) {
-                    .Ok(_) => set_notice(mut s, "Trailer opened in your browser.", 0u64),
-                    .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
-                }
-            }
+            s.play_menu_open = false
+            start_trailer(mut s, false)
+        }
+        Msg.StreamOpenTrailerMode(standalone) => {
+            s.play_menu_open = false
+            start_trailer(mut s, standalone)
+        }
+        Msg.StreamPlayMenu { kind, season, episode, x, y } => {
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            s.play_menu_open = true
+            s.play_menu_kind = kind
+            s.play_menu_season = season
+            s.play_menu_episode = episode
+            s.play_menu_x = x
+            s.play_menu_y = y
+        }
+        Msg.StreamPlayMenuClose => {
+            s.play_menu_open = false
         }
         Msg.StreamToggleWatchlist => {
             if s.stream_selected.id == 0u64 { return }
@@ -3512,6 +3698,7 @@ fn handle_msg(
             }
         }
         Msg.StreamPlayerClose => {
+            s.play_menu_open = false
             let was_local = !s.player_local_id.is_empty()
             if s.player_duration_ms > 0u64 && !s.player_history_key.is_empty() {
                 let _ = stream_history_update_progress(mut s.stream_data, s.player_history_key.clone(), s.player_time_ms, s.player_duration_ms)
@@ -3557,7 +3744,14 @@ fn handle_msg(
                     set_notice(mut s, "Restarting native player...", 2u64)
                 } else {
                     WebPlayer.command(std.bytes.of_str("reload".clone()).view_of())
-                    set_notice(mut s, "Reloading embedded player...", 2u64)
+                    let rl = if s.player_trailer {
+                        if s.player_standalone { "Reloading standalone trailer..." } else { "Reloading trailer..." }
+                    } else if s.player_standalone {
+                        "Reloading standalone player..."
+                    } else {
+                        "Reloading embedded player..."
+                    }
+                    set_notice(mut s, rl, 2u64)
                 }
             }
         }
@@ -3579,10 +3773,57 @@ fn handle_msg(
         }
         Msg.StreamPlayerOpenBrowser => {
             if !s.player_url.is_empty() {
+                let what = if s.player_trailer { "Opened the trailer in your browser." } else { "Opened the stream in your browser." }
                 match open_url_safe(s.player_url.clone()) {
-                    .Ok(_) => set_notice(mut s, "Opened the stream in your browser.", 0u64),
+                    .Ok(_) => set_notice(mut s, what, 0u64),
                     .Err(e) => set_notice(mut s, "Could not open browser: ${truncate(e, 50u64)}", 3u64),
                 }
+            }
+        }
+        Msg.StreamPlayerSetStandalone(on) => {
+            if !s.player_active { return }
+            if s.player_standalone == on {
+                if on {
+                    if s.player_native { Mpv.focus_window() } else { WebPlayer.focus_window() }
+                }
+                return
+            }
+            if s.player_native {
+                let cur_ms = s.player_time_ms
+                let item_opt = local_player_item(s.clone())
+                if item_opt is .Some(it) {
+                    stop_stream_player(mut s)
+                    if it.remote {
+                        let _ = local_play_remote(mut s, it, on, cur_ms, false)
+                    } else if Mpv.available() == 1 {
+                        let _ = local_play_native(mut s, it, on, cur_ms, false)
+                    } else {
+                        let (folder, file) = local_split_path(it.path.clone())
+                        local_play_file(mut s, it, folder, file, on, cur_ms, false)
+                    }
+                } else {
+                    set_notice(mut s, "Could not locate the playing Local Library item to switch windows.", 3u64)
+                }
+            } else {
+                if s.player_fullscreen {
+                    s.player_fullscreen = false
+                    WebPlayer.set_fullscreen(0i32)
+                    WebPlayer.command(std.bytes.of_str("hide_exit".clone()).view_of())
+                }
+                s.player_standalone = on
+                WebPlayer.set_standalone(if on { 1i32 } else { 0i32 })
+                if on {
+                    WebPlayer.focus_window()
+                    set_notice(mut s, "Player opened in a standalone window.", 0u64)
+                } else {
+                    WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+                    set_notice(mut s, "Player moved back into Torlink.", 0u64)
+                }
+            }
+        }
+        Msg.StreamPlayerFocus => {
+            if s.player_active && s.player_standalone {
+                if s.player_native { Mpv.focus_window() } else { WebPlayer.focus_window() }
             }
         }
         Msg.StreamHeroPrev => {
@@ -3608,21 +3849,29 @@ fn handle_msg(
         }
         Msg.StreamCardMenu { media, x, y } => {
             s.ai_sug_ctx_open = false
+            s.play_menu_open = false
             s.stream_ctx_open = true
             s.stream_ctx_media = media
             s.stream_ctx_x = x
             s.stream_ctx_y = y
         }
-        Msg.StreamCardHover(key) => {
-            if key.is_empty() {
-                s.stream_hover_key = "".clone()
-                s.stream_hover_popup_key = "".clone()
-                s.stream_hover_since = 0u64
-            } else if s.stream_hover_key != key {
+        Msg.StreamCardHover { key, x, y, w, h, is_ai, media, sug, media_opt } => {
+            if s.stream_hover_key != key {
                 s.stream_hover_key = key.clone()
                 s.stream_hover_popup_key = "".clone()
                 s.stream_hover_since = s.ticks
             }
+            s.stream_hover_x = x
+            s.stream_hover_y = y
+            s.stream_hover_w = w
+            s.stream_hover_h = h
+            s.stream_hover_is_ai = is_ai
+            s.stream_hover_media = media
+            s.stream_hover_sug = sug
+            s.stream_hover_media_opt = media_opt
+        }
+        Msg.StreamCardHoverClear => {
+            stream_hover_reset(mut s)
         }
         Msg.StreamContextClose => {
             s.stream_ctx_open = false
@@ -4645,7 +4894,13 @@ fn handle_msg(
             s.local_ctx_open = false
             local_play_item(mut s, it)
         }
+        Msg.LocalPlayStandalone(it) => {
+            s.palette_open = false
+            s.local_ctx_open = false
+            local_play_item_standalone(mut s, it)
+        }
         Msg.LocalCardMenu { item, x, y } => {
+            s.play_menu_open = false
             s.local_ctx_item = item
             s.local_ctx_x = x
             s.local_ctx_y = y

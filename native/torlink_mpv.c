@@ -28,11 +28,16 @@ extern void torlink_drop_push_hdrop(void *hdrop_ptr);
 #define MPV_FLAG_ENDED 64u
 #define MPV_FLAG_FULLSCREEN 128u
 #define MPV_FLAG_EXIT_FS 256u
+#define MPV_FLAG_CLOSED 512u
 
 static HWND g_main = NULL;
 static HWND g_host = NULL;
 static int g_class_registered = 0;
 static int g_open = 0;
+static int g_standalone = 0;
+static int g_closed = 0;
+static int g_focus_once = 0;
+static wchar_t g_window_title[512] = L"Torlink Player";
 static volatile LONG g_custom_fs = 0;
 static int g_margin_l = 194;
 static int g_margin_t = 111;
@@ -75,6 +80,7 @@ static HWND g_key_hook_hwnd = NULL;
 static void mpv_apply_bounds(void);
 static void mpv_send_line(const char *line);
 static void mpv_set_fullscreen_internal(int want, int echo);
+static BOOL CALLBACK mpv_focus_enum_cb(HWND hwnd, LPARAM lp);
 
 static BOOL CALLBACK mpv_enum_main_cb(HWND hwnd, LPARAM lp) {
     (void)lp;
@@ -280,6 +286,10 @@ static int mpv_ensure_host(void) {
 }
 
 static void mpv_apply_bounds(void) {
+    if (g_standalone) {
+        if (g_host != NULL && IsWindow(g_host) && IsWindowVisible(g_host)) ShowWindow(g_host, SW_HIDE);
+        return;
+    }
     if (g_host == NULL || !IsWindow(g_host) || g_main == NULL || !IsWindow(g_main)) return;
     if (!g_open) {
         if (IsWindowVisible(g_host)) ShowWindow(g_host, SW_HIDE);
@@ -550,6 +560,8 @@ static void mpv_reset_state(void) {
     InterlockedExchange64(&g_time_ms, 0);
     InterlockedExchange64(&g_dur_ms, 0);
     g_pending_sub_count = 0;
+    g_closed = 0;
+    g_focus_once = 0;
 }
 
 static void mpv_stop_process(void) {
@@ -662,7 +674,7 @@ __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_
     if (!mpv_ensure_host()) return 0;
 
     mpv_stop_process();
-    if (InterlockedExchange(&g_custom_fs, 0) != 0) torlink_set_os_fullscreen(0);
+    if (InterlockedExchange(&g_custom_fs, 0) != 0 && !g_standalone) torlink_set_os_fullscreen(0);
     g_open = 1;
     g_have_last_rect = 0;
     InterlockedExchange(&g_pipe_stop, 0);
@@ -684,8 +696,22 @@ __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_
                       L" --script-opts=osc-visibility=auto")) return 0;
 
     wchar_t opt[512];
-    swprintf(opt, 512, L" --wid=%llu", (unsigned long long)(uintptr_t)g_host);
-    if (!mpv_append_w(cmd, 12000, &clen, opt)) return 0;
+    if (g_standalone) {
+        if (!mpv_append_w(cmd, 12000, &clen, L" --autofit=1280x720 --title=")) return 0;
+        wchar_t safe_title[512];
+        size_t ti = 0;
+        for (; ti + 1 < 512 && g_window_title[ti] != L'\0'; ti++) {
+            wchar_t c = g_window_title[ti];
+            if (c == L'"' || c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
+            safe_title[ti] = c;
+        }
+        safe_title[ti] = L'\0';
+        if (ti == 0) wcscpy(safe_title, L"Torlink Player");
+        if (!mpv_append_quoted(cmd, 12000, &clen, safe_title)) return 0;
+    } else {
+        swprintf(opt, 512, L" --wid=%llu", (unsigned long long)(uintptr_t)g_host);
+        if (!mpv_append_w(cmd, 12000, &clen, opt)) return 0;
+    }
     swprintf(opt, 512, L" --input-ipc-server=%ls", g_pipe_name);
     if (!mpv_append_w(cmd, 12000, &clen, opt)) return 0;
     if (start_ms > 5000ULL) {
@@ -746,7 +772,11 @@ __declspec(dllexport) int32_t torlink_mpv_play(const uint8_t *path, size_t path_
         if (g_thread == NULL) free(arg);
     }
 
-    mpv_apply_bounds();
+    if (!g_standalone) {
+        mpv_apply_bounds();
+    } else if (g_host != NULL && IsWindow(g_host) && IsWindowVisible(g_host)) {
+        ShowWindow(g_host, SW_HIDE);
+    }
     return 1;
 }
 
@@ -778,9 +808,45 @@ __declspec(dllexport) int32_t torlink_mpv_add_sub(const uint8_t *path, size_t pa
     return queued;
 }
 
+__declspec(dllexport) void torlink_mpv_set_standalone(int32_t on) {
+    g_standalone = on ? 1 : 0;
+}
+
+__declspec(dllexport) void torlink_mpv_set_title(const uint8_t *title, size_t title_len) {
+    if (title != NULL && title_len > 0 && title_len < 500) {
+        if (mpv_utf8_to_wide((const char *)title, title_len, g_window_title, 512) <= 0) {
+            wcscpy(g_window_title, L"Torlink Player");
+        }
+    } else {
+        wcscpy(g_window_title, L"Torlink Player");
+    }
+}
+
+static BOOL CALLBACK mpv_focus_enum_cb(HWND hwnd, LPARAM lp) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != g_pid || pid == 0) return TRUE;
+    if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, 64) > 0 && wcscmp(cls, L"ConsoleWindowClass") == 0) return TRUE;
+    *(HWND *)lp = hwnd;
+    return FALSE;
+}
+
+__declspec(dllexport) void torlink_mpv_focus(void) {
+    if (!g_standalone || g_pid == 0) return;
+    HWND wnd = NULL;
+    EnumWindows(mpv_focus_enum_cb, (LPARAM)&wnd);
+    if (wnd != NULL) {
+        if (IsIconic(wnd)) ShowWindow(wnd, SW_RESTORE);
+        BringWindowToTop(wnd);
+        SetForegroundWindow(wnd);
+    }
+}
+
 __declspec(dllexport) void torlink_mpv_close(void) {
     g_open = 0;
-    if (InterlockedExchange(&g_custom_fs, 0) != 0) {
+    if (InterlockedExchange(&g_custom_fs, 0) != 0 && !g_standalone) {
         torlink_set_os_fullscreen(0);
     }
     mpv_stop_process();
@@ -788,6 +854,7 @@ __declspec(dllexport) void torlink_mpv_close(void) {
     if (g_host != NULL && IsWindow(g_host)) {
         ShowWindow(g_host, SW_HIDE);
     }
+    g_standalone = 0;
 }
 
 __declspec(dllexport) void torlink_mpv_command(const char *cmd, size_t len) {
@@ -825,6 +892,7 @@ static int mpv_foreground_is_ours(void) {
     if (g_host != NULL && (fg == g_host || IsChild(g_host, fg))) return 1;
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
+    if (g_pid != 0 && pid == g_pid) return 1;
     return pid == GetCurrentProcessId();
 }
 
@@ -843,7 +911,7 @@ __declspec(dllexport) uint32_t torlink_mpv_flags(void) {
         && mpv_foreground_is_ours()) {
         InterlockedExchange(&g_pending_fs, 0);
     }
-    if (g_open && g_host != NULL && IsWindow(g_host) && g_pipe_w != INVALID_HANDLE_VALUE) {
+    if (g_open && !g_standalone && g_host != NULL && IsWindow(g_host) && g_pipe_w != INVALID_HANDLE_VALUE) {
         POINT pt;
         RECT hr;
         if (GetCursorPos(&pt) && GetWindowRect(g_host, &hr)) {
@@ -876,13 +944,26 @@ __declspec(dllexport) uint32_t torlink_mpv_flags(void) {
     int alive = 0;
     if (g_proc != NULL) {
         alive = WaitForSingleObject(g_proc, 0) == WAIT_TIMEOUT;
-        if (!alive && InterlockedCompareExchange(&g_found, 0, 0) != 0 &&
+        if (!alive && g_open && g_standalone) {
+            g_closed = 1;
+        } else if (!alive && InterlockedCompareExchange(&g_found, 0, 0) != 0 &&
             InterlockedCompareExchange(&g_ended, 0, 0) == 0 &&
             InterlockedCompareExchange(&g_failed, 0, 0) == 0) {
             InterlockedExchange(&g_failed, 1);
             InterlockedExchange(&g_loading, 0);
         }
     }
+    if (g_open && g_standalone && !g_focus_once && g_pid != 0) {
+        HWND wnd = NULL;
+        EnumWindows(mpv_focus_enum_cb, (LPARAM)&wnd);
+        if (wnd != NULL) {
+            ShowWindow(wnd, SW_SHOW);
+            BringWindowToTop(wnd);
+            SetForegroundWindow(wnd);
+            g_focus_once = 1;
+        }
+    }
+    if (g_closed) f |= MPV_FLAG_CLOSED;
     if (g_open && alive) f |= MPV_FLAG_READY;
     if (InterlockedCompareExchange(&g_loading, 0, 0) != 0) f |= MPV_FLAG_LOADING;
     if (InterlockedCompareExchange(&g_failed, 0, 0) != 0) f |= MPV_FLAG_FAILED;
@@ -939,13 +1020,15 @@ static void mpv_set_fullscreen_internal(int want, int echo) {
     }
     if (want) {
         InterlockedExchange(&g_custom_fs, 1);
-        mpv_find_main_hwnd();
-        torlink_set_os_fullscreen(1);
+        if (!g_standalone) {
+            mpv_find_main_hwnd();
+            torlink_set_os_fullscreen(1);
+        }
         mpv_send_line("{\"command\":[\"show-text\",\"Press Esc to exit fullscreen\",2500]}");
         if (echo) mpv_send_line("{\"command\":[\"set_property\",\"fullscreen\",true]}");
     } else {
         InterlockedExchange(&g_custom_fs, 0);
-        torlink_set_os_fullscreen(0);
+        if (!g_standalone) torlink_set_os_fullscreen(0);
         if (echo) mpv_send_line("{\"command\":[\"set_property\",\"fullscreen\",false]}");
     }
     g_have_last_rect = 0;

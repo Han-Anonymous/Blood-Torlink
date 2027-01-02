@@ -142,6 +142,89 @@ fn round_action_button(mut v: ui.View<Msg>, key: str, symbol: str, tone: ui.Colo
     v.describe_click_label(label)
 }
 
+/// Action button with Ctrl+click for a standalone player window and a
+/// right-click menu offering both embedded and standalone playback.
+fn dual_action_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, w: ui.Sizing, h: f32, kind: u64, menu_kind: u64, season: u64, episode: u64, click_hint: str) {
+    let fg = if kind == 0u64 { c_on_accent() } else if kind == 2u64 { c_bad() } else if kind == 4u64 { c_accent2() } else if kind == 3u64 { c_muted() } else { c_text() }
+    let st = if kind == 0u64 {
+        v.style(ui.Style {
+            bg: .Some(c_accent()),
+            hover_bg: .Some(c_accent2()),
+            pressed_bg: .Some(c_accent2()),
+            radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), animate: true,
+        })
+    } else if kind == 2u64 {
+        v.style(ui.Style {
+            bg: .Some(c_bad().scale_alpha(0.12)),
+            hover_bg: .Some(c_bad().scale_alpha(0.24)),
+            pressed_bg: .Some(c_bad().scale_alpha(0.3)),
+            border_w: 1.0, border: .Some(c_bad().scale_alpha(0.35)),
+            radius: 9.0, pad: ui.Insets.xy(10.0, 6.0), animate: true,
+        })
+    } else if kind == 4u64 {
+        v.style(ui.Style {
+            bg: .Some(c_accent().scale_alpha(0.18)),
+            hover_bg: .Some(c_accent().scale_alpha(0.28)),
+            pressed_bg: .Some(c_accent().scale_alpha(0.34)),
+            border_w: 1.0, border: .Some(c_accent().scale_alpha(0.45)),
+            radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), animate: true,
+        })
+    } else if kind == 3u64 {
+        v.style(ui.Style {
+            bg: .Some(c_card()),
+            hover_bg: .Some(c_card_hover()),
+            pressed_bg: .Some(c_selected()),
+            border_w: 1.0, border: .Some(c_border()), hover_border: .Some(c_border_hi()),
+            radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), animate: true,
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(c_card()),
+            hover_bg: .Some(c_card_hover()),
+            pressed_bg: .Some(c_selected()),
+            border_w: 1.0, border: .Some(c_border()), hover_border: .Some(c_border_hi()),
+            radius: 9.0, pad: ui.Insets.xy(12.0, 7.0), animate: true,
+        })
+    }
+    let fsize: f32 = if kind >= 3u64 { 11.5 } else { 13.0 }
+    let face = if kind == 0u64 || kind == 4u64 { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let lbl_st = ts(mut v, fsize, face, fg)
+    let ic_pt: f32 = if kind >= 3u64 { 11.5 } else { 13.0 }
+    v.row(key, ui.Box { w, h: .Fixed { pt: h }, align: .Center, justify: .Center, gap: 6.0, style: st }) { mut v =>
+        v.system_symbol("ic", symbol, 14.0, ic_pt, 1u8, ui.IconTint.Color { color: fg })
+        v.text("lbl", label, lbl_st)
+    }
+    v.on_input_masked(ui.InputMask.of(.Down), |move ev| -> ui.Reply<Msg> {
+        match ev.kind {
+            ui.InputKind.Down { button, .. } => {
+                if button == ui.Button.Right {
+                    ui.Reply.Send(Msg.StreamPlayMenu {
+                        kind: menu_kind,
+                        season,
+                        episode,
+                        x: ev.rect.x + ev.x,
+                        y: ev.rect.y + ev.y,
+                    })
+                } else if ev.mods.ctrl || ev.mods.cmd {
+                    if menu_kind == 2u64 {
+                        ui.Reply.Send(Msg.StreamOpenTrailerMode(true))
+                    } else {
+                        ui.Reply.Send(Msg.StreamWatchMode { season, episode, standalone: true })
+                    }
+                } else {
+                    if menu_kind == 2u64 {
+                        ui.Reply.Send(Msg.StreamOpenTrailer)
+                    } else {
+                        ui.Reply.Send(Msg.StreamWatch { season, episode })
+                    }
+                }
+            },
+            _ => ui.Reply.Pass,
+        }
+    })
+    v.describe_click_label(click_hint)
+}
+
 fn poster_badge(mut v: ui.View<Msg>, key: str, symbol: str, label: str, tone: ui.Color) {
     let bg = ui.Color.srgb(8u8, 7u8, 14u8, 0.74)
     let st = v.style(ui.Style {
@@ -238,7 +321,6 @@ fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, popup_left:
     let card_h = (width - 12.0) * 1.5 + 46.0
     let card_id = v.scope_id().child(key)
     let hovered = v.hover_within(card_id)
-    let hover_key = key.clone()
     let tone = media_accent(item.clone())
     let title = media_title(item.clone())
     let yr = media_year(item.clone())
@@ -300,9 +382,6 @@ fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, popup_left:
                 v.row("tone_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(tone), corners: .Circle }) }) { mut _v => }
             }
         }
-        if hovered && s.stream_hover_popup_key == key && !s.stream_ctx_open && !s.ai_sug_ctx_open {
-            stream_hover_preview(s, item.clone(), key, mut v)
-        }
     }
     v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave), |move ev| -> ui.Reply<Msg> {
         match ev.kind {
@@ -311,8 +390,18 @@ fn stream_card(s: AppState, item: StreamMedia, width: f32, key: str, popup_left:
                 x: ev.rect.x + ev.x,
                 y: ev.rect.y + ev.y,
             }),
-            ui.InputKind.Move => ui.Reply.Send(Msg.StreamCardHover(hover_key.clone())),
-            ui.InputKind.Leave => ui.Reply.Send(Msg.StreamCardHover("".clone())),
+            ui.InputKind.Move => ui.Reply.Send(Msg.StreamCardHover {
+                key: key.clone(),
+                x: ev.rect.x,
+                y: ev.rect.y,
+                w: ev.rect.w,
+                h: ev.rect.h,
+                is_ai: false,
+                media: item.clone(),
+                sug: AiSuggestion {},
+                media_opt: Option.None,
+            }),
+            ui.InputKind.Leave => ui.Reply.Send(Msg.StreamCardHoverClear),
             _ => ui.Reply.Pass,
         }
     })
@@ -778,7 +867,6 @@ fn ai_rich_card(s: AppState, sug: AiSuggestion, width: f32, key: str, popup_left
     let card_h = ph + 92.0
     let card_id = v.scope_id().child(key)
     let hovered = v.hover_within(card_id)
-    let hover_key = key.clone()
     let click_msg = if has_media {
         Msg.StreamOpenDetails(media.clone())
     } else {
@@ -856,9 +944,6 @@ fn ai_rich_card(s: AppState, sug: AiSuggestion, width: f32, key: str, popup_left
                 }
             }
         }
-        if hovered && s.stream_hover_popup_key == key && !s.stream_ctx_open && !s.ai_sug_ctx_open {
-            ai_hover_preview(s, sug.clone(), media_opt.clone(), key, mut v)
-        }
     }
     v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave), |move ev| -> ui.Reply<Msg> {
         match ev.kind {
@@ -877,8 +962,18 @@ fn ai_rich_card(s: AppState, sug: AiSuggestion, width: f32, key: str, popup_left
                     })
                 }
             },
-            ui.InputKind.Move => ui.Reply.Send(Msg.StreamCardHover(hover_key.clone())),
-            ui.InputKind.Leave => ui.Reply.Send(Msg.StreamCardHover("".clone())),
+            ui.InputKind.Move => ui.Reply.Send(Msg.StreamCardHover {
+                key: key.clone(),
+                x: ev.rect.x,
+                y: ev.rect.y,
+                w: ev.rect.w,
+                h: ev.rect.h,
+                is_ai: true,
+                media: StreamMedia {},
+                sug: sug.clone(),
+                media_opt: media_opt.clone(),
+            }),
+            ui.InputKind.Leave => ui.Reply.Send(Msg.StreamCardHoverClear),
             _ => ui.Reply.Pass,
         }
     })
@@ -1115,7 +1210,6 @@ fn local_card(s: AppState, it: LocalItem, width: f32, key: str, mut v: ui.View<M
     } else if !it.title.is_empty() { it.title.clone() } else { it.base_name.clone() }
     let meta = local_item_subtitle(it.clone())
     v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: card_h }, gap: 4.0, style: content_st }) { mut v =>
-        v.on_click(Msg.LocalPlay(it.clone()))
         v.stack("${key}_poster_wrap", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph } }) { mut v =>
             stream_poster_box(s, it.poster.clone(), pw, ph, 8.0, "${key}_img", mut v)
             v.col("${key}_pbadges", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(5.0) }) { mut v =>
@@ -1159,6 +1253,13 @@ fn local_card(s: AppState, it: LocalItem, width: f32, key: str, mut v: ui.View<M
     }
     v.on_input_masked(ui.InputMask.of(.Down), |move ev| -> ui.Reply<Msg> {
         match ev.kind {
+            ui.InputKind.Down { button: ui.Button.Left, .. } => {
+                if ev.mods.ctrl || ev.mods.cmd {
+                    ui.Reply.Send(Msg.LocalPlayStandalone(it.clone()))
+                } else {
+                    ui.Reply.Send(Msg.LocalPlay(it.clone()))
+                }
+            },
             ui.InputKind.Down { button: ui.Button.Right, .. } => ui.Reply.Send(Msg.LocalCardMenu {
                 item: it.clone(),
                 x: ev.rect.x + ev.x,
@@ -1167,6 +1268,7 @@ fn local_card(s: AppState, it: LocalItem, width: f32, key: str, mut v: ui.View<M
             _ => ui.Reply.Pass,
         }
     })
+    v.describe_click_label("Play in Torlink (Ctrl+click for standalone window, right-click for options)")
 }
 
 pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
@@ -1176,7 +1278,7 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
     let tone = if it.kind == "episode" { ui.Color.srgb(96u8, 165u8, 250u8, 1.0) } else { ui.Color.srgb(52u8, 211u8, 153u8, 1.0) }
     let vp = v.vp()
     let menu_w = 286.0
-    let est_h = 366.0
+    let est_h = 406.0
     let max_x = if vp.w - menu_w - 10.0 > 10.0 { vp.w - menu_w - 10.0 } else { 10.0 }
     let max_y = if vp.h - est_h - 10.0 > 10.0 { vp.h - est_h - 10.0 } else { 10.0 }
     let mx = s.local_ctx_x.clamp(10.0, max_x)
@@ -1219,7 +1321,9 @@ pub fn draw_local_overlay(s: AppState, mut v: ui.View<Msg>) {
                     let sep_st = v.style(ui.Style { bg: .Some(c_border()) })
                     v.rect("lctx_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
                     let play_lbl = if it.remote { "Stream from ${it.peer_name}" } else { "Play in Torlink theater" }
-                    ctx_item(mut v, "lctx_play", "play.circle", c_accent2(), play_lbl, if it.remote { "Remote stream".clone() } else { "".clone() }, .LocalPlay(it.clone()))
+                    ctx_item(mut v, "lctx_play", "play.circle", c_accent2(), play_lbl, if it.remote { "Remote stream".clone() } else { "Embedded".clone() }, .LocalPlay(it.clone()))
+                    let pop_lbl = if it.remote { "Stream in standalone window" } else { "Play in standalone window" }
+                    ctx_item(mut v, "lctx_play_window", "arrow.up.right.square", c_accent2(), pop_lbl, "New window".clone(), .LocalPlayStandalone(it.clone()))
                     if it.remote {
                         ctx_item(mut v, "lctx_dl_dev", "arrow.down.to.line", c_cyan(), "Download to this device", "Copy media + subtitles".clone(), .LocalDownloadToDevice(it.clone()))
                     }
@@ -1923,11 +2027,13 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                         }
                         v.row("sd_actions_a", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                             let watch_lbl = if tv { "Watch S${s.stream_season}E${watch_ep}" } else { "Watch now" }
-                            action_button(mut v, "sd_watch", "play.fill", watch_lbl, .Hug, 34.0, 0u64, .StreamWatch { season: if tv { s.stream_season } else { 0u64 }, episode: watch_ep })
+                            let watch_season = if tv { s.stream_season } else { 0u64 }
+                            dual_action_button(mut v, "sd_watch", "play.fill", watch_lbl, .Hug, 34.0, 0u64, 1u64, watch_season, watch_ep, "Watch now in Torlink (Ctrl+click for standalone window, right-click for options)")
+                            icon_action_button(mut v, "sd_watch_new", "arrow.up.right.square", "Watch in a standalone window (Ctrl+click)", 34.0, c_accent2(), false, .StreamWatchMode { season: watch_season, episode: watch_ep, standalone: true })
                             icon_action_button(mut v, "sd_src_gear", "gearshape.fill", "Change stream source", 34.0, c_accent2(), s.stream_source_menu_open, .StreamSourceMenu)
-                            action_button(mut v, "sd_trailer", "play.circle", "Trailer", .Hug, 34.0, 1u64, .StreamOpenTrailer)
+                            dual_action_button(mut v, "sd_trailer", "play.circle", "Trailer", .Hug, 34.0, 1u64, 2u64, 0u64, 0u64, "Play trailer in Torlink (Ctrl+click for standalone window, right-click for options)")
                             action_button(mut v, "sd_wl", if in_wl { "checkmark.circle.fill" } else { "star.fill" }, wl_label, .Hug, 34.0, if in_wl { 4u64 } else { 1u64 }, .StreamToggleWatchlist)
-                            action_button(mut v, "sd_copy_btn", "doc.on.doc", "Copy link", .Hug, 34.0, 1u64, .StreamCopyLink { season: if tv { s.stream_season } else { 0u64 }, episode: watch_ep })
+                            action_button(mut v, "sd_copy_btn", "doc.on.doc", "Copy link", .Hug, 34.0, 1u64, .StreamCopyLink { season: watch_season, episode: watch_ep })
                         }
                         v.row("sd_actions_b", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
                             if !tv {
@@ -2069,7 +2175,7 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                                     }
                                 }
                                 v.space()
-                                action_button(mut v, "sd_ep_watch_${i}", "play.fill", "Watch", .Hug, 30.0, 0u64, .StreamWatch { season: s.stream_season, episode: ep.episode_number })
+                                dual_action_button(mut v, "sd_ep_watch_${i}", "play.fill", "Watch", .Hug, 30.0, 0u64, 1u64, s.stream_season, ep.episode_number, "Watch episode (Ctrl+click for standalone window, right-click for options)")
                                 action_button(mut v, "sd_ep_watched_${i}", if ep_watched { "checkmark.circle.fill" } else { "checkmark" }, if ep_watched { "Watched" } else { "Unwatched" }, .Hug, 30.0, if ep_watched { 4u64 } else { 3u64 }, .StreamToggleWatched { season: s.stream_season, episode: ep.episode_number })
                             }
                         }
@@ -2120,7 +2226,7 @@ fn stream_runtime_text(d: StreamDetails) -> str {
 
 fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
-    if s.player_fullscreen {
+    if s.player_fullscreen && !s.player_standalone {
         // The WebView2 child HWND covers the whole client area in fullscreen.
         v.col("stream_player_fs", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
             v.space()
@@ -2129,21 +2235,35 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
     }
     v.col("stream_player", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
         v.row("pl_head", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 7.0, pad: ui.Insets.xy(14.0, 5.0) }) { mut v =>
-            action_button(mut v, "pl_back", "arrow.up", "Back", .Hug, 32.0, 1u64, .StreamPlayerClose)
+            action_button(mut v, "pl_back", "arrow.up", if s.player_standalone { "Close" } else { "Back" }, .Hug, 32.0, 1u64, .StreamPlayerClose)
             v.col("pl_titles", ui.Box { h: .Hug, gap: 0.0 }) { mut v =>
                 let title = if s.player_season > 0u64 {
-                    "${s.player_title}  ·  S${s.player_season}E${s.player_episode}".clone()
+                    "${s.player_title} - S${s.player_season}E${s.player_episode}".clone()
                 } else { s.player_title.clone() }
-                let ep_txt = if s.player_episode_name.is_empty() { "".clone() } else { "  ·  ${truncate(s.player_episode_name.clone(), 40u64)}".clone() }
-                let line = "${title}${ep_txt}".clone()
+                let ep_txt = if s.player_episode_name.is_empty() { "".clone() } else { " - ${truncate(s.player_episode_name.clone(), 40u64)}".clone() }
+                let line = if s.player_trailer { "Trailer - ${title}".clone() } else { "${title}${ep_txt}".clone() }
                 v.text("pl_title", truncate(line, 72u64), ts(mut v, 15.0, ui.FACE_SEMIBOLD, c_text()))
-                let backend_txt = if s.player_native { "native mpv player (bundled codecs)" } else { "embedded WebView2 player" }
-                let sub_txt = "${s.player_source}  ·  ${backend_txt}".clone()
+                let backend_txt = if s.player_trailer {
+                    if s.player_standalone { "YouTube trailer / standalone window" } else { "YouTube trailer / embedded in Torlink" }
+                } else if s.player_native {
+                    if s.player_standalone { "native mpv / standalone window" } else { "native mpv player (bundled codecs)" }
+                } else if s.player_standalone {
+                    "WebView2 player / standalone window"
+                } else {
+                    "embedded WebView2 player"
+                }
+                let sub_txt = if s.player_trailer { backend_txt.clone() } else { "${s.player_source} - ${backend_txt}" }
                 v.text("pl_sub", sub_txt, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
             }
             v.space()
-            if !s.player_local_id.is_empty() {
+            if !s.player_local_id.is_empty() && !s.player_trailer {
                 action_button(mut v, "pl_subs", "captions.bubble", "Subtitles", .Hug, 32.0, 1u64, .StreamPlayerPickSubtitle)
+            }
+            if s.player_standalone {
+                action_button(mut v, "pl_focus", "arrow.up.right.square", "Focus", .Hug, 32.0, 1u64, .StreamPlayerFocus)
+                action_button(mut v, "pl_embed", "display", "Embed", .Hug, 32.0, 1u64, .StreamPlayerSetStandalone(false))
+            } else {
+                action_button(mut v, "pl_popout", "arrow.up.right.square", "New window", .Hug, 32.0, 1u64, .StreamPlayerSetStandalone(true))
             }
             action_button(mut v, "pl_reload", "arrow.clockwise", "Reload", .Hug, 32.0, 1u64, .StreamPlayerReload)
             action_button(mut v, "pl_fs", "arrow.up.and.down", "Fullscreen", .Hug, 32.0, 1u64, .StreamPlayerFullscreen)
@@ -2151,39 +2271,74 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                 action_button(mut v, "pl_browser", "arrow.up.right.square", "Browser", .Hug, 32.0, 1u64, .StreamPlayerOpenBrowser)
             }
         }
-        v.col("pl_stage", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
-            v.system_symbol("pl_stage_ic", "play.circle", 54.0, 46.0, 1u8, ui.IconTint.Color { color: c_faint().scale_alpha(0.5) })
-            let stage_txt = if s.player_native {
-                "Native mpv player - instant playback, bundled FFmpeg codecs".clone()
-            } else if !s.player_local_id.is_empty() {
-                "Local theater player - video plays from disk".clone()
-            } else {
-                "Embedded WebView2 player".clone()
+        if s.player_standalone {
+            v.col("pl_stage", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                let stand_st = v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_border()), radius: 14.0, pad: ui.Insets.all(18.0), animate: true })
+                v.col("pl_stand_card", ui.Box { w: .Fixed { pt: 520.0 }, h: .Hug, gap: 10.0, align: .Center, style: stand_st }) { mut v =>
+                    icon_tile(mut v, "pl_stand_ic", "arrow.up.right.square", c_accent().scale_alpha(0.14), c_accent2(), 46.0, 12.0)
+                    v.text("pl_stand_t", if s.player_trailer { "Trailer playing in a standalone window" } else { "Playing in a standalone window" }, ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
+                    let desc = if s.player_native {
+                        "The native mpv player is running in its own window with bundled codecs, sidecar subtitles and on-screen controls.".clone()
+                    } else if s.player_trailer {
+                        "The YouTube trailer is playing in its own resizable window. Keep browsing Torlink or bring the player window back to the front.".clone()
+                    } else {
+                        "The WebView2 player is open in its own resizable window. Keep browsing Torlink while the video keeps playing.".clone()
+                    }
+                    v.text("pl_stand_d", desc, ts(mut v, 12.0, ui.FACE_REGULAR, c_muted()))
+                    v.row("pl_stand_actions", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                        action_button(mut v, "pl_stand_focus", "arrow.up.right.square", "Focus window", .Hug, 34.0, 0u64, .StreamPlayerFocus)
+                        action_button(mut v, "pl_stand_embed", "display", "Move back into Torlink", .Hug, 34.0, 1u64, .StreamPlayerSetStandalone(false))
+                        action_button(mut v, "pl_stand_close", "xmark", "Close player", .Hug, 34.0, 2u64, .StreamPlayerClose)
+                    }
+                }
             }
-            v.text("pl_stage_txt", stage_txt, ts(mut v, 12.0, ui.FACE_MEDIUM, c_faint()))
+        } else {
+            v.col("pl_stage", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                v.system_symbol("pl_stage_ic", "play.circle", 54.0, 46.0, 1u8, ui.IconTint.Color { color: c_faint().scale_alpha(0.5) })
+                let stage_txt = if s.player_trailer {
+                    "Trailer - YouTube player embedded in Torlink".clone()
+                } else if s.player_native {
+                    "Native mpv player - instant playback, bundled FFmpeg codecs".clone()
+                } else if !s.player_local_id.is_empty() {
+                    "Local theater player - video plays from disk".clone()
+                } else {
+                    "Embedded WebView2 player".clone()
+                }
+                v.text("pl_stage_txt", stage_txt, ts(mut v, 12.0, ui.FACE_MEDIUM, c_faint()))
+            }
         }
         v.col("pl_foot", ui.Box { h: .Fixed { pt: 60.0 }, gap: 5.0, pad: ui.Insets.xy(14.0, 6.0) }) { mut v =>
             v.row("pl_statusrow", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                 if s.player_loading {
                     ui.kit.spinner(mut v, "pl_spin", 14.0, c_warn())
                 }
-                let status = if s.player_failed {
+                let status = if s.player_trailer {
+                    if s.player_failed { "Trailer failed - try Reload or Browser".clone() }
+                    else if s.player_loading { "Loading trailer...".clone() }
+                    else if s.player_ended { "Trailer finished".clone() }
+                    else if s.player_playing {
+                        if s.player_standalone { "Playing trailer in standalone window".clone() } else { "Playing trailer in Torlink".clone() }
+                    } else { "Trailer ready - use controls in the video".clone() }
+                } else if s.player_failed {
                     "Playback failed - try Reload or open externally".clone()
                 } else if s.player_loading {
                     "Loading video...".clone()
                 } else if s.player_found {
                     if s.player_ended { "Finished".clone() }
                     else if s.player_playing {
-                        if s.player_native { "Playing in native player".clone() } else { "Playing in embedded WebView2".clone() }
+                        if s.player_standalone { "Playing in standalone window".clone() }
+                        else if s.player_native { "Playing in native player".clone() } else { "Playing in embedded WebView2".clone() }
                     }
                     else if s.player_paused { "Paused".clone() }
                     else { "Video detected".clone() }
+                } else if s.player_standalone {
+                    "Playing in standalone window".clone()
                 } else {
                     "Waiting for the player to start...".clone()
                 }
-                let sc = if s.player_failed { c_bad() } else if s.player_loading || !s.player_found { c_warn() } else { c_good() }
+                let sc = if s.player_failed { c_bad() } else if s.player_loading || (!s.player_found && !s.player_trailer && !s.player_standalone) { c_warn() } else { c_good() }
                 v.text("pl_status", status, ts(mut v, 11.5, ui.FACE_MEDIUM, sc))
-                if !s.player_local_id.is_empty() && (!s.player_subtitle_name.is_empty() || s.player_sub_count > 0u64) {
+                if !s.player_local_id.is_empty() && !s.player_trailer && (!s.player_subtitle_name.is_empty() || s.player_sub_count > 0u64) {
                     let slbl = if !s.player_subtitle_name.is_empty() {
                         "Subtitles: ${truncate(s.player_subtitle_name.clone(), 34u64)}".clone()
                     } else {
@@ -2195,12 +2350,16 @@ fn draw_stream_player(s: AppState, mut v: ui.View<Msg>) {
                     icon_pill(mut v, "pl_blocked", "eye.slash", "${s.player_blocked} blocked", c_accent2(), 9.5)
                 }
             }
-            let hint = if s.player_native {
+            let hint = if s.player_trailer {
+                "The trailer plays directly inside Torlink using WebView2 - no browser tab needed. Use the video controls or Fullscreen, pop out to a standalone window, or open YouTube in your browser if embedding is unavailable.".clone()
+            } else if s.player_standalone {
+                "Playing in a separate native window. Click Focus to bring it forward, Embed to move it back into Torlink, or close the player window to end playback.".clone()
+            } else if s.player_native {
                 "Native player: bundled FFmpeg codecs decode MKV, HEVC 10-bit, AV1 and EAC3 instantly with hardware decoding. Matching sidecar subtitles auto-load; drag & drop an .srt/.vtt/.ass anywhere on the player or click Subtitles to load one manually (shared with Jellyfin/Android TV). Move the mouse for controls; Space pauses, Left/Right seek 10s, double-click or F toggles fullscreen, Esc exits.".clone()
             } else if !s.player_local_id.is_empty() {
                 "Local theater: hardware-decoded playback via WebView2. Sidecar subtitles auto-load; drag & drop a subtitle file on the player or click Subtitles to load one manually (shared with Jellyfin/Android TV); progress syncs with Streamyfin.".clone()
             } else {
-                "Popups and known ad/tracker hosts are blocked. Playback progress and watched status are saved automatically.".clone()
+                "Popups and known ad/tracker hosts are blocked. Playback progress and watched status are saved automatically. Click New window or Ctrl+click Watch to pop the player out.".clone()
             }
             v.text("pl_hint", hint, ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
         }
@@ -2838,6 +2997,104 @@ fn ctx_item(mut v: ui.View<Msg>, key: str, symbol: str, tone: ui.Color, label: s
         v.space()
         if !hint.is_empty() {
             v.text("hint", hint, ts(mut v, 9.5, ui.FACE_REGULAR, c_faint()))
+        }
+    }
+}
+
+/// Centered hover preview overlay. The popup is positioned so its center
+/// matches the hovered card's center (clamped to the viewport edges).
+pub fn draw_stream_hover_overlay(s: AppState, mut v: ui.View<Msg>) {
+    if s.stream_hover_key.is_empty() || s.stream_hover_popup_key != s.stream_hover_key { return }
+    if s.stream_ctx_open || s.ai_sug_ctx_open || s.play_menu_open || s.stream_view == STREAM_VIEW_PLAYER { return }
+    if s.stream_hover_w <= 0.0 || s.stream_hover_h <= 0.0 { return }
+    let pop_w: f32 = 500.0
+    let pop_h: f32 = if s.stream_hover_is_ai { 296.0 } else { 270.0 }
+    let vp = v.vp()
+    let pos = stream_hover_popup_pos(s.stream_hover_x, s.stream_hover_y, s.stream_hover_w, s.stream_hover_h, pop_w, pop_h, vp.w, vp.h)
+    let mx = pos.0
+    let my = pos.1
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("stream_hover_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.decorative()
+        v.col("stream_hover_pos", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            v.spacer("stream_hover_top", .Fill, .Fixed { pt: my })
+            v.row("stream_hover_mid", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.decorative()
+                v.spacer("stream_hover_left", .Fixed { pt: mx }, .Fixed { pt: 1.0 })
+                if s.stream_hover_is_ai {
+                    ai_hover_preview(s, s.stream_hover_sug.clone(), s.stream_hover_media_opt.clone(), s.stream_hover_key.clone(), mut v)
+                } else {
+                    stream_hover_preview(s, s.stream_hover_media.clone(), s.stream_hover_key.clone(), mut v)
+                }
+            }
+        }
+    }
+}
+
+/// Playback chooser for Watch / episode / Trailer buttons (right-click).
+pub fn draw_stream_play_menu(s: AppState, mut v: ui.View<Msg>) {
+    if !s.play_menu_open { return }
+    let kind = s.play_menu_kind
+    let season = s.play_menu_season
+    let episode = s.play_menu_episode
+    let is_trailer = kind == 2u64
+    let tone = c_accent2()
+    let vp = v.vp()
+    let menu_w = 304.0
+    let est_h: f32 = if is_trailer { 132.0 } else { 164.0 }
+    let max_x = if vp.w - menu_w - 10.0 > 10.0 { vp.w - menu_w - 10.0 } else { 10.0 }
+    let max_y = if vp.h - est_h - 10.0 > 10.0 { vp.h - est_h - 10.0 } else { 10.0 }
+    let mx = s.play_menu_x.clamp(10.0, max_x)
+    let my = s.play_menu_y.clamp(10.0, max_y)
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("play_menu_layer", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, Msg.StreamPlayMenuClose)
+        let bd_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(5u8, 4u8, 10u8, 0.30)) })
+        v.col("play_menu_backdrop", ui.Box { w: .Fill, h: .Fill, style: bd_st }) { mut v =>
+            v.on_click(Msg.StreamPlayMenuClose)
+        }
+        v.col("play_menu_pos", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("play_menu_top", .Fill, .Fixed { pt: my })
+            v.row("play_menu_mid", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.spacer("play_menu_left", .Fixed { pt: mx }, .Fixed { pt: 1.0 })
+                let top = ui.Color.over_srgb(c_panel(), tone, 0.16)
+                let menu_st = v.style(ui.Style {
+                    overlay: true,
+                    blocks_input: true,
+                    bg: .Some(c_panel()),
+                    gradient: .Some(ui.Gradient { from: top, to: c_panel(), vertical: true, rim_alpha: 0.40 }),
+                    border_w: 1.0,
+                    border: .Some(tone.scale_alpha(0.58)),
+                    radius: 14.0,
+                    pad: ui.Insets.all(7.0),
+                    shadow_blur: 28.0,
+                    shadow_dy: 10.0,
+                    shadow_alpha: 0.55,
+                    animate: true,
+                })
+                v.col("play_menu", ui.Box { w: .Fixed { pt: menu_w }, h: .Hug, gap: 2.0, style: menu_st }) { mut v =>
+                    v.row("play_menu_head", ui.Box { h: .Hug, align: .Center, gap: 9.0, pad: ui.Insets.xy(6.0, 5.0) }) { mut v =>
+                        v.system_symbol("play_menu_ic", if is_trailer { "play.circle" } else { "play.circle" }, 20.0, 16.0, 1u8, ui.IconTint.Color { color: tone })
+                        v.col("play_menu_titles", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                            v.text("play_menu_t", if is_trailer { "Trailer playback".clone() } else { "Playback options".clone() }, ts(mut v, 12.5, ui.FACE_SEMIBOLD, c_text()))
+                            let sub = if is_trailer { "Choose where the trailer plays".clone() } else { "Choose embedded or standalone window".clone() }
+                            v.text("play_menu_s", sub, ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+                        }
+                    }
+                    let sep_st = v.style(ui.Style { bg: .Some(c_border()) })
+                    v.rect("play_menu_sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                    if is_trailer {
+                        ctx_item(mut v, "pm_trailer_app", "play.circle", c_accent2(), "Play trailer in Torlink", "In-app".clone(), .StreamOpenTrailer)
+                        ctx_item(mut v, "pm_trailer_window", "arrow.up.right.square", c_good(), "Play trailer in standalone window", "New window".clone(), .StreamOpenTrailerMode(true))
+                        v.text("pm_hint", "Tip: Ctrl+click Trailer to pop out directly.".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+                    } else {
+                        ctx_item(mut v, "pm_embed", "play.circle", c_accent2(), "Play embedded in Torlink", "In-app".clone(), .StreamWatch { season, episode })
+                        ctx_item(mut v, "pm_window", "arrow.up.right.square", c_good(), "Play in standalone window", "New window".clone(), .StreamWatchMode { season, episode, standalone: true })
+                        v.text("pm_hint", "Tip: Ctrl+click Watch to pop out directly.".clone(), ts(mut v, 10.0, ui.FACE_REGULAR, c_faint()))
+                    }
+                }
+            }
         }
     }
 }

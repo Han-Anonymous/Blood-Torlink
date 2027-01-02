@@ -32,6 +32,7 @@
 #define WV_FLAG_ENDED 64u
 #define WV_FLAG_FULLSCREEN 128u
 #define WV_FLAG_EXIT_FS 256u
+#define WV_FLAG_CLOSED 512u
 
 #define WV_FS_MODE_MAX 0
 #define WV_POLL_WM (WM_APP + 0x51u)
@@ -87,6 +88,12 @@ static LONG_PTR g_fs_exstyle = 0;
 static WINDOWPLACEMENT g_fs_place = { 0 };
 static RECT g_last_view_rect = { 0, 0, 0, 0 };
 static int g_have_last_rect = 0;
+static int g_standalone = 0;
+static int g_view_fs = 0;
+static WINDOWPLACEMENT g_view_place = { 0 };
+static LONG_PTR g_view_fs_style = 0;
+static LONG_PTR g_view_fs_exstyle = 0;
+static wchar_t g_window_title[512] = L"Torlink Player";
 
 static volatile LONG g_v_ready = 0;
 static volatile LONG g_v_loading = 0;
@@ -96,6 +103,7 @@ static volatile LONG g_v_playing = 0;
 static volatile LONG g_v_paused = 0;
 static volatile LONG g_v_ended = 0;
 static volatile LONG g_v_exit_fs = 0;
+static volatile LONG g_v_closed = 0;
 static volatile LONG g_v_blocked = 0;
 static volatile LONG64 g_v_time_ms = 0;
 static volatile LONG64 g_v_dur_ms = 0;
@@ -201,6 +209,7 @@ static void reset_video_state(void) {
     InterlockedExchange64(&g_v_time_ms, 0);
     InterlockedExchange64(&g_v_dur_ms, 0);
     InterlockedExchange(&g_v_exit_fs, 0);
+    InterlockedExchange(&g_v_closed, 0);
 }
 
 static BOOL CALLBACK enum_main_cb(HWND hwnd, LPARAM lparam) {
@@ -232,6 +241,8 @@ static void ensure_com(void) {
 }
 
 static void apply_bounds(void);
+static void update_ctl_bounds(void);
+static void set_view_fullscreen(int on);
 
 static LRESULT CALLBACK wv_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -268,6 +279,14 @@ static LRESULT CALLBACK wv_view_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     }
     case WM_CLOSE:
+        if (g_standalone) {
+            /* Standalone player window: hide it and let the app close the
+               session cleanly on the next tick. */
+            if (g_view_fs) set_view_fullscreen(0);
+            ShowWindow(hwnd, SW_HIDE);
+            InterlockedExchange(&g_v_closed, 1);
+            return 0;
+        }
         /* Alt+F4 on the player overlay should close the app, not just hide it. */
         if (g_main != NULL && IsWindow(g_main)) PostMessageW(g_main, WM_CLOSE, 0, 0);
         return 0;
@@ -303,10 +322,107 @@ static int ensure_view_window(void) {
     return 1;
 }
 
+static void update_ctl_bounds(void) {
+    if (g_view == NULL || !IsWindow(g_view)) return;
+    if (g_ctl != NULL) {
+        RECT br;
+        GetClientRect(g_view, &br);
+        ICoreWebView2Controller_put_Bounds(g_ctl, br);
+        ICoreWebView2Controller_NotifyParentWindowPositionChanged(g_ctl);
+    }
+}
+
+static void set_view_fullscreen(int on) {
+    if (g_view == NULL || !IsWindow(g_view)) return;
+    if (on) {
+        if (g_view_fs) return;
+        HMONITOR mon = MonitorFromWindow(g_view, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi;
+        mi.cbSize = sizeof(mi);
+        if (mon == NULL || !GetMonitorInfoW(mon, &mi)) return;
+        g_view_place.length = sizeof(g_view_place);
+        if (!GetWindowPlacement(g_view, &g_view_place)) return;
+        g_view_fs_style = GetWindowLongPtrW(g_view, GWL_STYLE);
+        g_view_fs_exstyle = GetWindowLongPtrW(g_view, GWL_EXSTYLE);
+        g_view_fs = 1;
+        LONG_PTR st = (g_view_fs_style & ~(LONG_PTR)(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_MINIMIZE)) | WS_POPUP | WS_VISIBLE;
+        SetWindowLongPtrW(g_view, GWL_STYLE, st);
+        LONG_PTR ex = g_view_fs_exstyle & ~(LONG_PTR)(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
+        SetWindowLongPtrW(g_view, GWL_EXSTYLE, ex);
+        SetWindowPos(g_view, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        SetForegroundWindow(g_view);
+        update_ctl_bounds();
+    } else {
+        if (!g_view_fs) return;
+        g_view_fs = 0;
+        SetWindowLongPtrW(g_view, GWL_STYLE, g_view_fs_style);
+        SetWindowLongPtrW(g_view, GWL_EXSTYLE, g_view_fs_exstyle);
+        SetWindowPlacement(g_view, &g_view_place);
+        SetWindowPos(g_view, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        SetForegroundWindow(g_view);
+        update_ctl_bounds();
+    }
+}
+
+static void set_standalone_window(int on) {
+    if (g_view == NULL || !IsWindow(g_view)) { g_standalone = on ? 1 : 0; return; }
+    if (on) {
+        if (g_standalone) return;
+        if (g_view_fs) { g_custom_fs = 0; set_view_fullscreen(0); }
+        g_standalone = 1;
+        if (g_main == NULL) find_main_hwnd();
+        HWND ref = (g_main != NULL && IsWindow(g_main)) ? g_main : g_view;
+        HMONITOR mon = MonitorFromWindow(ref, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi;
+        mi.cbSize = sizeof(mi);
+        if (mon == NULL || !GetMonitorInfoW(mon, &mi)) {
+            mi.rcWork.left = 0; mi.rcWork.top = 0; mi.rcWork.right = 1280; mi.rcWork.bottom = 720;
+        }
+        int wa_w = mi.rcWork.right - mi.rcWork.left;
+        int wa_h = mi.rcWork.bottom - mi.rcWork.top;
+        int w = wa_w - 160;
+        int h = wa_h - 160;
+        if (w > 1280) w = 1280;
+        if (h > 720) h = 720;
+        if (w < 640 && wa_w >= 640) w = 640;
+        if (h < 360 && wa_h >= 360) h = 360;
+        int x = mi.rcWork.left + (wa_w - w) / 2;
+        int y = mi.rcWork.top + (wa_h - h) / 2;
+        SetWindowLongPtrW(g_view, GWLP_HWNDPARENT, 0);
+        SetWindowLongPtrW(g_view, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        SetWindowLongPtrW(g_view, GWL_EXSTYLE, WS_EX_APPWINDOW);
+        SetWindowTextW(g_view, g_window_title);
+        SetWindowPos(g_view, HWND_TOP, x, y, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        ShowWindow(g_view, SW_SHOWNORMAL);
+        SetForegroundWindow(g_view);
+        g_have_last_rect = 0;
+        update_ctl_bounds();
+    } else {
+        if (!g_standalone) return;
+        if (g_view_fs) { g_custom_fs = 0; set_view_fullscreen(0); }
+        g_standalone = 0;
+        ShowWindow(g_view, SW_HIDE);
+        if (g_main == NULL) find_main_hwnd();
+        SetWindowLongPtrW(g_view, GWLP_HWNDPARENT, (LONG_PTR)(uintptr_t)g_main);
+        SetWindowLongPtrW(g_view, GWL_STYLE, WS_POPUP);
+        SetWindowLongPtrW(g_view, GWL_EXSTYLE, WS_EX_TOOLWINDOW);
+        g_have_last_rect = 0;
+        apply_bounds();
+    }
+}
+
 static void apply_bounds(void) {
     if (g_view == NULL || !IsWindow(g_view) || g_main == NULL || !IsWindow(g_main)) return;
     if (!g_open) {
         if (IsWindowVisible(g_view)) ShowWindow(g_view, SW_HIDE);
+        return;
+    }
+    if (g_standalone) {
+        /* The standalone window owns its position/size; WM_SIZE updates the
+           WebView2 controller bounds when the user resizes it. */
         return;
     }
     if (IsIconic(g_main) || !IsWindowVisible(g_main)) {
@@ -1089,7 +1205,17 @@ __declspec(dllexport) int32_t torlink_wv_open_html(const char *html, size_t html
 __declspec(dllexport) void torlink_wv_close(void) {
     g_want_open = 0;
     g_open = 0;
+    if (g_view_fs) set_view_fullscreen(0);
     if (g_os_fs) set_os_fullscreen(0);
+    if (g_standalone) {
+        g_standalone = 0;
+        if (g_view != NULL && IsWindow(g_view)) {
+            if (g_main == NULL) find_main_hwnd();
+            SetWindowLongPtrW(g_view, GWLP_HWNDPARENT, (LONG_PTR)(uintptr_t)g_main);
+            SetWindowLongPtrW(g_view, GWL_STYLE, WS_POPUP);
+            SetWindowLongPtrW(g_view, GWL_EXSTYLE, WS_EX_TOOLWINDOW);
+        }
+    }
     g_custom_fs = 0;
     g_session++;
     InterlockedExchange(&g_v_ready, 0);
@@ -1114,6 +1240,27 @@ __declspec(dllexport) void torlink_wv_close(void) {
     if (g_html != NULL) { free(g_html); g_html = NULL; }
 }
 
+__declspec(dllexport) void torlink_wv_set_standalone(int32_t on) {
+    set_standalone_window(on ? 1 : 0);
+}
+
+__declspec(dllexport) void torlink_wv_focus(void) {
+    if (g_view == NULL || !IsWindow(g_view)) return;
+    if (!IsWindowVisible(g_view)) ShowWindow(g_view, SW_SHOW);
+    BringWindowToTop(g_view);
+    SetForegroundWindow(g_view);
+}
+
+__declspec(dllexport) void torlink_wv_set_title(const char *title, size_t len) {
+    if (title != NULL && len > 0 && len < 500) {
+        utf8_to_wide(title, len, g_window_title, 512);
+        if (g_window_title[0] == L'\0') wcscpy(g_window_title, L"Torlink Player");
+    } else {
+        wcscpy(g_window_title, L"Torlink Player");
+    }
+    if (g_view != NULL && IsWindow(g_view) && g_standalone) SetWindowTextW(g_view, g_window_title);
+}
+
 __declspec(dllexport) void torlink_wv_set_bounds(int32_t left, int32_t top, int32_t right, int32_t bottom) {
     g_margin_l = left;
     g_margin_t = top;
@@ -1125,11 +1272,18 @@ __declspec(dllexport) void torlink_wv_set_bounds(int32_t left, int32_t top, int3
 __declspec(dllexport) void torlink_wv_set_fullscreen(int32_t on) {
     int want = on ? 1 : 0;
     if (want && !g_custom_fs && g_open) {
-        find_main_hwnd();
-        set_os_fullscreen(1);
+        if (g_standalone) {
+            set_view_fullscreen(1);
+        } else {
+            find_main_hwnd();
+            set_os_fullscreen(1);
+        }
     }
     g_custom_fs = want;
-    if (!want && g_os_fs) set_os_fullscreen(0);
+    if (!want) {
+        if (g_view_fs) set_view_fullscreen(0);
+        if (g_os_fs) set_os_fullscreen(0);
+    }
     g_have_last_rect = 0;
     apply_bounds();
     execute_js(g_custom_fs ? L"window.__torlinkShowExit&&window.__torlinkShowExit(true)" : L"window.__torlinkShowExit&&window.__torlinkShowExit(false)");
@@ -1258,6 +1412,7 @@ __declspec(dllexport) uint32_t torlink_wv_flags(void) {
     if (g_v_ended) f |= WV_FLAG_ENDED;
     if (g_custom_fs) f |= WV_FLAG_FULLSCREEN;
     if (g_v_exit_fs) f |= WV_FLAG_EXIT_FS;
+    if (g_v_closed) f |= WV_FLAG_CLOSED;
     return f;
 }
 

@@ -338,6 +338,9 @@ pub extern service Mpv {
     fn ensure_audio() -> () = "torlink_mpv_ensure_audio"
     fn set_bounds(left: i32, top: i32, right: i32, bottom: i32) -> () = "torlink_mpv_set_bounds"
     fn set_fullscreen(on: i32) -> () = "torlink_mpv_set_fullscreen"
+    fn set_standalone(on: i32) -> () = "torlink_mpv_set_standalone"
+    fn set_title(title: [u8]) -> () = "torlink_mpv_set_title"
+    fn focus_window() -> () = "torlink_mpv_focus"
 }
 
 pub fn notify_user(title: str, body: str) -> bool needs { AppSys } {

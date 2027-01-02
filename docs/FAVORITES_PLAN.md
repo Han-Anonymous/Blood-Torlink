@@ -1,9 +1,9 @@
 # Torlink Favorites Implementation Plan
 
 Last updated: 2027-01-02
-Status: **Implemented - v0.12.41**
+Status: **Implemented - v0.12.42**
 Baseline: **v0.12.40**, server API **13**
-Release: **v0.12.41**
+Release: **v0.12.42**
 
 Status legend: `[ ]` not started, `[~]` in progress, `[x]` done, `[!]` blocked.
 
@@ -297,3 +297,4 @@ Using isolated profile (`fav-ui-e2e`, 1920x1080 @ 100%, synthetic PostMessage cl
 | 2027-01-02 | Phase 3 | StreamData.favorites + helpers, Stream UI hero/details/cards/context/hover/My Library/player/palette, local<->Stream mapping + mirroring, My Favorites collection integration, `stream:favorites` peer sync + tombstones. | `blood test` 68/68; peer interop extended PASS. |
 | 2027-01-02 | Fixes | Added `stream:favorites` to peer collection keys (fix own-origin record not applying on receiving peer); changed quick-star buttons from `on_input_masked` to `on_click` (fix parent card click/play takeover); canonicalized series favorites in My Favorites collection to series ID. | Rebuilt; peer interop PASS; UI E2E star click isolation PASS; collection tests updated. |
 | 2027-01-02 | Tests/Docs | Added `scripts/test_favorites_interop.ps1`, extended `scripts/test_peer_interop.ps1` with state favorites + stream favorites merge/tombstone checks, added Streamyfin/Android TV query-shape coverage, updated plan/docs, bumped version 0.12.41. | `blood check`, `blood test` 68/68, `blood lint` 0, `scripts/build.ps1` PASS, both interop scripts PASS, UI E2E PASS. |
+| 2027-01-02 | v0.12.42 polish | Reimagined poster cards so status badges never wrap or collide: top rating/type pills (remote status shown in the meta line), subtle bottom gradient scrim, bottom-left vertical status dock for Played/Resume, subtitle count, Favorite/Series favorite and Not interested, compact labels at narrow widths, star toggle anchored bottom-right; grid minimum card width raised to 164px (cards ~164-190px) with matching skeleton/AI/local/Stream grids. | Visual check isolated profiles (1920x1080 and 1096x639, local remote card with Resume 78m + 2 subs + Favorite, Stream favorites/watch later); quick-star click still toggles; `blood check`, `blood test` 68/68, `blood lint` 0, build PASS. |

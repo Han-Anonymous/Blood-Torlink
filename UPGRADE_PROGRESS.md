@@ -685,3 +685,12 @@ ative/torlink_peer.inc, server API version bumped to **12**): /peer/v1/pair/init
 - [x] **E2E & docs:** isolated-profile UI E2E (1920x1080 @ 100%) verified local/Stream quick-star isolation, context menus, Favorites chip/counts, My Library Favorites/Watch Later sections, series-favorite badges, UI↔HTTP bidirectional sync (health/UserData/query/My Favorites), and restart persistence. Updated `README.md`, `docs/AI.md`, and `docs/FAVORITES_PLAN.md` (status implemented, deferred optional items documented). No physical Streamyfin/Android TV device was attached; compatibility is covered by matching Jellyfin SDK query shapes.
 - Verification baseline: `blood check`, `blood test` (68/68), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1`, `scripts/test_favorites_interop.ps1` PASS.
 - Release version: **0.12.41**.
+
+---
+
+# v0.12.42 - reimagined poster cards with clean stacked badge docks
+
+- [x] **Badge layout redesign:** poster cards now keep only compact rating/type pills along the top (remote machine status stays in the colored meta line instead of duplicating a top badge) and place status badges in a bottom-left vertical dock - Played / Resume time, subtitle count, Favorite / Series favorite, and Not interested stacks neatly without wrapping or squeezing. Added compact labels at narrow card widths (e.g. `Series`, `78m`) and a subtle bottom gradient scrim so pills and the star toggle remain readable over bright artwork.
+- [x] **Anchored favorite action:** the circular favorite star stays anchored bottom-right, aligned to the status dock, for both Local Library and Stream cards; Stream cards now show a matching Favorite pill when active. Grid card widths were raised to a 164px minimum (roughly 164-190px across desktop sizes, 9 columns at 1920px) with matching Stream, Local, AI and skeleton grid metrics.
+- [x] **Verification:** isolated-profile visual checks at 1920x1080 maximized and 1096x639 default with a remote card carrying Resume 78m + 2 subtitles + Favorite, a series-favorite card, and Stream Favorites/Watch Later cards; quick-star click isolation still works; docs/plan updated and version bumped to **0.12.42**. `blood check`, `blood test` (68/68), `blood lint` (0 findings), `scripts/build.ps1`, `scripts/test_peer_interop.ps1`, `scripts/test_favorites_interop.ps1` PASS.
+- Release version: **0.12.42**.

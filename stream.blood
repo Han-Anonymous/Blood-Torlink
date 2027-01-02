@@ -365,6 +365,126 @@ pub fn stream_media_from_details(details: StreamDetails) -> StreamMedia {
     }
 }
 
+/// Builds a lightweight StreamDetails shell from a list/search card so the
+/// details page can render its hero immediately while the full TMDB request runs.
+pub fn stream_details_from_media(media: StreamMedia) -> StreamDetails {
+    let kind = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+    let title = if !media.title.is_empty() { media.title.clone() } else { media.name.clone() }
+    let name = if !media.name.is_empty() { media.name.clone() } else { media.title.clone() }
+    StreamDetails {
+        id: media.id,
+        media_type: kind,
+        title,
+        name,
+        overview: media.overview.clone(),
+        poster_path: media.poster_path.clone(),
+        backdrop_path: media.backdrop_path.clone(),
+        vote_average: media.vote_average,
+        vote_count: media.vote_count,
+        release_date: media.release_date.clone(),
+        first_air_date: media.first_air_date.clone(),
+        original_language: media.original_language.clone(),
+        origin_country: media.origin_country.clone(),
+        ..StreamDetails {}
+    }
+}
+
+/// Fills any empty hero fields in loaded details from the selected card.
+pub fn stream_details_merge_media(details: StreamDetails, media: StreamMedia) -> StreamDetails {
+    let d = details.clone()
+    let kind = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+    if d.id == 0u64 { d.id = media.id }
+    if d.media_type.is_empty() { d.media_type = kind }
+    if d.title.is_empty() && d.name.is_empty() {
+        if !media.title.is_empty() { d.title = media.title.clone() }
+        if !media.name.is_empty() { d.name = media.name.clone() }
+        if d.title.is_empty() && d.name.is_empty() { d.title = media_title(media.clone()) }
+    }
+    if d.title.is_empty() { d.title = if !d.name.is_empty() { d.name.clone() } else { media_title(media.clone()) } }
+    if d.name.is_empty() { d.name = d.title.clone() }
+    if d.overview.is_empty() { d.overview = media.overview.clone() }
+    if d.poster_path.is_empty() { d.poster_path = media.poster_path.clone() }
+    if d.backdrop_path.is_empty() { d.backdrop_path = media.backdrop_path.clone() }
+    if d.vote_average == 0.0 { d.vote_average = media.vote_average }
+    if d.vote_count == 0u64 { d.vote_count = media.vote_count }
+    if d.release_date.is_empty() { d.release_date = media.release_date.clone() }
+    if d.first_air_date.is_empty() { d.first_air_date = media.first_air_date.clone() }
+    if d.original_language.is_empty() { d.original_language = media.original_language.clone() }
+    if d.origin_country.is_empty() { d.origin_country = media.origin_country.clone() }
+    d
+}
+
+/// Merges cached enrichment (collection, cast, videos, recommendations, IDs)
+/// into freshly loaded base details so cached sections never flicker or disappear.
+pub fn stream_details_merge_extras(base: StreamDetails, cached: StreamDetails) -> StreamDetails {
+    let d = base.clone()
+    if d.collection_id == 0u64 && cached.collection_id > 0u64 { d.collection_id = cached.collection_id }
+    if d.collection_name.is_empty() && !cached.collection_name.is_empty() { d.collection_name = cached.collection_name.clone() }
+    if d.collection_items.is_empty() && !cached.collection_items.is_empty() { d.collection_items = cached.collection_items.clone() }
+    if d.belongs_to_collection is .None && cached.belongs_to_collection is .Some(c) { d.belongs_to_collection = Option.Some(c.clone()) }
+    if d.kinopoisk_id.is_empty() && !cached.kinopoisk_id.is_empty() { d.kinopoisk_id = cached.kinopoisk_id.clone() }
+    if d.trailer_key.is_empty() && !cached.trailer_key.is_empty() { d.trailer_key = cached.trailer_key.clone() }
+    if d.director.is_empty() && !cached.director.is_empty() { d.director = cached.director.clone() }
+    if d.credits.cast.is_empty() && !cached.credits.cast.is_empty() { d.credits = cached.credits.clone() }
+    else if d.credits.crew.is_empty() && !cached.credits.crew.is_empty() { d.credits = cached.credits.clone() }
+    if d.videos.results.is_empty() && !cached.videos.results.is_empty() { d.videos = cached.videos.clone() }
+    if d.recommendations.results.is_empty() && !cached.recommendations.results.is_empty() { d.recommendations = cached.recommendations.clone() }
+    if d.similar.results.is_empty() && !cached.similar.results.is_empty() { d.similar = cached.similar.clone() }
+    if d.external_ids.imdb_id.is_empty() && !cached.external_ids.imdb_id.is_empty() {
+        d.external_ids = TmdbExternalIds { imdb_id: cached.external_ids.imdb_id.clone() }
+    }
+    d
+}
+
+@derive(std.Json)
+pub struct StreamDetailsSnapshot {
+    pub id: u64 = 0u64,
+    pub media_type: str = "",
+    pub details: StreamDetails = StreamDetails {},
+    pub episodes: Vec<TmdbEpisode> = [],
+    pub saved_at: u64 = 0u64,
+}
+
+const STREAM_DETAILS_SNAPSHOT_TTL: u64 = 604800u64;
+
+fn stream_details_kind(media: StreamMedia) -> str {
+    if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+}
+
+pub fn stream_details_snapshot_key(media: StreamMedia, lang: str) -> str {
+    "${lang}|${stream_details_kind(media.clone())}|${media.id}".clone()
+}
+
+/// Loads the last complete details snapshot (stale entries are intentionally
+/// served so pages paint instantly and refresh asynchronously in the worker).
+pub fn stream_details_snapshot_load(media: StreamMedia, lang: str, meta_dir: str) -> Option<StreamDetailsSnapshot> needs { std.sys.Fs } {
+    if media.id == 0u64 { return Option.None }
+    let (body, _expiry) = meta_cache_read(meta_dir, "stream-details", stream_details_snapshot_key(media.clone(), lang))
+    if body.is_empty() { return Option.None }
+    let snap = match (try std.json.decode<StreamDetailsSnapshot>(body)) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    if snap.id != media.id || snap.media_type != stream_details_kind(media) {
+        return Option.None
+    }
+    Option.Some(snap)
+}
+
+pub fn stream_details_snapshot_save(media: StreamMedia, details: StreamDetails, episodes: Vec<TmdbEpisode>, lang: str, meta_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    if media.id == 0u64 { return }
+    let now = cache_clock_now()
+    let snap = StreamDetailsSnapshot {
+        id: media.id,
+        media_type: stream_details_kind(media.clone()),
+        details: details.clone(),
+        episodes: episodes.clone(),
+        saved_at: now,
+    }
+    let body = std.json.encode<StreamDetailsSnapshot>(snap)
+    meta_cache_write(meta_dir, "stream-details", stream_details_snapshot_key(media, lang), body, now + STREAM_DETAILS_SNAPSHOT_TTL)
+}
+
 pub fn stream_detail_title(details: StreamDetails) -> str {
     if !details.title.is_empty() { details.title.clone() }
     else if !details.name.is_empty() { details.name.clone() }
@@ -955,6 +1075,33 @@ fn tmdb_cache_ttl(path: str) -> u64 {
     43200u64
 }
 
+/// Reads a TMDB cache entry without treating stale data as an error.
+/// Returns (body, expiry_unix_seconds). Needs only Fs so the UI thread can
+/// synchronously hydrate cached rows/search/browse results before the worker runs.
+fn tmdb_cache_raw(path: str, lang: str, meta_dir: str) -> (str, u64) needs { std.sys.Fs } {
+    if tmdb_cache_ttl(path.clone()) == 0u64 { return ("".clone(), 0u64) }
+    meta_cache_read(meta_dir, "tmdb", "${lang}|${path}")
+}
+
+fn tmdb_decode_page(body: str) -> Option<TmdbPage> {
+    if body.is_empty() { return Option.None }
+    match (try std.json.decode<TmdbPage>(body)) {
+        .Ok(p) => Option.Some(p),
+        .Err(_) => Option.None,
+    }
+}
+
+fn stream_media_list_same(a: Vec<StreamMedia>, b: Vec<StreamMedia>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id || a[i].media_type != b[i].media_type { return false }
+        if a[i].title != b[i].title || a[i].name != b[i].name { return false }
+        if a[i].poster_path != b[i].poster_path || a[i].overview != b[i].overview { return false }
+        if a[i].vote_average != b[i].vote_average { return false }
+    }
+    true
+}
+
 fn tmdb_get_text(path: str, key: str, lang: str, meta_dir: str) -> Result<str, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let ttl = tmdb_cache_ttl(path.clone())
     let cache_key = "${lang}|${path}"
@@ -1088,6 +1235,141 @@ pub struct StreamHomeData {
     pub trending_tv: Vec<StreamMedia> = [],
     pub top_rated: Vec<StreamMedia> = [],
     pub recommended: Vec<StreamMedia> = [],
+}
+
+fn stream_peek_page(path: str, lang: str, meta_dir: str) -> Option<TmdbPage> needs { std.sys.Fs } {
+    let (body, _expiry) = tmdb_cache_raw(path, lang, meta_dir)
+    tmdb_decode_page(body)
+}
+
+fn stream_peek_page_items(path: str, lang: str, meta_dir: str, kind: str, max: u64) -> Vec<StreamMedia> needs { std.sys.Fs } {
+    match stream_peek_page(path, lang, meta_dir) {
+        .Some(p) => page_items(p, kind, max),
+        .None => [],
+    }
+}
+
+/// Synchronously hydrates Discover rows from the persistent TMDB metadata cache
+/// (even when stale) so the home screen paints real artwork immediately and the
+/// worker can refresh rows incrementally in the background.
+pub fn stream_home_cache_peek(lang: str, meta_dir: str) -> StreamHomeData needs { std.sys.Fs } {
+    let tm = stream_peek_page_items("/trending/movie/week".clone(), lang.clone(), meta_dir.clone(), "movie".clone(), 20u64)
+    let tt = stream_peek_page_items("/trending/tv/week".clone(), lang.clone(), meta_dir.clone(), "tv".clone(), 20u64)
+    let topm = stream_peek_page_items("/movie/top_rated?page=1".clone(), lang.clone(), meta_dir.clone(), "movie".clone(), 14u64)
+    let topt = stream_peek_page_items("/tv/top_rated?page=1".clone(), lang.clone(), meta_dir.clone(), "tv".clone(), 14u64)
+    let top_rated: Vec<StreamMedia> = []
+    for i in 0..14u64 {
+        if i < topm.len() { top_rated.push(topm[i].clone()) }
+        if i < topt.len() { top_rated.push(topt[i].clone()) }
+    }
+    StreamHomeData { trending_movies: tm, trending_tv: tt, top_rated, recommended: [] }
+}
+
+fn stream_browse_base(kind: u64) -> (str, str) {
+    if kind == STREAM_VIEW_TV {
+        ("/tv/popular".clone(), "tv".clone())
+    } else if kind == STREAM_VIEW_ANIME {
+        ("/discover/tv?with_genres=16&with_origin_country=JP&sort_by=popularity.desc&include_adult=false".clone(), "tv".clone())
+    } else {
+        ("/movie/popular".clone(), "movie".clone())
+    }
+}
+
+fn stream_browse_path(base: str, page: u64) -> str {
+    let sep = if base.contains("?") { "&" } else { "?" }
+    "${base}${sep}page=${page}".clone()
+}
+
+/// Synchronously hydrates browse pages 1-2 from the persistent cache.
+pub fn stream_browse_cache_peek(kind: u64, lang: str, meta_dir: str) -> Vec<StreamMedia> needs { std.sys.Fs } {
+    let (base, mkind) = stream_browse_base(kind)
+    let out: Vec<StreamMedia> = []
+    let p1 = stream_peek_page(stream_browse_path(base.clone(), 1u64), lang.clone(), meta_dir.clone())
+    if p1 is .Some(p) { merge_unique(mut out, page_items(p, mkind.clone(), 20u64), 40u64) }
+    let p2 = stream_peek_page(stream_browse_path(base, 2u64), lang.clone(), meta_dir)
+    if p2 is .Some(p) { merge_unique(mut out, page_items(p, mkind, 20u64), 40u64) }
+    out
+}
+
+fn stream_search_base(query: str) -> str {
+    "/search/multi?query=${url_encode(query)}&include_adult=false".clone()
+}
+
+fn stream_search_items(p: TmdbPage, max: u64) -> Vec<StreamMedia> {
+    let out: Vec<StreamMedia> = []
+    for it in p.results {
+        if it.media_type == "movie" || it.media_type == "tv" {
+            if out.len() >= max { break }
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+/// Synchronously hydrates cached search results (pages 1-2) for instant display.
+pub fn stream_search_cache_peek(query: str, lang: str, meta_dir: str) -> Vec<StreamMedia> needs { std.sys.Fs } {
+    let base = stream_search_base(query)
+    let out: Vec<StreamMedia> = []
+    let p1 = stream_peek_page("${base}&page=1", lang.clone(), meta_dir.clone())
+    if p1 is .Some(p) { merge_search_results(mut out, stream_search_items(p, 40u64), 40u64) }
+    let p2 = stream_peek_page("${base}&page=2", lang.clone(), meta_dir)
+    if p2 is .Some(p) { merge_search_results(mut out, stream_search_items(p, 40u64), 40u64) }
+    out
+}
+
+fn merge_search_results(mut out: Vec<StreamMedia>, items: Vec<StreamMedia>, max: u64) {
+    for it in items {
+        if out.len() >= max { break }
+        let dup = false
+        for i in 0..out.len() {
+            if out[i].id == it.id && out[i].media_type == it.media_type { dup = true; break }
+        }
+        if !dup { out.push(it.clone()) }
+    }
+}
+
+/// Synchronously hydrates cached episodes for a season before refreshing.
+pub fn stream_season_cache_peek(tv_id: u64, season: u64, lang: str, meta_dir: str) -> Vec<TmdbEpisode> needs { std.sys.Fs } {
+    let (body, _expiry) = tmdb_cache_raw("/tv/${tv_id}/season/${season}", lang, meta_dir)
+    if body.is_empty() { return [] }
+    match (try std.json.decode<TmdbSeasonDetails>(body)) {
+        .Ok(s) => s.episodes,
+        .Err(_) => [],
+    }
+}
+
+/// Returns (cached_items, fresh_items, had_cache, have_fresh, error) for one
+/// TMDB list endpoint. Fresh cache skips the network; stale cache is refreshed
+/// while still serving the cached copy as immediate/offline fallback.
+fn stream_fetch_page_pair(path: str, kind: str, max: u64, key: str, lang: str, meta_dir: str) -> (Vec<StreamMedia>, Vec<StreamMedia>, bool, bool, str) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let (body, expiry) = tmdb_cache_raw(path.clone(), lang.clone(), meta_dir.clone())
+    let cached: Vec<StreamMedia> = []
+    let cached_ok = false
+    if !body.is_empty() {
+        match tmdb_decode_page(body) {
+            .Some(p) => {
+                cached = page_items(p, kind.clone(), max)
+                cached_ok = true
+            }
+            .None => (),
+        }
+    }
+    let fresh: Vec<StreamMedia> = []
+    let fresh_ok = false
+    let err = "".clone()
+    if cached_ok && expiry > cache_clock_now() {
+        fresh = cached.clone()
+        fresh_ok = true
+    } else {
+        match tmdb_get<TmdbPage>(path, key, lang, meta_dir) {
+            .Ok(p) => {
+                fresh = page_items(p, kind, max)
+                fresh_ok = true
+            }
+            .Err(e) => err = e,
+        }
+    }
+    (cached.clone(), fresh, cached_ok, fresh_ok, err)
 }
 
 pub fn fetch_stream_home(key: str, lang: str, history: Vec<StreamHistory>, meta_dir: str) -> Result<StreamHomeData, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
@@ -1273,15 +1555,43 @@ fn resolve_kinopoisk(tmdb_id: u64, imdb_id: str) -> str needs { http.Client } {
     "".clone()
 }
 
+@derive(std.Json)
+struct KinopoiskCache {
+    found: bool = false,
+    id: str = "",
+}
+
+/// Cached Kinopoisk lookup (positive 30 days / negative 7 days) so details and
+/// KinoHub source switching never block on repeated slow Wikidata queries.
+fn resolve_kinopoisk_cached(tmdb_id: u64, imdb_id: str, meta_dir: str) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let key = "${tmdb_id}|${imdb_id}".clone()
+    let now = cache_clock_now()
+    let (body, expiry) = meta_cache_read(meta_dir.clone(), "kinopoisk", key.clone())
+    if !body.is_empty() && expiry > now {
+        match (try std.json.decode<KinopoiskCache>(body)) {
+            .Ok(c) => return if c.found { c.id.clone() } else { "".clone() },
+            .Err(_) => (),
+        }
+    }
+    let id = resolve_kinopoisk(tmdb_id, imdb_id)
+    let found = !id.is_empty()
+    let ttl = if found { 2_592_000u64 } else { 604_800u64 }
+    let cached = KinopoiskCache { found, id: id.clone() }
+    meta_cache_write(meta_dir, "kinopoisk", key, std.json.encode<KinopoiskCache>(cached), now + ttl)
+    id
+}
+
 pub struct StreamDetailsResult {
     pub details: StreamDetails = StreamDetails {},
     pub episodes: Vec<TmdbEpisode> = [],
 }
 
-pub fn fetch_stream_details(media: StreamMedia, key: str, lang: str, meta_dir: str) -> Result<StreamDetailsResult, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+/// Fetches the main details payload (base + credits/videos/recommendations/similar/external IDs)
+/// without waiting on collection, Kinopoisk or season episodes.
+pub fn fetch_stream_base_details(media: StreamMedia, key: str, lang: str, meta_dir: str) -> Result<StreamDetails, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
     let kind = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
     let path = "/${kind}/${media.id}?append_to_response=credits,videos,recommendations,similar,external_ids"
-    let raw: StreamDetails = match tmdb_get<StreamDetails>(path, key.clone(), lang.clone(), meta_dir.clone()) {
+    let raw: StreamDetails = match tmdb_get<StreamDetails>(path, key, lang, meta_dir) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1308,6 +1618,12 @@ pub fn fetch_stream_details(media: StreamMedia, key: str, lang: str, meta_dir: s
     }
     d.recommendations = TmdbPage { results: page_items(d.recommendations, kind.clone(), 18u64) }
     d.similar = TmdbPage { results: page_items(d.similar, kind.clone(), 18u64) }
+    .Ok(d)
+}
+
+pub fn fetch_stream_details(media: StreamMedia, key: str, lang: str, meta_dir: str) -> Result<StreamDetailsResult, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let kind = if media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+    let d = fetch_stream_base_details(media.clone(), key.clone(), lang.clone(), meta_dir.clone())?
     // Collection for movies.
     if kind == "movie" {
         if d.belongs_to_collection is .Some(c) {
@@ -1323,7 +1639,7 @@ pub fn fetch_stream_details(media: StreamMedia, key: str, lang: str, meta_dir: s
                 }
             }
         }
-        d.kinopoisk_id = resolve_kinopoisk(media.id, d.external_ids.imdb_id.clone())
+        d.kinopoisk_id = resolve_kinopoisk_cached(media.id, d.external_ids.imdb_id.clone(), meta_dir.clone())
     }
     let episodes: Vec<TmdbEpisode> = []
     if kind == "tv" {
@@ -1641,6 +1957,7 @@ pub enum StreamReq {
     LoadNetflix { key: str, lang: str, force: bool },
     Search { key: str, lang: str, query: str },
     LoadDetails { key: str, lang: str, media: StreamMedia },
+    ResolveKinopoisk { media: StreamMedia, lang: str, imdb_id: str },
     LoadSeason { key: str, lang: str, tv_id: u64, season: u64 },
     EnrichServe { key: str, lang: str },
     ResolveAi { key: str, lang: str, suggestions: Vec<AiSuggestion> },
@@ -1665,28 +1982,150 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
                 }
             }
             StreamReq.LoadHome { key, lang, history } => {
-                match fetch_stream_home(key.clone(), lang.clone(), history, meta_dir.clone()) {
-                    .Ok(d) => {
-                        let _ = evts.send(AppEvent.StreamHomeLoaded {
-                            ok: true,
-                            trending_movies: d.trending_movies,
-                            trending_tv: d.trending_tv,
-                            top_rated: d.top_rated,
-                            recommended: d.recommended,
-                            error: "".clone(),
-                        })
+                let any_ok = false
+                let first_err = "".clone()
+                // Row 0: Trending Movies
+                let r0 = stream_fetch_page_pair("/trending/movie/week".clone(), "movie".clone(), 20u64, key.clone(), lang.clone(), meta_dir.clone())
+                if r0.2 { let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: true, row: 0u64, items: r0.0.clone(), error: "".clone() }) }
+                if r0.3 {
+                    any_ok = true
+                    if !r0.2 || !stream_media_list_same(r0.0.clone(), r0.1.clone()) {
+                        let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: true, row: 0u64, items: r0.1.clone(), error: "".clone() })
                     }
-                    .Err(error) => {
-                        let _ = evts.send(AppEvent.StreamHomeLoaded {
-                            ok: false, trending_movies: [], trending_tv: [], top_rated: [], recommended: [], error,
-                        })
+                } else if !r0.2 {
+                    if first_err.is_empty() { first_err = r0.4.clone() }
+                    let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: false, row: 0u64, items: [], error: r0.4.clone() })
+                }
+                let tm = if !r0.1.is_empty() { r0.1.clone() } else { r0.0.clone() }
+                // Row 1: Trending TV
+                let r1 = stream_fetch_page_pair("/trending/tv/week".clone(), "tv".clone(), 20u64, key.clone(), lang.clone(), meta_dir.clone())
+                if r1.2 { let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: true, row: 1u64, items: r1.0.clone(), error: "".clone() }) }
+                if r1.3 {
+                    any_ok = true
+                    if !r1.2 || !stream_media_list_same(r1.0.clone(), r1.1.clone()) {
+                        let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: true, row: 1u64, items: r1.1.clone(), error: "".clone() })
+                    }
+                } else if !r1.2 {
+                    if first_err.is_empty() { first_err = r1.4.clone() }
+                    let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: false, row: 1u64, items: [], error: r1.4.clone() })
+                }
+                // Row 2: Top Rated (interleave movies + TV)
+                let pm = stream_fetch_page_pair("/movie/top_rated?page=1".clone(), "movie".clone(), 14u64, key.clone(), lang.clone(), meta_dir.clone())
+                let pt = stream_fetch_page_pair("/tv/top_rated?page=1".clone(), "tv".clone(), 14u64, key.clone(), lang.clone(), meta_dir.clone())
+                let top_cached: Vec<StreamMedia> = []
+                for i in 0..14u64 {
+                    if i < pm.0.len() { top_cached.push(pm.0[i].clone()) }
+                    if i < pt.0.len() { top_cached.push(pt.0[i].clone()) }
+                }
+                let top_fresh: Vec<StreamMedia> = []
+                for i in 0..14u64 {
+                    if i < pm.1.len() { top_fresh.push(pm.1[i].clone()) }
+                    if i < pt.1.len() { top_fresh.push(pt.1[i].clone()) }
+                }
+                if top_cached.len() > 0u64 {
+                    let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: true, row: 2u64, items: top_cached.clone(), error: "".clone() })
+                }
+                if top_fresh.len() > 0u64 {
+                    any_ok = true
+                    if !stream_media_list_same(top_cached.clone(), top_fresh.clone()) {
+                        let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: true, row: 2u64, items: top_fresh.clone(), error: "".clone() })
+                    }
+                } else if top_cached.len() == 0u64 {
+                    let te = if !pm.4.is_empty() { pm.4.clone() } else { pt.4.clone() }
+                    if first_err.is_empty() { first_err = te.clone() }
+                    let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: false, row: 2u64, items: [], error: te })
+                }
+                let top_rated = if top_fresh.len() > 0u64 { top_fresh.clone() } else { top_cached.clone() }
+                // Row 3: Recommended (history based; cache first, then refresh)
+                let rec_cached: Vec<StreamMedia> = []
+                let rec_fresh: Vec<StreamMedia> = []
+                let seen_sources = 0u64
+                for h in history {
+                    if seen_sources >= 2u64 { break }
+                    let hkind = if h.media.media_type == "tv" { "tv".clone() } else { "movie".clone() }
+                    let rpath = if hkind == "tv" { "/tv/${h.media.id}/recommendations" } else { "/movie/${h.media.id}/recommendations" }
+                    let pr = stream_fetch_page_pair(rpath.clone(), hkind.clone(), 14u64, key.clone(), lang.clone(), meta_dir.clone())
+                    if pr.2 { merge_unique(mut rec_cached, pr.0.clone(), 24u64) }
+                    if pr.3 {
+                        merge_unique(mut rec_fresh, pr.1.clone(), 24u64)
+                        seen_sources += 1u64
+                    } else if !pr.2 {
+                        let apath = if hkind == "tv" { "/tv/${h.media.id}/similar" } else { "/movie/${h.media.id}/similar" }
+                        let pa = stream_fetch_page_pair(apath, hkind.clone(), 14u64, key.clone(), lang.clone(), meta_dir.clone())
+                        if pa.2 { merge_unique(mut rec_cached, pa.0.clone(), 24u64) }
+                        if pa.3 {
+                            merge_unique(mut rec_fresh, pa.1.clone(), 24u64)
+                            seen_sources += 1u64
+                        }
+                    } else {
+                        seen_sources += 1u64
                     }
                 }
+                if rec_cached.len() > 0u64 {
+                    let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: true, row: 3u64, items: rec_cached.clone(), error: "".clone() })
+                }
+                if rec_fresh.len() == 0u64 {
+                    // New accounts / failed history lookup: fill from trending + top rated.
+                    merge_unique(mut rec_fresh, tm.clone(), 20u64)
+                    merge_unique(mut rec_fresh, top_rated.clone(), 20u64)
+                }
+                if rec_fresh.len() > 0u64 {
+                    any_ok = true
+                    if rec_cached.len() == 0u64 || !stream_media_list_same(rec_cached.clone(), rec_fresh.clone()) {
+                        let _ = evts.send(AppEvent.StreamHomeRowLoaded { ok: true, row: 3u64, items: rec_fresh.clone(), error: "".clone() })
+                    }
+                }
+                let _ = evts.send(AppEvent.StreamHomeDone {
+                    ok: any_ok,
+                    error: if any_ok && !first_err.is_empty() { "Some Discover rows could not be refreshed: ${first_err}".clone() } else if !any_ok { if first_err.is_empty() { "Could not load TMDB discover feed".clone() } else { first_err } } else { "".clone() },
+                })
             }
             StreamReq.LoadBrowse { key, lang, kind } => {
-                match fetch_stream_browse(key.clone(), lang.clone(), kind, meta_dir.clone()) {
-                    .Ok(items) => { let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: true, kind, items, error: "".clone() }) }
-                    .Err(error) => { let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: false, kind, items: [], error }) }
+                let (base, mkind) = stream_browse_base(kind)
+                let p1_path = stream_browse_path(base.clone(), 1u64)
+                let p2_path = stream_browse_path(base, 2u64)
+                let cached_p1: Vec<StreamMedia> = match stream_peek_page(p1_path.clone(), lang.clone(), meta_dir.clone()) {
+                    .Some(p) => page_items(p, mkind.clone(), 20u64),
+                    .None => [],
+                }
+                let cached_p2: Vec<StreamMedia> = match stream_peek_page(p2_path.clone(), lang.clone(), meta_dir.clone()) {
+                    .Some(p) => page_items(p, mkind.clone(), 20u64),
+                    .None => [],
+                }
+                let cached_all: Vec<StreamMedia> = []
+                merge_unique(mut cached_all, cached_p1.clone(), 40u64)
+                merge_unique(mut cached_all, cached_p2.clone(), 40u64)
+                if cached_all.len() > 0u64 {
+                    let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: true, kind, items: cached_all.clone(), done: false, error: "".clone() })
+                }
+                match tmdb_get<TmdbPage>(p1_path, key.clone(), lang.clone(), meta_dir.clone()) {
+                    .Ok(p1) => {
+                        let page1 = page_items(p1, mkind.clone(), 20u64)
+                        let mid: Vec<StreamMedia> = []
+                        merge_unique(mut mid, page1.clone(), 40u64)
+                        merge_unique(mut mid, cached_p2.clone(), 40u64)
+                        if cached_all.len() == 0u64 || !stream_media_list_same(cached_all.clone(), mid.clone()) {
+                            let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: true, kind, items: mid.clone(), done: false, error: "".clone() })
+                        }
+                        match tmdb_get<TmdbPage>(p2_path, key.clone(), lang.clone(), meta_dir.clone()) {
+                            .Ok(p2) => {
+                                let all: Vec<StreamMedia> = []
+                                merge_unique(mut all, page1, 40u64)
+                                merge_unique(mut all, page_items(p2, mkind.clone(), 20u64), 40u64)
+                                let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: true, kind, items: all, done: true, error: "".clone() })
+                            }
+                            .Err(e) => {
+                                let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: true, kind, items: mid, done: true, error: e })
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        if cached_all.len() > 0u64 {
+                            let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: true, kind, items: cached_all, done: true, error: e })
+                        } else {
+                            let _ = evts.send(AppEvent.StreamBrowseLoaded { ok: false, kind, items: [], done: true, error: e })
+                        }
+                    }
                 }
             }
             StreamReq.LoadNetflix { key, lang, force } => {
@@ -1696,24 +2135,127 @@ pub fn stream_worker(reqs: std.sync.Channel<StreamReq>, move evts: std.sync.Sink
                 }
             }
             StreamReq.Search { key, lang, query } => {
-                match fetch_stream_search(key.clone(), lang.clone(), query.clone(), meta_dir.clone()) {
-                    .Ok(items) => { let _ = evts.send(AppEvent.StreamSearchDone { ok: true, query, items, error: "".clone() }) }
-                    .Err(error) => { let _ = evts.send(AppEvent.StreamSearchDone { ok: false, query, items: [], error }) }
+                let base = stream_search_base(query.clone())
+                let p1_path = "${base}&page=1".clone()
+                let p2_path = "${base}&page=2".clone()
+                let cached_p1: Vec<StreamMedia> = match stream_peek_page(p1_path.clone(), lang.clone(), meta_dir.clone()) {
+                    .Some(p) => stream_search_items(p, 40u64),
+                    .None => [],
+                }
+                let cached_p2: Vec<StreamMedia> = match stream_peek_page(p2_path.clone(), lang.clone(), meta_dir.clone()) {
+                    .Some(p) => stream_search_items(p, 40u64),
+                    .None => [],
+                }
+                let cached_all: Vec<StreamMedia> = []
+                merge_search_results(mut cached_all, cached_p1.clone(), 40u64)
+                merge_search_results(mut cached_all, cached_p2.clone(), 40u64)
+                if cached_all.len() > 0u64 {
+                    let _ = evts.send(AppEvent.StreamSearchDone { ok: true, query: query.clone(), items: cached_all.clone(), done: false, error: "".clone() })
+                }
+                match tmdb_get<TmdbPage>(p1_path, key.clone(), lang.clone(), meta_dir.clone()) {
+                    .Ok(p1) => {
+                        let page1 = stream_search_items(p1, 40u64)
+                        let mid: Vec<StreamMedia> = []
+                        merge_search_results(mut mid, page1.clone(), 40u64)
+                        merge_search_results(mut mid, cached_p2.clone(), 40u64)
+                        if cached_all.len() == 0u64 || !stream_media_list_same(cached_all.clone(), mid.clone()) {
+                            let _ = evts.send(AppEvent.StreamSearchDone { ok: true, query: query.clone(), items: mid.clone(), done: false, error: "".clone() })
+                        }
+                        match tmdb_get<TmdbPage>(p2_path, key.clone(), lang.clone(), meta_dir.clone()) {
+                            .Ok(p2) => {
+                                let all: Vec<StreamMedia> = []
+                                merge_search_results(mut all, page1, 40u64)
+                                merge_search_results(mut all, stream_search_items(p2, 40u64), 40u64)
+                                let _ = evts.send(AppEvent.StreamSearchDone { ok: true, query: query.clone(), items: all, done: true, error: "".clone() })
+                            }
+                            .Err(e) => {
+                                let _ = evts.send(AppEvent.StreamSearchDone { ok: true, query: query.clone(), items: mid, done: true, error: e })
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        if cached_all.len() > 0u64 {
+                            let _ = evts.send(AppEvent.StreamSearchDone { ok: true, query: query.clone(), items: cached_all, done: true, error: e })
+                        } else {
+                            let _ = evts.send(AppEvent.StreamSearchDone { ok: false, query: query.clone(), items: [], done: true, error: e })
+                        }
+                    }
                 }
             }
             StreamReq.LoadDetails { key, lang, media } => {
-                match fetch_stream_details(media.clone(), key.clone(), lang.clone(), meta_dir.clone()) {
-                    .Ok(res) => {
-                        let _ = evts.send(AppEvent.StreamDetailsLoaded {
-                            ok: true, media, details: res.details, episodes: res.episodes, error: "".clone(),
-                        })
+                let tv = media.media_type == "tv"
+                let cached_episodes: Vec<TmdbEpisode> = []
+                let cached_details = StreamDetails {}
+                let has_snap = false
+                match stream_details_snapshot_load(media.clone(), lang.clone(), meta_dir.clone()) {
+                    .Some(snap) => {
+                        has_snap = true
+                        cached_episodes = snap.episodes.clone()
+                        cached_details = snap.details.clone()
+                    }
+                    .None => (),
+                }
+                match fetch_stream_base_details(media.clone(), key.clone(), lang.clone(), meta_dir.clone()) {
+                    .Ok(base) => {
+                        let d = stream_details_merge_media(base, media.clone())
+                        if has_snap { d = stream_details_merge_extras(d, cached_details.clone()) }
+                        let _ = evts.send(AppEvent.StreamDetailsLoaded { ok: true, media: media.clone(), details: d.clone(), error: "".clone() })
+                        stream_details_snapshot_save(media.clone(), d.clone(), cached_episodes.clone(), lang.clone(), meta_dir.clone())
+                        if tv {
+                            match tmdb_get<TmdbSeasonDetails>("/tv/${media.id}/season/1", key.clone(), lang.clone(), meta_dir.clone()) {
+                                .Ok(s) => {
+                                    let eps = s.episodes
+                                    let _ = evts.send(AppEvent.StreamSeasonLoaded { ok: true, tv_id: media.id, season: 1u64, episodes: eps.clone(), error: "".clone() })
+                                    stream_details_snapshot_save(media.clone(), d.clone(), eps, lang.clone(), meta_dir.clone())
+                                }
+                                .Err(e) => {
+                                    let _ = evts.send(AppEvent.StreamSeasonLoaded { ok: false, tv_id: media.id, season: 1u64, episodes: [], error: e })
+                                }
+                            }
+                        } else {
+                            let col_ref = d.belongs_to_collection.clone()
+                            if col_ref is .Some(c) && c.id > 0u64 {
+                                match tmdb_get<TmdbCollection>("/collection/${c.id}", key.clone(), lang.clone(), meta_dir.clone()) {
+                                    .Ok(col) => {
+                                        let cname = if col.name.is_empty() { c.name.clone() } else { col.name.clone() }
+                                        let citems = page_items(TmdbPage { results: col.parts }, "movie".clone(), 16u64)
+                                        d.collection_id = c.id
+                                        d.collection_name = cname.clone()
+                                        d.collection_items = citems.clone()
+                                        let _ = evts.send(AppEvent.StreamDetailsCollection { ok: true, media: media.clone(), collection_name: cname, collection_items: citems, error: "".clone() })
+                                        stream_details_snapshot_save(media.clone(), d.clone(), cached_episodes.clone(), lang.clone(), meta_dir.clone())
+                                    }
+                                    .Err(e) => {
+                                        let _ = evts.send(AppEvent.StreamDetailsCollection { ok: false, media: media.clone(), collection_name: d.collection_name.clone(), collection_items: d.collection_items.clone(), error: e })
+                                    }
+                                }
+                            } else {
+                                let _ = evts.send(AppEvent.StreamDetailsCollection { ok: true, media: media.clone(), collection_name: d.collection_name.clone(), collection_items: d.collection_items.clone(), error: "".clone() })
+                            }
+                        }
                     }
                     .Err(error) => {
-                        let _ = evts.send(AppEvent.StreamDetailsLoaded {
-                            ok: false, media, details: StreamDetails {}, episodes: [], error,
-                        })
+                        let _ = evts.send(AppEvent.StreamDetailsLoaded { ok: false, media, details: StreamDetails {}, error })
                     }
                 }
+            }
+            StreamReq.ResolveKinopoisk { media, lang, imdb_id } => {
+                let kp = resolve_kinopoisk_cached(media.id, imdb_id, meta_dir.clone())
+                let ok = !kp.is_empty()
+                if ok {
+                    match stream_details_snapshot_load(media.clone(), lang.clone(), meta_dir.clone()) {
+                        .Some(snap) => {
+                            let d = snap.details.clone()
+                            d.kinopoisk_id = kp.clone()
+                            stream_details_snapshot_save(media.clone(), d, snap.episodes, lang, meta_dir)
+                        }
+                        .None => (),
+                    }
+                }
+                let _ = evts.send(AppEvent.StreamDetailsKinopoisk {
+                    ok, media_id: media.id, kinopoisk_id: kp,
+                    error: if ok { "".clone() } else { "No Kinopoisk ID found".clone() },
+                })
             }
             StreamReq.LoadSeason { key, lang, tv_id, season } => {
                 match fetch_stream_season(tv_id, season, key.clone(), lang.clone(), meta_dir.clone()) {
@@ -1790,6 +2332,58 @@ test "ai resolved json roundtrip and suggestion dedupe" {
     assert all.len() == 2u64
     assert all[0u64].title == "Fight Club"
     assert all[1u64].title == "The Northman"
+}
+
+test "stream details summary, merge and snapshot helpers" {
+    let media = StreamMedia {
+        id: 550u64,
+        media_type: "movie".clone(),
+        title: "Fight Club".clone(),
+        overview: "Insomniac office worker".clone(),
+        poster_path: "/p.jpg".clone(),
+        vote_average: 8.4,
+        release_date: "1999-10-15".clone(),
+    }
+    let shell = stream_details_from_media(media.clone())
+    assert shell.id == 550u64 && shell.media_type == "movie" && shell.title == "Fight Club"
+    assert shell.overview == "Insomniac office worker" && shell.poster_path == "/p.jpg"
+    let loaded = StreamDetails {
+        id: 550u64,
+        media_type: "movie".clone(),
+        credits: TmdbCredits { cast: [TmdbCast { name: "Brad Pitt".clone() }], crew: [] },
+        collection_id: 10u64,
+        collection_name: "Club Collection".clone(),
+        collection_items: [media.clone()],
+        kinopoisk_id: "406".clone(),
+        trailer_key: "abc".clone(),
+        ..StreamDetails {}
+    }
+    let merged = stream_details_merge_media(loaded.clone(), media.clone())
+    assert merged.title == "Fight Club" && merged.overview == "Insomniac office worker"
+    assert merged.poster_path == "/p.jpg" && merged.release_date == "1999-10-15"
+    let base = StreamDetails {
+        id: 550u64,
+        media_type: "movie".clone(),
+        title: "Fight Club".clone(),
+        recommendations: TmdbPage { results: [media.clone()] },
+        ..StreamDetails {}
+    }
+    let extras = stream_details_merge_extras(base.clone(), loaded.clone())
+    assert extras.collection_id == 10u64 && extras.collection_name == "Club Collection"
+    assert extras.collection_items.len() == 1u64 && extras.kinopoisk_id == "406"
+    assert extras.trailer_key == "abc" && extras.credits.cast.len() == 1u64
+    assert extras.recommendations.results.len() == 1u64
+    let snap = StreamDetailsSnapshot {
+        id: 550u64,
+        media_type: "movie".clone(),
+        details: extras.clone(),
+        episodes: [TmdbEpisode { episode_number: 1u64, name: "Pilot".clone() }],
+        saved_at: 123u64,
+    }
+    let enc = std.json.encode<StreamDetailsSnapshot>(snap.clone())
+    let dec: StreamDetailsSnapshot = std.json.decode<StreamDetailsSnapshot>(enc) ?? StreamDetailsSnapshot {}
+    assert dec.id == 550u64 && dec.media_type == "movie" && dec.saved_at == 123u64
+    assert dec.details.collection_name == "Club Collection" && dec.episodes.len() == 1u64
 }
 
 test "stream media metadata parsing" {

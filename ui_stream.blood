@@ -16,14 +16,41 @@ fn stream_art(mut v: ui.View<Msg>, key: str, symbol: str, w: f32, h: f32, radius
     }
 }
 
+fn stream_img_failed(s: AppState, key: str) -> bool {
+    for t in s.stream_imgs {
+        if t.key == key && t.state == 3u64 { return true }
+    }
+    false
+}
+
+fn skel_wave(ticks: u64, seed: u64) -> f32 {
+    let p = (ticks + (seed % 7u64) * 2u64) % 24u64
+    let raw: f32 = if p < 12u64 { p.to_f32() / 12.0 } else { (24u64 - p).to_f32() / 12.0 }
+    0.13 + raw * 0.20
+}
+
+fn skel_color(ticks: u64, seed: u64) -> ui.Color {
+    ui.Color.mix_srgb(c_card(), c_border_hi(), skel_wave(ticks, seed))
+}
+
+fn skeleton_box(ticks: u64, key: str, w: f32, h: f32, radius: f32, seed: u64, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(skel_color(ticks, seed)), radius, animate: true })
+    v.col(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: st }) { mut _v => {} }
+}
+
 fn stream_poster_box(s: AppState, path: str, w: f32, h: f32, radius: f32, key: str, mut v: ui.View<Msg>) {
     if !path.is_empty() {
-        match stream_img(s, "p:${path}") {
+        let k = "p:${path}".clone()
+        match stream_img(s, k.clone()) {
             .Some(img) => {
                 poster_card(mut v, key, img, w, h, radius)
                 return
             }
             .None => (),
+        }
+        if !stream_img_failed(s, k) {
+            skeleton_box(s.ticks, key, w, h, radius, path.len(), mut v)
+            return
         }
     }
     stream_art(mut v, key, "video.fill", w, h, radius, c_card_hover(), c_faint())
@@ -31,12 +58,17 @@ fn stream_poster_box(s: AppState, path: str, w: f32, h: f32, radius: f32, key: s
 
 fn stream_backdrop_box(s: AppState, path: str, w: f32, h: f32, radius: f32, key: str, mut v: ui.View<Msg>) {
     if !path.is_empty() {
-        match stream_img(s, "b:${path}") {
+        let k = "b:${path}".clone()
+        match stream_img(s, k.clone()) {
             .Some(img) => {
                 poster_card(mut v, key, img, w, h, radius)
                 return
             }
             .None => (),
+        }
+        if !stream_img_failed(s, k) {
+            skeleton_box(s.ticks, key, w, h, radius, path.len() + 3u64, mut v)
+            return
         }
     }
     stream_art(mut v, key, "play.circle", w, h, radius, c_panel(), c_accent2())
@@ -44,12 +76,17 @@ fn stream_backdrop_box(s: AppState, path: str, w: f32, h: f32, radius: f32, key:
 
 fn stream_profile_box(s: AppState, path: str, w: f32, h: f32, radius: f32, key: str, mut v: ui.View<Msg>) {
     if !path.is_empty() {
-        match stream_img(s, "c:${path}") {
+        let k = "c:${path}".clone()
+        match stream_img(s, k.clone()) {
             .Some(img) => {
                 poster_card(mut v, key, img, w, h, radius)
                 return
             }
             .None => (),
+        }
+        if !stream_img_failed(s, k) {
+            skeleton_box(s.ticks, key, w, h, radius, path.len() + 5u64, mut v)
+            return
         }
     }
     stream_art(mut v, key, "star.fill", w, h, radius, c_card_hover(), c_faint())
@@ -283,6 +320,143 @@ fn stream_grid(s: AppState, items: Vec<StreamMedia>, prefix: str, max_items: u64
                 stream_card(s, item, card_w, "${prefix}_${idx}", popup_left, mut v)
             }
         }
+    }
+}
+
+fn stream_card_skeleton(ticks: u64, width: f32, key: str, mut v: ui.View<Msg>) {
+    let pw = width - 12.0
+    let ph = pw * 1.5
+    let card_h = ph + 46.0
+    let st = v.style(ui.Style {
+        bg: .Some(c_card()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 12.0,
+        pad: ui.Insets.xy(6.0, 6.0),
+        fade_enter: true,
+        animate: true,
+    })
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: card_h }, gap: 5.0, style: st }) { mut v =>
+        skeleton_box(ticks, "${key}_img", pw, ph, 8.0, 1u64, mut v)
+        skeleton_box(ticks, "${key}_t", pw * 0.72, 11.0, 4.0, 2u64, mut v)
+        skeleton_box(ticks, "${key}_m", pw * 0.46, 9.0, 4.0, 3u64, mut v)
+    }
+}
+
+fn stream_grid_skeleton_rows(s: AppState, rows: u64, prefix: str, mut v: ui.View<Msg>) {
+    if rows == 0u64 { return }
+    let vp_w = v.vp().w
+    let usable = vp_w - 194.0 - 44.0
+    let min_w = 132.0
+    let gap = 10.0
+    let fit_f = (usable + gap) / (min_w + gap)
+    let fit = if fit_f < 2.0 { 2u64 } else if fit_f > 12.0 { 12u64 } else { fit_f.to_u64() }
+    let cols = fit
+    let spread = (usable - (cols - 1u64).to_f32() * gap) / cols.to_f32()
+    let card_w = if spread < 118.0 { 118.0 } else if spread > 190.0 { 190.0 } else { spread }
+    for r in 0..rows {
+        v.row("${prefix}_r${r}", ui.Box { h: .Hug, gap: gap }) { mut v =>
+            for c in 0..cols {
+                stream_card_skeleton(s.ticks, card_w, "${prefix}_${r}_${c}", mut v)
+            }
+        }
+    }
+}
+
+fn draw_stream_row_skeleton(s: AppState, title: str, sub: str, symbol: str, prefix: str, rows: u64, mut v: ui.View<Msg>) {
+    v.col("row_sk_${prefix}", ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
+        stream_section_title(mut v, "row_sk_head_${prefix}", symbol, title, sub)
+        stream_grid_skeleton_rows(s, rows, "${prefix}_sk", mut v)
+    }
+}
+
+fn draw_stream_hero_skeleton(s: AppState, mut v: ui.View<Msg>) {
+    let t = s.ticks
+    let hero_st = v.style(ui.Style {
+        bg: .Some(c_panel()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 16.0,
+        pad: ui.Insets.all(12.0),
+        fade_enter: true,
+        animate: true,
+    })
+    v.row("hero_sk", ui.Box { h: .Hug, align: .Start, gap: 16.0, style: hero_st }) { mut v =>
+        skeleton_box(t, "hero_sk_bg", 440.0, 248.0, 12.0, 1u64, mut v)
+        v.col("hero_sk_info", ui.Box { h: .Fixed { pt: 248.0 }, gap: 9.0 }) { mut v =>
+            v.row("hero_sk_pills", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                skeleton_box(t, "hsk_pill1", 96.0, 24.0, 12.0, 2u64, mut v)
+                skeleton_box(t, "hsk_pill2", 66.0, 24.0, 12.0, 3u64, mut v)
+                skeleton_box(t, "hsk_pill3", 52.0, 24.0, 12.0, 4u64, mut v)
+            }
+            skeleton_box(t, "hero_sk_title", 340.0, 26.0, 6.0, 5u64, mut v)
+            skeleton_box(t, "hero_sk_genres", 210.0, 12.0, 4.0, 6u64, mut v)
+            skeleton_box(t, "hero_sk_ov1", 440.0, 12.0, 4.0, 7u64, mut v)
+            skeleton_box(t, "hero_sk_ov2", 400.0, 12.0, 4.0, 8u64, mut v)
+            skeleton_box(t, "hero_sk_ov3", 280.0, 12.0, 4.0, 9u64, mut v)
+            v.space()
+            v.row("hero_sk_actions", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                skeleton_box(t, "hsk_btn1", 126.0, 36.0, 9.0, 10u64, mut v)
+                skeleton_box(t, "hsk_btn2", 132.0, 34.0, 9.0, 11u64, mut v)
+                skeleton_box(t, "hsk_btn3", 108.0, 34.0, 9.0, 12u64, mut v)
+            }
+            v.row("hero_sk_carousel", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                skeleton_box(t, "hsk_dot1", 28.0, 28.0, 8.0, 13u64, mut v)
+                skeleton_box(t, "hsk_dot2", 42.0, 8.0, 4.0, 14u64, mut v)
+                skeleton_box(t, "hsk_dot3", 8.0, 8.0, 4.0, 15u64, mut v)
+                skeleton_box(t, "hsk_dot4", 8.0, 8.0, 4.0, 16u64, mut v)
+                v.space()
+                skeleton_box(t, "hsk_auto", 90.0, 10.0, 4.0, 17u64, mut v)
+            }
+        }
+    }
+}
+
+fn stream_cast_skeleton(s: AppState, key: str, mut v: ui.View<Msg>) {
+    let t = s.ticks
+    stream_section_title(mut v, "${key}_title", "star.fill", "Top Cast".clone(), "".clone())
+    v.row("${key}_row", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+        for i in 0..6u64 {
+            v.col("${key}_${i}", ui.Box { w: .Fixed { pt: 133.0 }, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                skeleton_box(t, "${key}_p${i}", 52.0, 72.0, 8.0, i + 1u64, mut v)
+                skeleton_box(t, "${key}_n${i}", 86.0, 10.0, 4.0, i + 2u64, mut v)
+                skeleton_box(t, "${key}_c${i}", 62.0, 9.0, 4.0, i + 3u64, mut v)
+            }
+        }
+    }
+}
+
+fn draw_episode_skeletons(s: AppState, prefix: str, count: u64, mut v: ui.View<Msg>) {
+    let t = s.ticks
+    for i in 0..count {
+        let st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0), animate: true })
+        v.row("${prefix}_${i}", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: st }) { mut v =>
+            skeleton_box(t, "${prefix}_num${i}", 46.0, 48.0, 8.0, i + 1u64, mut v)
+            v.col("${prefix}_main${i}", ui.Box { h: .Hug, gap: 5.0 }) { mut v =>
+                skeleton_box(t, "${prefix}_nm${i}", 220.0, 12.0, 4.0, i + 2u64, mut v)
+                skeleton_box(t, "${prefix}_meta${i}", 130.0, 9.0, 4.0, i + 3u64, mut v)
+                skeleton_box(t, "${prefix}_ov${i}", 360.0, 9.0, 4.0, i + 4u64, mut v)
+            }
+            v.space()
+            skeleton_box(t, "${prefix}_w${i}", 74.0, 30.0, 8.0, i + 5u64, mut v)
+            skeleton_box(t, "${prefix}_ws${i}", 88.0, 30.0, 8.0, i + 6u64, mut v)
+        }
+    }
+}
+
+fn stream_warning_banner(mut v: ui.View<Msg>, key: str, text: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(c_warn().scale_alpha(0.10)),
+        border_w: 1.0,
+        border: .Some(c_warn().scale_alpha(0.35)),
+        radius: 10.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+    })
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 8.0, style: st }) { mut v =>
+        v.system_symbol("${key}_ic", "exclamationmark.triangle.fill", 15.0, 12.0, 1u8, ui.IconTint.Color { color: c_warn() })
+        v.text("${key}_t", truncate(text, 130u64), ts(mut v, 11.5, ui.FACE_MEDIUM, c_warn()))
+        v.space()
+        action_button(mut v, "${key}_btn", "arrow.clockwise", label, .Hug, 28.0, 1u64, move msg)
     }
 }
 
@@ -736,7 +910,16 @@ fn draw_ai_picks(s: AppState, mut v: ui.View<Msg>) {
 
 fn draw_stream_home(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
-    let sub = if s.stream_loading { "Loading trending titles..." } else { "Trending this week from TMDB  ·  ${s.stream_data.lang}" }
+    let loading = s.stream_loading || s.stream_home_pending
+    let any_data = s.stream_trending_movies.len() > 0u64 || s.stream_trending_tv.len() > 0u64
+        || s.stream_top_rated.len() > 0u64 || s.stream_recommended.len() > 0u64
+    let sub = if loading && any_data {
+        "Refreshing in the background  -  showing cached rows from TMDB  -  ${s.stream_data.lang}".clone()
+    } else if loading {
+        "Loading trending titles from TMDB...".clone()
+    } else {
+        "Trending this week from TMDB  -  ${s.stream_data.lang}".clone()
+    }
     v.col("stream_home", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
         v.row("sh_head", ui.Box { h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 9.0) }) { mut v =>
             icon_tile(mut v, "sh_ic", "sparkles", c_accent().scale_alpha(0.13), c_accent2(), 38.0, 10.0)
@@ -745,14 +928,19 @@ fn draw_stream_home(s: AppState, mut v: ui.View<Msg>) {
                 v.text("sh_s", sub, ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
             }
             v.space()
+            if loading { ui.kit.spinner(mut v, "sh_spin", 16.0, c_accent2()) }
             action_button(mut v, "sh_refresh", "arrow.clockwise", "Refresh", .Hug, 34.0, 1u64, .StreamRefreshHome)
         }
-        if s.stream_loading && !s.stream_home_loaded {
-            v.col("sh_loading", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-                ui.kit.spinner(mut v, "sh_spin", 28.0, c_accent2())
-                v.text("sh_load_txt", "Loading TMDB discover feed...", ts(mut v, 13.0, ui.FACE_MEDIUM, c_muted()))
+        if loading && !any_data {
+            v.scroll("sh_sk_scroll", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                draw_stream_hero_skeleton(s, mut v)
+                draw_stream_row_skeleton(s, "Recommended for you".clone(), "".clone(), "sparkles", "rec", 1u64, mut v)
+                draw_stream_row_skeleton(s, "Trending Movies".clone(), "".clone(), "video.fill", "trm", 1u64, mut v)
+                draw_stream_row_skeleton(s, "Trending TV Shows".clone(), "".clone(), "display", "trt", 1u64, mut v)
+                draw_stream_row_skeleton(s, "Top Rated".clone(), "".clone(), "star.fill", "top", 1u64, mut v)
+                v.spacer("sh_sk_bottom", .Fill, .Fixed { pt: 10.0 })
             }
-        } else if !s.stream_error.is_empty() && !s.stream_home_loaded {
+        } else if !loading && !any_data && !s.stream_error.is_empty() {
             v.col("sh_error", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(40.0, 20.0) }) { mut v =>
                 icon_tile(mut v, "sh_err_ic", "exclamationmark.triangle.fill", c_warn().scale_alpha(0.13), c_warn(), 48.0, 13.0)
                 v.text("sh_err_t", "Could not load the discover feed", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
@@ -764,15 +952,36 @@ fn draw_stream_home(s: AppState, mut v: ui.View<Msg>) {
                 let vis_movies = stream_filter_not_interested(s.stream_data.clone(), s.stream_trending_movies.clone())
                 let vis_top = stream_filter_not_interested(s.stream_data.clone(), s.stream_top_rated.clone())
                 let vis_rec = stream_filter_not_interested(s.stream_data.clone(), s.stream_recommended.clone())
+                if !s.stream_error.is_empty() && any_data {
+                    stream_warning_banner(mut v, "sh_warn", s.stream_error.clone(), "Retry", .StreamRefreshHome)
+                }
                 if vis_movies.len() > 0u64 {
                     draw_stream_hero(s, mut v)
+                } else if loading && (s.stream_home_row_bits & 1u64) == 0u64 {
+                    draw_stream_hero_skeleton(s, mut v)
                 }
                 draw_ai_picks(s, mut v)
-                draw_stream_row(s, "Recommended for you".clone(), "Popular picks and your watch history".clone(), "sparkles", vis_rec, "rec", mut v)
-                draw_stream_row(s, "Trending Movies".clone(), "This week".clone(), "video.fill", vis_movies.clone(), "trm", mut v)
-                draw_stream_row(s, "Trending TV Shows".clone(), "This week".clone(), "display", s.stream_trending_tv.clone(), "trt", mut v)
-                draw_stream_row(s, "Top Rated".clone(), "All-time favourites".clone(), "star.fill", vis_top.clone(), "top", mut v)
-                if vis_movies.len() == 0u64 && s.stream_trending_tv.len() == 0u64 && vis_rec.len() == 0u64 && vis_top.len() == 0u64 {
+                if vis_rec.len() > 0u64 {
+                    draw_stream_row(s, "Recommended for you".clone(), "Popular picks and your watch history".clone(), "sparkles", vis_rec, "rec", mut v)
+                } else if loading && (s.stream_home_row_bits & 8u64) == 0u64 {
+                    draw_stream_row_skeleton(s, "Recommended for you".clone(), "".clone(), "sparkles", "rec", 1u64, mut v)
+                }
+                if vis_movies.len() > 0u64 {
+                    draw_stream_row(s, "Trending Movies".clone(), "This week".clone(), "video.fill", vis_movies.clone(), "trm", mut v)
+                } else if loading && (s.stream_home_row_bits & 1u64) == 0u64 {
+                    draw_stream_row_skeleton(s, "Trending Movies".clone(), "".clone(), "video.fill", "trm", 1u64, mut v)
+                }
+                if s.stream_trending_tv.len() > 0u64 {
+                    draw_stream_row(s, "Trending TV Shows".clone(), "This week".clone(), "display", s.stream_trending_tv.clone(), "trt", mut v)
+                } else if loading && (s.stream_home_row_bits & 2u64) == 0u64 {
+                    draw_stream_row_skeleton(s, "Trending TV Shows".clone(), "".clone(), "display", "trt", 1u64, mut v)
+                }
+                if vis_top.len() > 0u64 {
+                    draw_stream_row(s, "Top Rated".clone(), "All-time favourites".clone(), "star.fill", vis_top.clone(), "top", mut v)
+                } else if loading && (s.stream_home_row_bits & 4u64) == 0u64 {
+                    draw_stream_row_skeleton(s, "Top Rated".clone(), "".clone(), "star.fill", "top", 1u64, mut v)
+                }
+                if !loading && vis_movies.len() == 0u64 && s.stream_trending_tv.len() == 0u64 && vis_rec.len() == 0u64 && vis_top.len() == 0u64 {
                     if s.stream_trending_movies.len() == 0u64 && s.stream_trending_tv.len() == 0u64 {
                         v.text("sh_empty", "No titles returned by TMDB yet. Press Refresh or check your API key in Settings.", ts(mut v, 12.5, ui.FACE_REGULAR, c_muted()))
                     } else {
@@ -806,14 +1015,15 @@ fn draw_stream_browse(s: AppState, mut v: ui.View<Msg>) {
                 v.text("sb_s", desc, ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
             }
             v.space()
+            if s.stream_loading { ui.kit.spinner(mut v, "sb_spin", 16.0, c_accent2()) }
             action_button(mut v, "sb_refresh", "arrow.clockwise", "Refresh", .Hug, 34.0, 1u64, .StreamRetryBrowse)
         }
-        if s.stream_loading {
-            v.col("sb_loading", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-                ui.kit.spinner(mut v, "sb_spin", 28.0, c_accent2())
-                v.text("sb_load_txt", "Loading ${title} from TMDB...", ts(mut v, 13.0, ui.FACE_MEDIUM, c_muted()))
+        if s.stream_loading && s.stream_browse.is_empty() && s.stream_error.is_empty() {
+            v.scroll("sb_sk_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+                stream_grid_skeleton_rows(s, 3u64, "sb_skeleton", mut v)
+                v.spacer("sb_sk_bottom", .Fill, .Fixed { pt: 10.0 })
             }
-        } else if !s.stream_error.is_empty() {
+        } else if !s.stream_loading && s.stream_browse.is_empty() && !s.stream_error.is_empty() {
             v.col("sb_error", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(40.0, 20.0) }) { mut v =>
                 icon_tile(mut v, "sb_err_ic", "exclamationmark.triangle.fill", c_warn().scale_alpha(0.13), c_warn(), 48.0, 13.0)
                 v.text("sb_err_t", "Could not load ${title}", ts(mut v, 17.0, ui.FACE_SEMIBOLD, c_text()))
@@ -822,6 +1032,9 @@ fn draw_stream_browse(s: AppState, mut v: ui.View<Msg>) {
             }
         } else {
             v.scroll("sb_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                if !s.stream_error.is_empty() && !s.stream_browse.is_empty() {
+                    stream_warning_banner(mut v, "sb_warn", s.stream_error.clone(), "Retry", .StreamRetryBrowse)
+                }
                 let visible = stream_filter_not_interested(s.stream_data.clone(), s.stream_browse.clone())
                 if visible.is_empty() {
                     if s.stream_browse.is_empty() {
@@ -831,6 +1044,10 @@ fn draw_stream_browse(s: AppState, mut v: ui.View<Msg>) {
                     }
                 } else {
                     stream_grid(s, visible, "browse", 40u64, mut v)
+                }
+                if s.stream_loading && !s.stream_browse.is_empty() {
+                    v.spacer("sb_more_gap", .Fill, .Fixed { pt: 2.0 })
+                    stream_grid_skeleton_rows(s, 1u64, "sb_more", mut v)
                 }
                 v.spacer("sb_bottom", .Fill, .Fixed { pt: 10.0 })
             }
@@ -1233,7 +1450,9 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
 fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
     let local_hits = local_filter_items_with(s.local_items.clone(), s.stream_submitted.clone(), s.search_aliases.clone())
-    let sub = if s.stream_searching {
+    let sub = if s.stream_searching && s.stream_results.len() > 0u64 {
+        "${s.stream_results.len()} results so far - still searching TMDB for \"${truncate(s.stream_submitted.clone(), 30u64)}\"...".clone()
+    } else if s.stream_searching {
         "Searching TMDB for \"${truncate(s.stream_submitted.clone(), 36u64)}\"...".clone()
     } else if s.stream_submitted.is_empty() {
         "Search movies, TV shows and anime, plus your local library".clone()
@@ -1248,6 +1467,7 @@ fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
                 v.text("ss_s", sub, ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
             }
             v.space()
+            if s.stream_searching { ui.kit.spinner(mut v, "ss_head_spin", 16.0, c_accent2()) }
             if !s.stream_submitted.is_empty() {
                 action_button(mut v, "ss_save_search", "star.fill", "Save search", .Hug, 34.0, 1u64, .SearchSave(s.stream_submitted.clone()))
             }
@@ -1324,12 +1544,17 @@ fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
                     local_grid(s, local_hits.clone(), "search_local", mut v)
                     v.spacer("ss_local_gap", .Fill, .Fixed { pt: 4.0 })
                 }
-                if s.stream_searching {
-                    v.col("ss_loading", ui.Box { h: .Hug, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.xy(20.0, 26.0) }) { mut v =>
-                        ui.kit.spinner(mut v, "ss_spin", 24.0, c_accent2())
-                        v.text("ss_load_txt", "Searching TMDB...", ts(mut v, 13.0, ui.FACE_MEDIUM, c_muted()))
+                if s.stream_searching && s.stream_results.len() > 0u64 {
+                    stream_section_title(mut v, "ss_tmdb_title", "sparkles", "TMDB results".clone(), "${s.stream_results.len()} found so far - loading more...".clone())
+                    stream_grid(s, s.stream_results.clone(), "search", 40u64, mut v)
+                    v.spacer("ss_more_gap", .Fill, .Fixed { pt: 2.0 })
+                    stream_grid_skeleton_rows(s, 1u64, "ss_more", mut v)
+                } else if s.stream_searching {
+                    stream_section_title(mut v, "ss_tmdb_title", "sparkles", "TMDB results".clone(), "Searching...".clone())
+                    v.col("ss_sk_scroll", ui.Box { h: .Hug, gap: 10.0 }) { mut v =>
+                        stream_grid_skeleton_rows(s, 2u64, "ss_skeleton", mut v)
                     }
-                } else if !s.stream_search_error.is_empty() {
+                } else if !s.stream_search_error.is_empty() && s.stream_results.len() == 0u64 {
                     v.col("ss_error", ui.Box { h: .Hug, gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 22.0), style: card_style(mut v) }) { mut v =>
                         icon_tile(mut v, "ss_err_ic", "exclamationmark.triangle.fill", c_warn().scale_alpha(0.13), c_warn(), 44.0, 12.0)
                         v.text("ss_err_t", "TMDB search failed", ts(mut v, 16.0, ui.FACE_SEMIBOLD, c_text()))
@@ -1350,6 +1575,9 @@ fn draw_stream_search(s: AppState, mut v: ui.View<Msg>) {
                         v.text("ss_no_tmdb", "No additional TMDB results for this search.".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
                     }
                 } else {
+                    if !s.stream_search_error.is_empty() {
+                        stream_warning_banner(mut v, "ss_warn", s.stream_search_error.clone(), "Retry", .StreamSearchSubmit)
+                    }
                     stream_section_title(mut v, "ss_tmdb_title", "sparkles", "TMDB results".clone(), "${s.stream_results.len()} found online".clone())
                     stream_grid(s, s.stream_results.clone(), "search", 40u64, mut v)
                 }
@@ -1479,10 +1707,13 @@ fn draw_stream_library(s: AppState, mut v: ui.View<Msg>) {
 
 // ---------------- details ----------------
 
-fn stream_cast_row(s: AppState, details: StreamDetails, mut v: ui.View<Msg>) {
+fn stream_cast_row(s: AppState, details: StreamDetails, loading: bool, mut v: ui.View<Msg>) {
     let cast = details.credits.cast.clone()
     let n = if cast.len() < 6u64 { cast.len() } else { 6u64 }
-    if n == 0u64 { return }
+    if n == 0u64 {
+        if loading { stream_cast_skeleton(s, "sd_cast_sk", mut v) }
+        return
+    }
     stream_section_title(mut v, "sd_cast_title", "star.fill", "Top Cast".clone(), details.director.clone())
     v.row("sd_cast_row", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
         for i in 0..n {
@@ -1496,21 +1727,114 @@ fn stream_cast_row(s: AppState, details: StreamDetails, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_stream_details_skeleton(s: AppState, mut v: ui.View<Msg>) {
+    let media = s.stream_selected.clone()
+    let tv = media.media_type == "tv"
+    let t = s.ticks
+    let title = media_title(media.clone())
+    let yr = media_year(media.clone())
+    let overview = truncate(clean_text(media.overview.clone()), 420u64)
+    let hero_st = v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_border()), radius: 14.0, pad: ui.Insets.all(12.0), fade_enter: true, animate: true })
+    let qr_tile_st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 12.0, pad: ui.Insets.all(8.0), animate: true })
+    let src_card = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 12.0, pad: ui.Insets.xy(12.0, 10.0) })
+    v.scroll("sd_sk_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 6.0) }) { mut v =>
+        v.row("sd_sk_hero", ui.Box { h: .Hug, align: .Start, gap: 14.0, style: hero_st }) { mut v =>
+            stream_poster_box(s, media.poster_path.clone(), 132.0, 198.0, 10.0, "sd_sk_poster", mut v)
+            v.col("sd_sk_info", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                v.row("sd_sk_pills", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    icon_pill(mut v, "sd_sk_type", if tv { "display" } else { "video.fill" }, if tv { "TV Series".clone() } else { "Movie".clone() }, if tv { c_accent2() } else { c_good() }, 10.0)
+                    if media.vote_average > 0.0 {
+                        icon_pill(mut v, "sd_sk_score", "star.fill", "${format_score(media.vote_average)} / 10", c_warn(), 10.0)
+                    } else {
+                        skeleton_box(t, "sd_sk_score_ph", 64.0, 24.0, 12.0, 1u64, mut v)
+                    }
+                    if !yr.is_empty() {
+                        icon_pill(mut v, "sd_sk_year", "clock", yr, c_muted(), 10.0)
+                    } else {
+                        skeleton_box(t, "sd_sk_year_ph", 52.0, 24.0, 12.0, 2u64, mut v)
+                    }
+                    skeleton_box(t, "sd_sk_rt_ph", 70.0, 24.0, 12.0, 3u64, mut v)
+                    skeleton_box(t, "sd_sk_status_ph", 88.0, 24.0, 12.0, 4u64, mut v)
+                }
+                if title != "Untitled" {
+                    v.text("sd_sk_title", truncate(title.clone(), 64u64), ts(mut v, 21.0, ui.FACE_SEMIBOLD, c_text()))
+                } else {
+                    skeleton_box(t, "sd_sk_title_ph", 300.0, 26.0, 6.0, 5u64, mut v)
+                }
+                skeleton_box(t, "sd_sk_gen_ph", 190.0, 12.0, 4.0, 6u64, mut v)
+                if !overview.is_empty() && overview != "Untitled" {
+                    v.text("sd_sk_overview", overview, ts(mut v, 12.0, ui.FACE_REGULAR, c_muted()))
+                } else {
+                    skeleton_box(t, "sd_sk_ov1", 430.0, 12.0, 4.0, 7u64, mut v)
+                    skeleton_box(t, "sd_sk_ov2", 390.0, 12.0, 4.0, 8u64, mut v)
+                    skeleton_box(t, "sd_sk_ov3", 260.0, 12.0, 4.0, 9u64, mut v)
+                }
+                v.row("sd_sk_actions_a", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                    skeleton_box(t, "sd_sk_btn1", 126.0, 36.0, 9.0, 10u64, mut v)
+                    skeleton_box(t, "sd_sk_btn2", 132.0, 34.0, 9.0, 11u64, mut v)
+                    skeleton_box(t, "sd_sk_btn3", 118.0, 34.0, 9.0, 12u64, mut v)
+                }
+                skeleton_box(t, "sd_sk_hint_ph", 420.0, 10.0, 4.0, 13u64, mut v)
+            }
+            v.col("sd_sk_qr", ui.Box { w: .Fixed { pt: 156.0 }, h: .Hug, gap: 7.0, align: .Center, style: qr_tile_st }) { mut v =>
+                skeleton_box(t, "sd_sk_qr_lbl", 96.0, 11.0, 4.0, 14u64, mut v)
+                skeleton_box(t, "sd_sk_qr_img", 122.0, 122.0, 8.0, 15u64, mut v)
+                skeleton_box(t, "sd_sk_qr_sub", 112.0, 9.0, 4.0, 16u64, mut v)
+            }
+        }
+        v.col("sd_sk_sources", ui.Box { h: .Hug, gap: 8.0, style: src_card }) { mut v =>
+            v.row("sd_sk_src_head", ui.Box { h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                skeleton_box(t, "sd_sk_src_ic", 18.0, 18.0, 5.0, 1u64, mut v)
+                skeleton_box(t, "sd_sk_src_lbl", 104.0, 12.0, 4.0, 2u64, mut v)
+                skeleton_box(t, "sd_sk_src_sub", 220.0, 10.0, 4.0, 3u64, mut v)
+            }
+            v.row("sd_sk_src_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                for i in 0..5u64 {
+                    skeleton_box(t, "sd_sk_src_${i}", 86.0, 30.0, 8.0, i + 4u64, mut v)
+                }
+            }
+        }
+        stream_cast_skeleton(s, "sd_sk_cast", mut v)
+        if tv {
+            stream_section_title(mut v, "sd_sk_sea_title", "display", "Seasons".clone(), "Loading seasons...".clone())
+            v.row("sd_sk_sea_row", ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                for i in 0..6u64 {
+                    skeleton_box(t, "sd_sk_sea_${i}", 54.0, 30.0, 8.0, i + 1u64, mut v)
+                }
+            }
+            stream_section_title(mut v, "sd_sk_ep_title", "play.circle", "Episodes".clone(), "Loading episodes...".clone())
+            draw_episode_skeletons(s, "sd_sk_ep", 3u64, mut v)
+        } else {
+            stream_section_title(mut v, "sd_sk_col_title", "doc.on.doc", "Collection".clone(), "Loading...".clone())
+            stream_grid_skeleton_rows(s, 1u64, "sd_sk_col", mut v)
+        }
+        stream_section_title(mut v, "sd_sk_rec_title", "sparkles", "Recommended for you".clone(), "Loading...".clone())
+        stream_grid_skeleton_rows(s, 1u64, "sd_sk_rec", mut v)
+        stream_section_title(mut v, "sd_sk_sim_title", "video.fill", "More like this".clone(), "Loading...".clone())
+        stream_grid_skeleton_rows(s, 1u64, "sd_sk_sim", mut v)
+        v.spacer("sd_sk_bottom", .Fill, .Fixed { pt: 10.0 })
+    }
+}
+
 fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
     v.col("stream_details", ui.Box { h: .Fill, gap: 0.0, style: screen_st }) { mut v =>
         v.row("sd_head", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
             action_button(mut v, "sd_back", "arrow.up", "Back", .Hug, 32.0, 1u64, .StreamBack)
             v.space()
-            if s.stream_details_ok {
-                action_button(mut v, "sd_refresh", "arrow.clockwise", "Reload", .Hug, 32.0, 1u64, .StreamRetryDetails)
+            let busy = s.stream_details_loading || s.stream_details_collection_loading
+                || s.stream_details_kinopoisk_loading
+                || (s.stream_selected.media_type == "tv" && s.stream_season_loading)
+            if busy { ui.kit.spinner(mut v, "sd_head_spin", 16.0, c_accent2()) }
+            if s.stream_details_ok && s.stream_details_cached {
+                if busy { icon_pill(mut v, "sd_cache_pill", "bolt.fill", "Cached - refreshing...", c_cyan(), 10.0) } else { icon_pill(mut v, "sd_cache_pill", "checkmark.circle.fill", "Cached details", c_good(), 10.0) }
+            } else if s.stream_details_ok && busy {
+                icon_pill(mut v, "sd_refresh_pill", "arrow.triangle.2.circlepath", "Updating...", c_cyan(), 10.0)
             }
+            action_button(mut v, "sd_refresh", "arrow.clockwise", "Reload", .Hug, 32.0, 1u64, .StreamRetryDetails)
         }
         if s.stream_details_loading && !s.stream_details_ok {
-            v.col("sd_loading", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-                ui.kit.spinner(mut v, "sd_spin", 28.0, c_accent2())
-                v.text("sd_load_txt", "Loading details, cast and recommendations...", ts(mut v, 13.0, ui.FACE_MEDIUM, c_muted()))
-            }
+            draw_stream_details_skeleton(s, mut v)
         } else if !s.stream_details_ok {
             v.col("sd_error", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(40.0, 20.0) }) { mut v =>
                 icon_tile(mut v, "sd_err_ic", "exclamationmark.triangle.fill", c_warn().scale_alpha(0.13), c_warn(), 48.0, 13.0)
@@ -1521,6 +1845,9 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
             }
         } else {
             v.scroll("sd_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 6.0) }) { mut v =>
+                if !s.stream_details_error.is_empty() {
+                    stream_warning_banner(mut v, "sd_warn", s.stream_details_error.clone(), "Retry", .StreamRetryDetails)
+                }
                 let d = s.stream_details.clone()
                 let media = s.stream_selected.clone()
                 let tv = media.media_type == "tv"
@@ -1656,6 +1983,9 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                         let cur = stream_source_def(s.stream_data.source.clone())
                         let cur_txt = "${cur.label}  ·  ${cur.note}".clone()
                         v.text("sd_src_cur", truncate(cur_txt, 64u64), ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+                        if s.stream_details_kinopoisk_loading {
+                            icon_pill(mut v, "sd_src_kp", "clock", "Resolving Kinopoisk ID...", c_warn(), 9.5)
+                        }
                         v.space()
                         action_button(mut v, "sd_src_cycle", "arrow.clockwise", "Next source", .Hug, 28.0, 3u64, .CycleStreamSource)
                     }
@@ -1699,13 +2029,17 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                             }
                         }
                     }
-                    stream_section_title(mut v, "sd_ep_title", "play.circle", "Episodes".clone(), "Season ${s.stream_season}".clone())
-                    if s.stream_season_loading {
-                        v.row("sd_ep_loading", ui.Box { h: .Hug, align: .Center, gap: 8.0, pad: ui.Insets.xy(4.0, 8.0) }) { mut v =>
-                            ui.kit.spinner(mut v, "sd_ep_spin", 16.0, c_accent2())
-                            v.text("t", "Loading episodes...", ts(mut v, 12.0, ui.FACE_MEDIUM, c_muted()))
-                        }
-                    } else if !s.stream_episode_error.is_empty() {
+                    let ep_sub = if s.stream_season_loading && s.stream_episodes.len() > 0u64 {
+                        "Season ${s.stream_season}  -  refreshing...".clone()
+                    } else if s.stream_season_loading {
+                        "Season ${s.stream_season}  -  loading...".clone()
+                    } else {
+                        "Season ${s.stream_season}".clone()
+                    }
+                    stream_section_title(mut v, "sd_ep_title", "play.circle", "Episodes".clone(), ep_sub)
+                    if s.stream_season_loading && s.stream_episodes.len() == 0u64 {
+                        draw_episode_skeletons(s, "sd_ep_sk", 3u64, mut v)
+                    } else if s.stream_episodes.len() == 0u64 && !s.stream_episode_error.is_empty() {
                         v.text("sd_ep_err", s.stream_episode_error.clone(), ts(mut v, 12.0, ui.FACE_REGULAR, c_warn()))
                     } else if s.stream_episodes.len() == 0u64 {
                         v.text("sd_ep_empty", "No episodes found for this season.", ts(mut v, 12.0, ui.FACE_REGULAR, c_muted()))
@@ -1755,24 +2089,34 @@ fn draw_stream_details(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
                 // Cast
-                stream_cast_row(s, d.clone(), mut v)
+                stream_cast_row(s, d.clone(), s.stream_details_loading, mut v)
                 // Collection
                 let col_items = stream_filter_not_interested(s.stream_data.clone(), d.collection_items.clone())
                 if col_items.len() > 0u64 {
                     let cname = if d.collection_name.is_empty() { "Collection".clone() } else { d.collection_name.clone() }
                     stream_section_title(mut v, "sd_col_title", "doc.on.doc", "Part of ${cname}", "".clone())
                     stream_grid(s, col_items, "sd_col", 24u64, mut v)
+                } else if s.stream_details_collection_loading && d.belongs_to_collection is .Some(_) {
+                    let cname = if d.collection_name.is_empty() { "Collection".clone() } else { d.collection_name.clone() }
+                    stream_section_title(mut v, "sd_col_sk_title", "doc.on.doc", "Part of ${cname}", "Loading collection...".clone())
+                    stream_grid_skeleton_rows(s, 1u64, "sd_col_sk", mut v)
                 }
                 // Recommendations / similar
                 let rec_items = stream_filter_not_interested(s.stream_data.clone(), d.recommendations.results.clone())
                 if rec_items.len() > 0u64 {
                     stream_section_title(mut v, "sd_rec_title", "sparkles", "Recommended for you".clone(), "".clone())
                     stream_grid(s, rec_items, "sd_rec", 24u64, mut v)
+                } else if s.stream_details_loading {
+                    stream_section_title(mut v, "sd_rec_sk_title", "sparkles", "Recommended for you".clone(), "Loading...".clone())
+                    stream_grid_skeleton_rows(s, 1u64, "sd_rec_sk", mut v)
                 }
                 let sim_items = stream_filter_not_interested(s.stream_data.clone(), d.similar.results.clone())
                 if sim_items.len() > 0u64 {
                     stream_section_title(mut v, "sd_sim_title", "video.fill", "More like this".clone(), "".clone())
                     stream_grid(s, sim_items, "sd_sim", 24u64, mut v)
+                } else if s.stream_details_loading {
+                    stream_section_title(mut v, "sd_sim_sk_title", "video.fill", "More like this".clone(), "Loading...".clone())
+                    stream_grid_skeleton_rows(s, 1u64, "sd_sim_sk", mut v)
                 }
                 v.spacer("sd_bottom", .Fill, .Fixed { pt: 10.0 })
             }
@@ -2038,6 +2382,43 @@ fn netflix_chart_section(s: AppState, key: str, title: str, sub: str, symbol: st
     }
 }
 
+fn netflix_chart_skeleton(s: AppState, key: str, title: str, sub: str, symbol: str, tone: ui.Color, mut v: ui.View<Msg>) {
+    let panel_st = v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_border()), radius: 14.0, pad: ui.Insets.xy(10.0, 10.0), fade_enter: true, animate: true })
+    let vp_w = v.vp().w
+    let usable = vp_w - 194.0 - 64.0
+    let gap = 10.0
+    let cols = 5u64
+    let spread = (usable - (cols - 1u64).to_f32() * gap) / cols.to_f32()
+    let card_w = if spread < 112.0 { 112.0 } else if spread > 172.0 { 172.0 } else { spread }
+    let pw = card_w - 12.0
+    let ph = pw * 1.5
+    v.col("${key}_sk_section", ui.Box { h: .Hug, gap: 9.0, style: panel_st }) { mut v =>
+        v.row("${key}_sk_head", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_tile(mut v, "${key}_sk_ic", symbol, tone.scale_alpha(0.14), ui.Color.mix_srgb(tone, c_text(), 0.28), 32.0, 9.0)
+            v.col("${key}_sk_titles", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("${key}_sk_t", title, ts(mut v, 15.0, ui.FACE_SEMIBOLD, c_text()))
+                v.text("${key}_sk_s", truncate(sub, 102u64), ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+            }
+            v.space()
+            ui.kit.spinner(mut v, "${key}_sk_spin", 14.0, tone)
+        }
+        for r in 0..2u64 {
+            v.row("${key}_sk_r${r}", ui.Box { h: .Hug, gap: gap }) { mut v =>
+                for c in 0..cols {
+                    let idx = r * cols + c
+                    let card_st = v.style(ui.Style { bg: .Some(c_card()), border_w: 1.0, border: .Some(c_border()), radius: 12.0, pad: ui.Insets.xy(6.0, 6.0), animate: true })
+                    v.col("${key}_sk_${idx}", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 5.0, style: card_st }) { mut v =>
+                        skeleton_box(s.ticks, "${key}_sk_img_${idx}", pw, ph, 8.0, idx + 1u64, mut v)
+                        skeleton_box(s.ticks, "${key}_sk_t_${idx}", pw * 0.78, 11.0, 4.0, idx + 2u64, mut v)
+                        skeleton_box(s.ticks, "${key}_sk_s_${idx}", pw * 0.56, 9.0, 4.0, idx + 3u64, mut v)
+                        skeleton_box(s.ticks, "${key}_sk_m_${idx}", pw * 0.70, 9.0, 4.0, idx + 4u64, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn draw_stream_netflix(s: AppState, mut v: ui.View<Msg>) {
     let screen_st = screen_style(mut v)
     let tone = netflix_tone()
@@ -2072,10 +2453,16 @@ fn draw_stream_netflix(s: AppState, mut v: ui.View<Msg>) {
             action_button(mut v, "nf_refresh", "arrow.clockwise", "Refresh", .Hug, 34.0, 1u64, .StreamRefreshNetflix)
         }
         if s.netflix_loading && !s.netflix_loaded && !has_data {
-            v.col("nf_loading", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
-                ui.kit.spinner(mut v, "nf_load_spin", 28.0, tone)
-                v.text("nf_load_txt", "Loading Netflix Top 10 charts...", ts(mut v, 13.0, ui.FACE_MEDIUM, c_muted()))
-                v.text("nf_load_sub", "Official Tudum TSV datasets for worldwide and Malaysia, cached locally for offline use.", ts(mut v, 11.5, ui.FACE_REGULAR, c_faint()))
+            v.scroll("nf_sk_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                let movies_tone = netflix_tone()
+                let tv_tone = ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+                let week = if !d.week.is_empty() { d.week.clone() } else { "latest week".clone() }
+                netflix_chart_skeleton(s, "nf_sk_ww_movies", "Movies - Worldwide", "Loading official Netflix chart  -  week ${week}", "video.fill", movies_tone, mut v)
+                netflix_chart_skeleton(s, "nf_sk_ww_tv", "TV Series - Worldwide", "Loading official Netflix chart  -  week ${week}", "display", tv_tone, mut v)
+                netflix_chart_skeleton(s, "nf_sk_my_movies", "Movies - Malaysia", "Loading official Netflix chart  -  week ${week}", "video.fill", movies_tone, mut v)
+                netflix_chart_skeleton(s, "nf_sk_my_tv", "TV Series - Malaysia", "Loading official Netflix chart  -  week ${week}", "display", tv_tone, mut v)
+                v.text("nf_sk_note", "Fetching the official Tudum TSV datasets for worldwide and Malaysia, cached locally for immediate future loads.", ts(mut v, 10.5, ui.FACE_REGULAR, c_faint()))
+                v.spacer("nf_sk_bottom", .Fill, .Fixed { pt: 10.0 })
             }
         } else if !has_data {
             let msg = if !s.netflix_error.is_empty() { s.netflix_error.clone() } else if !d.error.is_empty() { d.error.clone() } else { "Could not load Netflix Top 10".clone() }

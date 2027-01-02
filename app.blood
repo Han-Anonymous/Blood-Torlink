@@ -333,6 +333,7 @@ pub struct AppState {
     pub stream_error: str = "",
     pub stream_home_loaded: bool = false,
     pub stream_home_pending: bool = false,
+    pub stream_home_row_bits: u64 = 0u64,
     pub stream_trending_movies: Vec<StreamMedia> = [],
     pub stream_trending_tv: Vec<StreamMedia> = [],
     pub stream_top_rated: Vec<StreamMedia> = [],
@@ -375,6 +376,10 @@ pub struct AppState {
     pub stream_details_loading: bool = false,
     pub stream_details_error: str = "",
     pub stream_details_ok: bool = false,
+    pub stream_details_cached: bool = false,
+    pub stream_details_collection_loading: bool = false,
+    pub stream_details_kinopoisk_loading: bool = false,
+    pub stream_kinopoisk_tried: u64 = 0u64,
     pub stream_season: u64 = 1u64,
     pub stream_season_loading: bool = false,
     pub stream_episodes: Vec<TmdbEpisode> = [],
@@ -659,6 +664,7 @@ pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs, SecretSys } {
     let has_stream_key = !sdata.api_key.is_empty()
     let netflix_cached = netflix_cache_load(data_dir())
     let has_netflix = netflix_cached.movies_worldwide.len() > 0u64 || netflix_cached.movies_malaysia.len() > 0u64
+    let home_cached = if has_stream_key { stream_home_cache_peek(sdata.lang.clone(), meta_cache_dir()) } else { StreamHomeData {} }
     // Stream is the default workspace on every launch; Torrents loads lazily when opened.
     let state = AppState {
         workspace: 1u64,
@@ -676,6 +682,10 @@ pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs, SecretSys } {
         stream_view: STREAM_VIEW_HOME,
         stream_return_view: STREAM_VIEW_HOME,
         stream_home_pending: has_stream_key,
+        stream_trending_movies: home_cached.trending_movies,
+        stream_trending_tv: home_cached.trending_tv,
+        stream_top_rated: home_cached.top_rated,
+        stream_recommended: home_cached.recommended,
         stream_settings_key: sdata.api_key.clone(),
         stream_data: sdata,
         netflix_data: netflix_cached,

@@ -634,17 +634,29 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 }
             }
         }
-        AppEvent.StreamHomeLoaded { ok, trending_movies, trending_tv, top_rated, recommended, error } => {
+        AppEvent.StreamHomeRowLoaded { ok, row, items, error } => {
+            if row <= 3u64 { s.stream_home_row_bits = s.stream_home_row_bits | (1u64 << row) }
+            if ok {
+                match row {
+                    0u64 => s.stream_trending_movies = items.clone(),
+                    1u64 => s.stream_trending_tv = items.clone(),
+                    2u64 => s.stream_top_rated = items.clone(),
+                    3u64 => s.stream_recommended = items.clone(),
+                    _ => (),
+                }
+                if row == 0u64 {
+                    s.stream_hero_idx = 0u64
+                    s.stream_hero_next_tick = s.ticks + 60u64
+                }
+            } else {
+                let _ = error
+            }
+        }
+        AppEvent.StreamHomeDone { ok, error } => {
             s.stream_loading = false
             if ok {
-                s.stream_trending_movies = trending_movies.clone()
-                s.stream_trending_tv = trending_tv.clone()
-                s.stream_top_rated = top_rated.clone()
-                s.stream_recommended = recommended.clone()
                 s.stream_home_loaded = true
-                s.stream_hero_idx = 0u64
-                s.stream_hero_next_tick = s.ticks + 60u64
-                s.stream_error = "".clone()
+                s.stream_error = error.clone()
                 let msg = "TMDB Discover ready  ·  ${s.stream_trending_movies.len()} movies, ${s.stream_trending_tv.len()} shows".clone()
                 set_notice(mut s, msg, 1u64)
             } else {
@@ -653,16 +665,16 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
                 set_notice(mut s, "TMDB Discover failed: ${truncate(s.stream_error.clone(), 64u64)}", 3u64)
             }
         }
-        AppEvent.StreamBrowseLoaded { ok, kind, items, error } => {
-            s.stream_loading = false
-            if kind == s.stream_browse_kind {
-                if ok {
-                    s.stream_browse = items.clone()
-                    s.stream_error = "".clone()
-                } else {
-                    s.stream_error = if error.is_empty() { "Could not load this category".clone() } else { error.clone() }
-                }
+        AppEvent.StreamBrowseLoaded { ok, kind, items, done, error } => {
+            if kind != s.stream_browse_kind { return }
+            if ok {
+                s.stream_browse = items.clone()
+                s.stream_error = error.clone()
+            } else {
+                if items.is_empty() { s.stream_browse = [] }
+                s.stream_error = if error.is_empty() { "Could not load this category".clone() } else { error.clone() }
             }
+            if done { s.stream_loading = false }
         }
         AppEvent.NetflixTop10Loaded { ok, data, error } => {
             s.netflix_loading = false
@@ -696,31 +708,62 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
             let _ = error
         }
     }
-    AppEvent.StreamSearchDone { ok, query, items, error } => {
+        AppEvent.StreamSearchDone { ok, query, items, done, error } => {
             if query != s.stream_submitted { return }
-            s.stream_searching = false
-            s.stream_search_done = true
             if ok {
                 s.stream_results = items.clone()
-                s.stream_search_error = "".clone()
+                s.stream_search_error = if items.is_empty() { "".clone() } else { error.clone() }
             } else {
-                s.stream_results = []
+                if items.is_empty() { s.stream_results = [] }
                 s.stream_search_error = if error.is_empty() { "TMDB search failed".clone() } else { error.clone() }
             }
+            s.stream_searching = !done
+            s.stream_search_done = done
         }
-        AppEvent.StreamDetailsLoaded { ok, media, details, episodes, error } => {
+        AppEvent.StreamDetailsLoaded { ok, media, details, error } => {
             if media.id != s.stream_selected.id || media.media_type != s.stream_selected.media_type { return }
             s.stream_details_loading = false
             if ok {
-                s.stream_details = details.clone()
+                s.stream_details = stream_details_merge_media(details.clone(), s.stream_selected.clone())
                 s.stream_details_ok = true
+                s.stream_details_cached = false
                 s.stream_details_error = "".clone()
-                s.stream_episodes = episodes.clone()
+                let tv = s.stream_selected.media_type == "tv"
+                s.stream_details_collection_loading = !tv
+                    && s.stream_details.belongs_to_collection is .Some(_)
+                    && s.stream_details.collection_items.is_empty()
+                if tv {
+                    s.stream_season_loading = true
+                } else {
+                    s.stream_season_loading = false
+                }
                 s.stream_episode_error = "".clone()
-                s.stream_season = 1u64
             } else {
-                s.stream_details_ok = false
+                s.stream_details_collection_loading = false
+                s.stream_season_loading = false
                 s.stream_details_error = if error.is_empty() { "Could not load details".clone() } else { error.clone() }
+                if !s.stream_details_ok {
+                    set_notice(mut s, "Details failed: ${truncate(s.stream_details_error.clone(), 64u64)}", 3u64)
+                }
+            }
+        }
+        AppEvent.StreamDetailsCollection { ok, media, collection_name, collection_items, error } => {
+            if media.id != s.stream_selected.id || media.media_type != s.stream_selected.media_type { return }
+            s.stream_details_collection_loading = false
+            if ok {
+                if !collection_name.is_empty() { s.stream_details.collection_name = collection_name.clone() }
+                if !collection_items.is_empty() { s.stream_details.collection_items = collection_items.clone() }
+            } else {
+                let _ = error
+            }
+        }
+        AppEvent.StreamDetailsKinopoisk { ok, media_id, kinopoisk_id, error } => {
+            if media_id != s.stream_selected.id { return }
+            s.stream_details_kinopoisk_loading = false
+            if ok {
+                s.stream_details.kinopoisk_id = kinopoisk_id.clone()
+            } else {
+                let _ = error
             }
         }
         AppEvent.StreamSeasonLoaded { ok, tv_id, season, episodes, error } => {
@@ -729,8 +772,7 @@ fn apply_event(mut s: AppState, ev: AppEvent) needs { std.sys.Env, std.sys.Fs, s
             if ok {
                 s.stream_episodes = episodes.clone()
                 s.stream_episode_error = "".clone()
-            } else {
-                s.stream_episodes = []
+            } else if s.stream_episodes.is_empty() {
                 s.stream_episode_error = if error.is_empty() { "Could not load episodes".clone() } else { error.clone() }
             }
         }
@@ -1076,6 +1118,23 @@ fn drain_events(mut s: AppState, evt_ch: std.sync.Channel<AppEvent>) needs { std
     }
 }
 
+fn maybe_resolve_kinopoisk(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
+    if s.workspace != 1u64 || s.screen != CAT_STREAM || s.stream_view != STREAM_VIEW_DETAILS { return }
+    if !s.stream_details_ok || s.stream_selected.media_type == "tv" { return }
+    let def = stream_source_def(s.stream_data.source.clone())
+    if !def.needs_kp { return }
+    if !s.stream_details.kinopoisk_id.is_empty() || s.stream_details_kinopoisk_loading { return }
+    if s.stream_kinopoisk_tried == s.stream_selected.id { return }
+    s.stream_kinopoisk_tried = s.stream_selected.id
+    s.stream_details_kinopoisk_loading = true
+    let sent = stream_sink.try_send(StreamReq.ResolveKinopoisk {
+        media: s.stream_selected.clone(),
+        lang: s.stream_data.lang.clone(),
+        imdb_id: s.stream_details.external_ids.imdb_id.clone(),
+    })
+    if sent is .Err(_) { s.stream_details_kinopoisk_loading = false }
+}
+
 fn begin_netflix_top10(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, force: bool) {
     if s.netflix_loading { return }
     s.netflix_loading = true
@@ -1095,6 +1154,8 @@ fn begin_netflix_top10(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, f
 fn begin_stream_home(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
     if s.stream_data.api_key.is_empty() || s.stream_loading { return }
     s.stream_loading = true
+    s.stream_home_loaded = false
+    s.stream_home_row_bits = 0u64
     s.stream_error = "".clone()
     let recent: Vec<StreamHistory> = []
     for i in 0..s.stream_data.history.len() {
@@ -1112,12 +1173,16 @@ fn begin_stream_home(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
     }
 }
 
-fn begin_stream_browse(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, kind: u64) {
+fn begin_stream_browse(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, kind: u64) needs { std.sys.Env, std.sys.Fs } {
     if s.stream_data.api_key.is_empty() { return }
     s.stream_loading = true
     s.stream_error = "".clone()
-    s.stream_browse = []
-    s.stream_browse_kind = kind
+    if s.stream_browse_kind != kind || s.stream_browse.is_empty() {
+        s.stream_browse_kind = kind
+        s.stream_browse = stream_browse_cache_peek(kind, s.stream_data.lang.clone(), meta_cache_dir())
+    } else {
+        s.stream_browse_kind = kind
+    }
     let sent = stream_sink.try_send(StreamReq.LoadBrowse {
         key: s.stream_data.api_key.clone(),
         lang: s.stream_data.lang.clone(),
@@ -1163,6 +1228,9 @@ fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, r
         }
         return
     }
+    // Hydrate cached search results synchronously so the grid paints immediately
+    // while the worker refreshes pages in the background.
+    s.stream_results = stream_search_cache_peek(q.clone(), s.stream_data.lang.clone(), meta_cache_dir())
     let sent = stream_sink.try_send(StreamReq.Search {
         key: s.stream_data.api_key.clone(),
         lang: s.stream_data.lang.clone(),
@@ -1175,24 +1243,48 @@ fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, r
     }
 }
 
-fn begin_stream_details(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) {
+fn begin_stream_details(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs } {
     if s.stream_selected.id == 0u64 || s.stream_data.api_key.is_empty() { return }
+    let media = s.stream_selected.clone()
+    let tv = media.media_type == "tv"
     s.stream_details_loading = true
     s.stream_details_ok = false
+    s.stream_details_cached = false
     s.stream_details_error = "".clone()
+    s.stream_details_collection_loading = false
+    s.stream_details_kinopoisk_loading = false
+    s.stream_kinopoisk_tried = 0u64
     s.stream_play_error = "".clone()
-    s.stream_details = StreamDetails {}
+    // Immediate summary shell for the hero; full data hydrates from the snapshot
+    // cache below and then refreshes incrementally in the worker.
+    s.stream_details = stream_details_from_media(media.clone())
     s.stream_episodes = []
     s.stream_episode_error = "".clone()
     s.stream_season = 1u64
-    s.stream_season_loading = false
+    s.stream_season_loading = tv
+    match stream_details_snapshot_load(media.clone(), s.stream_data.lang.clone(), meta_cache_dir()) {
+        .Some(snap) => {
+            s.stream_details = stream_details_merge_media(snap.details.clone(), media.clone())
+            s.stream_details_ok = true
+            s.stream_details_cached = true
+            s.stream_details_collection_loading = !tv
+                && s.stream_details.belongs_to_collection is .Some(_)
+                && s.stream_details.collection_items.is_empty()
+            if tv {
+                s.stream_episodes = snap.episodes.clone()
+            }
+        }
+        .None => (),
+    }
     let sent = stream_sink.try_send(StreamReq.LoadDetails {
         key: s.stream_data.api_key.clone(),
         lang: s.stream_data.lang.clone(),
-        media: s.stream_selected.clone(),
+        media,
     })
     if sent is .Err(_) {
         s.stream_details_loading = false
+        s.stream_season_loading = false
+        s.stream_details_collection_loading = false
         s.stream_details_error = "stream worker unavailable".clone()
     }
 }
@@ -2359,6 +2451,7 @@ fn handle_msg(
                 }
             }
             schedule_stream_images(mut s, thumb_sink)
+            maybe_resolve_kinopoisk(mut s, stream_sink)
             if s.ticks % 10u64 == 0u64 {
                 maybe_request_ai_media(mut s, stream_sink)
             }
@@ -2949,6 +3042,11 @@ fn handle_msg(
             s.stream_view = s.stream_return_view
             s.stream_details_ok = false
             s.stream_details_loading = false
+            s.stream_details_cached = false
+            s.stream_details_collection_loading = false
+            s.stream_details_kinopoisk_loading = false
+            s.stream_details_error = "".clone()
+            s.stream_season_loading = false
             s.stream_play_error = "".clone()
             reset_stream_images(mut s)
         }
@@ -2957,12 +3055,13 @@ fn handle_msg(
             begin_stream_details(mut s, stream_sink)
         }
         Msg.StreamPickSeason(season) => {
-            if s.stream_selected.media_type != "tv" || s.stream_season_loading { return }
+            if s.stream_selected.media_type != "tv" { return }
+            if s.stream_season_loading && s.stream_season == season { return }
             s.stream_season = season
             s.stream_season_loading = true
-            s.stream_episodes = []
             s.stream_episode_error = "".clone()
-            reset_stream_images(mut s)
+            // Instant cached season hydration; refresh arrives incrementally.
+            s.stream_episodes = stream_season_cache_peek(s.stream_selected.id, season, s.stream_data.lang.clone(), meta_cache_dir())
             let sent = stream_sink.try_send(StreamReq.LoadSeason {
                 key: s.stream_data.api_key.clone(),
                 lang: s.stream_data.lang.clone(),
@@ -2978,8 +3077,10 @@ fn handle_msg(
             let def = stream_source_def(id.clone())
             s.stream_data.source = def.id.clone()
             s.stream_play_error = "".clone()
+            if def.needs_kp { s.stream_kinopoisk_tried = 0u64 }
             let _ = save_stream_data(s.stream_data.clone())
             set_notice(mut s, "Stream source: ${def.label}", 0u64)
+            maybe_resolve_kinopoisk(mut s, stream_sink)
         }
         Msg.StreamWatch { season, episode } => {
             let (url, err) = current_stream_url(s, season, episode)
@@ -3213,6 +3314,12 @@ fn handle_msg(
             s.stream_data.lang = stream_lang_cycle(s.stream_data.lang.clone())
             let _ = save_stream_data(s.stream_data.clone())
             s.stream_home_loaded = false
+            s.stream_home_row_bits = 0u64
+            s.stream_trending_movies = []
+            s.stream_trending_tv = []
+            s.stream_top_rated = []
+            s.stream_recommended = []
+            s.stream_browse = []
             s.stream_home_pending = true
             reload_ai_media_from_cache(mut s)
             set_notice(mut s, "TMDB metadata language: ${s.stream_data.lang}", 0u64)

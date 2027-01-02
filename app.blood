@@ -23,6 +23,10 @@ pub enum Msg {
     SearchSubmit,
     BrowseLatest,
     PickNav(u64),
+    NavBack,
+    RefreshCurrent,
+    CycleSidebarMode,
+    SetSidebarMode(u64),
     SelectResult(u64),
     DownloadSelected,
     DownloadResult(u64),
@@ -284,9 +288,32 @@ pub struct StreamImageUpload {
     pub pixels: Vec<u8> = [],
 }
 
+pub const NAV_HISTORY_MAX: u64 = 24u64
+
+pub struct NavState {
+    pub workspace: u64 = 0u64,
+    pub screen: u64 = CAT_ALL,
+    pub cat: u64 = CAT_ALL,
+    pub stream_view: u64 = STREAM_VIEW_HOME,
+    pub stream_return_view: u64 = STREAM_VIEW_HOME,
+    pub stream_selected: StreamMedia = StreamMedia {},
+    pub stream_person_return_view: u64 = STREAM_VIEW_DETAILS,
+    pub stream_person_return_media: StreamMedia = StreamMedia {},
+    pub stream_person_details_return: u64 = STREAM_VIEW_HOME,
+    pub stream_person_id: u64 = 0u64,
+    pub stream_person_cast: TmdbCast = TmdbCast {},
+    pub local_filter: str = "",
+    pub local_chip: u64 = 0u64,
+    pub local_machine: str = "",
+    pub settings_section: u64 = SETTINGS_SEC_UPDATES,
+    pub settings_filter: str = "",
+}
+
 pub struct AppState {
     pub screen: u64 = CAT_ALL,
     pub cat: u64 = CAT_ALL,
+    pub sidebar_mode: u64 = SIDEBAR_EXPANDED,
+    pub nav_stack: Vec<NavState> = [],
     pub query: str = "",
     pub submitted: str = "",
     pub search_gen: u64 = 0u64,
@@ -732,6 +759,7 @@ pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs, SecretSys } {
         workspace: 1u64,
         screen: CAT_STREAM,
         cat: CAT_ALL,
+        sidebar_mode: load_sidebar_mode(),
         sources,
         progress,
         downloads,
@@ -760,6 +788,88 @@ pub fn new_state() -> AppState needs { std.sys.Env, std.sys.Fs, SecretSys } {
 pub fn set_notice(mut s: AppState, move text: str, kind: u64) {
     s.notice = text
     s.notice_kind = kind
+}
+
+// ---------------- global shell navigation history ----------------
+
+pub fn nav_capture(s: AppState) -> NavState {
+    NavState {
+        workspace: s.workspace,
+        screen: s.screen,
+        cat: s.cat,
+        stream_view: s.stream_view,
+        stream_return_view: s.stream_return_view,
+        stream_selected: s.stream_selected.clone(),
+        stream_person_return_view: s.stream_person_return_view,
+        stream_person_return_media: s.stream_person_return_media.clone(),
+        stream_person_details_return: s.stream_person_details_return,
+        stream_person_id: s.stream_person_id,
+        stream_person_cast: s.stream_person_cast.clone(),
+        local_filter: s.local_filter.clone(),
+        local_chip: s.local_chip,
+        local_machine: s.local_machine.clone(),
+        settings_section: s.settings_section,
+        settings_filter: s.settings_filter.clone(),
+    }
+}
+
+pub fn nav_same(a: NavState, b: NavState) -> bool {
+    if a.workspace != b.workspace || a.screen != b.screen || a.cat != b.cat || a.stream_view != b.stream_view {
+        return false
+    }
+    if a.workspace == 1u64 && a.screen == CAT_STREAM {
+        if a.stream_view == STREAM_VIEW_DETAILS {
+            return a.stream_selected.id == b.stream_selected.id
+                && a.stream_selected.media_type == b.stream_selected.media_type
+        }
+        if a.stream_view == STREAM_VIEW_PERSON {
+            return a.stream_person_id == b.stream_person_id
+        }
+        if a.stream_view == STREAM_VIEW_LOCAL {
+            return a.local_filter == b.local_filter
+                && a.local_chip == b.local_chip
+                && a.local_machine == b.local_machine
+        }
+    }
+    if a.screen == CAT_SETTINGS {
+        return a.settings_section == b.settings_section && a.settings_filter == b.settings_filter
+    }
+    true
+}
+
+pub fn nav_push(mut s: AppState, next: NavState) {
+    let cur = nav_capture(s)
+    if nav_same(cur, next) { return }
+    s.nav_stack.push(cur)
+    if s.nav_stack.len() > NAV_HISTORY_MAX {
+        let start = s.nav_stack.len() - NAV_HISTORY_MAX
+        let kept: Vec<NavState> = []
+        for i in start..s.nav_stack.len() { kept.push(s.nav_stack[i].clone()) }
+        s.nav_stack = kept
+    }
+}
+
+pub fn nav_take_back(mut s: AppState) -> Option<NavState> {
+    loop {
+        let n = s.nav_stack.len()
+        if n == 0u64 { return Option.None }
+        let snap = s.nav_stack[n - 1u64].clone()
+        let kept: Vec<NavState> = []
+        for i in 0..n - 1u64 { kept.push(s.nav_stack[i].clone()) }
+        s.nav_stack = kept
+        if !nav_same(nav_capture(s), snap) {
+            return .Some(snap)
+        }
+    }
+}
+
+pub fn nav_can_go_back(s: AppState) -> bool {
+    if s.nav_stack.len() > 0u64 { return true }
+    if s.workspace == 1u64 && s.screen == CAT_STREAM
+        && (s.stream_view == STREAM_VIEW_DETAILS || s.stream_view == STREAM_VIEW_PERSON || s.stream_view == STREAM_VIEW_PLAYER) {
+        return true
+    }
+    false
 }
 
 pub fn rebuild_visible(mut s: AppState) {
@@ -1299,6 +1409,52 @@ test "favorites mapping bridges local and stream identities" {
     let tvt2 = stream_favorite_local_targets([ep, ep2], tv.clone())
     assert tvt2.len() == 1u64
     assert stream_media_from_local(LocalItem { kind: "movie".clone(), title: "No TMDB".clone() }) is .None
+}
+
+test "navigation history returns from torrents to movie details" {
+    let s = AppState {}
+    s.workspace = 1u64
+    s.screen = CAT_STREAM
+    s.stream_view = STREAM_VIEW_DETAILS
+    s.stream_return_view = STREAM_VIEW_HOME
+    s.stream_selected = StreamMedia { id: 550u64, media_type: "movie".clone(), title: "Fight Club".clone() }
+    let torrents = NavState { workspace: 0u64, screen: CAT_ALL, cat: CAT_ALL, stream_view: STREAM_VIEW_HOME }
+    nav_push(mut s, torrents)
+    assert s.nav_stack.len() == 1u64
+    // Re-clicking the same destination must not add a duplicate entry.
+    s.workspace = 0u64
+    s.screen = CAT_ALL
+    s.cat = CAT_ALL
+    s.stream_view = STREAM_VIEW_HOME
+    nav_push(mut s, torrents)
+    assert s.nav_stack.len() == 1u64
+    let back = nav_take_back(mut s)
+    match back {
+        .Some(n) => {
+            assert n.workspace == 1u64 && n.screen == CAT_STREAM && n.stream_view == STREAM_VIEW_DETAILS
+            assert n.stream_selected.id == 550u64 && n.stream_selected.media_type == "movie"
+            assert n.stream_return_view == STREAM_VIEW_HOME
+        }
+        .None => assert false,
+    }
+    assert s.nav_stack.len() == 0u64
+    assert nav_take_back(mut s) is .None
+    assert !nav_can_go_back(s)
+    s.workspace = 1u64
+    s.screen = CAT_STREAM
+    s.stream_view = STREAM_VIEW_DETAILS
+    assert nav_can_go_back(s)
+}
+
+test "navigation history is bounded" {
+    let s = AppState {}
+    for i in 0..40u64 {
+        let next = NavState { workspace: 0u64, screen: CAT_ALL, cat: i + 1u64 }
+        nav_push(mut s, next)
+        s.cat = i + 1u64
+    }
+    assert s.nav_stack.len() == NAV_HISTORY_MAX
+    assert s.nav_stack[0u64].cat == 40u64 - NAV_HISTORY_MAX
 }
 
 test "local library match finds downloaded movie by tmdb or title" {

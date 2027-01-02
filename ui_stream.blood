@@ -511,7 +511,7 @@ fn stream_grid_indices(s: AppState, items: Vec<StreamMedia>, idxs: Vec<u64>, pre
     let n = idxs.len()
     if n == 0u64 { return }
     let vp_w = v.vp().w
-    let usable = vp_w - 194.0 - 44.0
+    let usable = vp_w - sidebar_width(s.sidebar_mode) - 44.0
     let min_w = 164.0
     let gap = 10.0
     let fit_f = (usable + gap) / (min_w + gap)
@@ -568,7 +568,7 @@ fn stream_card_skeleton(ticks: u64, width: f32, key: str, mut v: ui.View<Msg>) {
 fn stream_grid_skeleton_rows(s: AppState, rows: u64, prefix: str, mut v: ui.View<Msg>) {
     if rows == 0u64 { return }
     let vp_w = v.vp().w
-    let usable = vp_w - 194.0 - 44.0
+    let usable = vp_w - sidebar_width(s.sidebar_mode) - 44.0
     let min_w = 164.0
     let gap = 10.0
     let fit_f = (usable + gap) / (min_w + gap)
@@ -1097,7 +1097,7 @@ fn ai_card_grid(s: AppState, items: Vec<AiSuggestion>, prefix: str, max_items: u
     let n = if items.len() < max_items { items.len() } else { max_items }
     if n == 0u64 { return }
     let vp_w = v.vp().w
-    let usable = vp_w - 194.0 - 44.0
+    let usable = vp_w - sidebar_width(s.sidebar_mode) - 44.0
     let min_w = 164.0
     let gap = 10.0
     let fit_f = (usable + gap) / (min_w + gap)
@@ -1179,7 +1179,6 @@ fn draw_stream_home(s: AppState, mut v: ui.View<Msg>) {
             }
             v.space()
             if loading { ui.kit.spinner(mut v, "sh_spin", 16.0, c_accent2()) }
-            action_button(mut v, "sh_refresh", "arrow.clockwise", "Refresh", .Hug, 34.0, 1u64, .StreamRefreshHome)
         }
         if loading && !any_data {
             v.scroll("sh_sk_scroll", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
@@ -1266,7 +1265,6 @@ fn draw_stream_browse(s: AppState, mut v: ui.View<Msg>) {
             }
             v.space()
             if s.stream_loading { ui.kit.spinner(mut v, "sb_spin", 16.0, c_accent2()) }
-            action_button(mut v, "sb_refresh", "arrow.clockwise", "Refresh", .Hug, 34.0, 1u64, .StreamRetryBrowse)
         }
         if s.stream_loading && s.stream_browse.is_empty() && s.stream_error.is_empty() {
             v.scroll("sb_sk_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
@@ -1498,7 +1496,7 @@ fn local_grid(s: AppState, items: Vec<LocalItem>, prefix: str, mut v: ui.View<Ms
     let n = items.len()
     if n == 0u64 { return }
     let vp_w = v.vp().w
-    let usable = vp_w - 194.0 - 44.0
+    let usable = vp_w - sidebar_width(s.sidebar_mode) - 44.0
     let min_w = 164.0
     let gap = 10.0
     let fit_f = (usable + gap) / (min_w + gap)
@@ -1547,7 +1545,6 @@ fn draw_stream_local(s: AppState, mut v: ui.View<Msg>) {
             }
             v.space()
             action_button(mut v, "ll_organize", "folder", "Organize", .Hug, 34.0, 1u64, .LocalOrganize)
-            action_button(mut v, "ll_rescan", "arrow.clockwise", "Rescan", .Hug, 34.0, 0u64, .LocalRefresh)
         }
         v.row("ll_machine_filter", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(20.0, 3.0) }) { mut v =>
             v.system_symbol("ll_mach_ic", "desktopcomputer", 14.0, 11.5, 1u8, ui.IconTint.Color { color: c_faint() })
@@ -2657,7 +2654,7 @@ fn netflix_chart_grid(s: AppState, items: Vec<NetflixTopItem>, prefix: str, is_t
     let n = items.len()
     if n == 0u64 { return }
     let vp_w = v.vp().w
-    let usable = vp_w - 194.0 - 64.0
+    let usable = vp_w - sidebar_width(s.sidebar_mode) - 64.0
     let min_w = 124.0
     let gap = 10.0
     let fit_f = (usable + gap) / (min_w + gap)
@@ -2711,7 +2708,7 @@ fn netflix_chart_section(s: AppState, key: str, title: str, sub: str, symbol: st
 fn netflix_chart_skeleton(s: AppState, key: str, title: str, sub: str, symbol: str, tone: ui.Color, mut v: ui.View<Msg>) {
     let panel_st = v.style(ui.Style { bg: .Some(c_panel()), border_w: 1.0, border: .Some(c_border()), radius: 14.0, pad: ui.Insets.xy(10.0, 10.0), fade_enter: true, animate: true })
     let vp_w = v.vp().w
-    let usable = vp_w - 194.0 - 64.0
+    let usable = vp_w - sidebar_width(s.sidebar_mode) - 64.0
     let gap = 10.0
     let cols = 5u64
     let spread = (usable - (cols - 1u64).to_f32() * gap) / cols.to_f32()
@@ -2776,7 +2773,6 @@ fn draw_stream_netflix(s: AppState, mut v: ui.View<Msg>) {
             if s.stream_data.api_key.is_empty() {
                 action_button(mut v, "nf_key", "link", "TMDB key", .Hug, 34.0, 1u64, .PickNav(CAT_SETTINGS))
             }
-            action_button(mut v, "nf_refresh", "arrow.clockwise", "Refresh", .Hug, 34.0, 1u64, .StreamRefreshNetflix)
         }
         if s.netflix_loading && !s.netflix_loaded && !has_data {
             v.scroll("nf_sk_scroll", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>

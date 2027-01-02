@@ -435,8 +435,6 @@ pub fn draw_stats_screen(s: AppState, mut v: ui.View<Msg>) {
                 v.text("st_t", "Stats & Insights", ts(mut v, 20.0, ui.FACE_SEMIBOLD, c_text()))
                 v.text("st_s", "${s.stats_events.len()} watch event(s) · ${range_label} · history + Streamyfin + Local Theater".clone(), ts(mut v, 11.5, ui.FACE_REGULAR, c_muted()))
             }
-            v.space()
-            action_button(mut v, "st_refresh", "arrow.clockwise", "Refresh", .Hug, 34.0, 0u64, .StatsRefresh)
         }
         v.row("st_ranges", ui.Box { h: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(20.0, 3.0) }) { mut v =>
             v.text("st_range_lbl", "RANGE".clone(), ts(mut v, 9.5, ui.FACE_SEMIBOLD, c_faint()))

@@ -296,6 +296,34 @@ pub fn save_history(items: Vec<HistoryItem>) -> bool needs { std.sys.Env, std.sy
     }
 }
 
+// ---------------- local UI preferences (per machine) ----------------
+
+pub fn ui_prefs_path() -> str needs { std.sys.Env } { "${data_dir()}\\ui-prefs.tsv" }
+
+pub fn load_sidebar_mode() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    if read_text_opt(ui_prefs_path()) is .Some(t) {
+        for line in t.lines() {
+            let f = line.split("\t")
+            if f.len() >= 2u64 && f[0u64].trim() == "sidebar_mode" {
+                return sidebar_mode_from_value(f[1u64])
+            }
+        }
+    }
+    SIDEBAR_EXPANDED
+}
+
+pub fn save_sidebar_mode(mode: u64) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(data_dir())) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let text = "sidebar_mode\t${sidebar_mode_value(normalize_sidebar_mode(mode))}\n"
+    match (try std.sys.write_text(ui_prefs_path(), text)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
 // ---------------- installed app, metered network & persistent cache ----------------
 
 pub extern service AppSys {

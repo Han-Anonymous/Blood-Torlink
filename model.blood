@@ -12,6 +12,51 @@ pub const CAT_SETTINGS: u64 = 7u64
 pub const CAT_STREAM: u64 = 8u64
 pub const CAT_STATS: u64 = 9u64
 
+pub const SIDEBAR_EXPANDED: u64 = 0u64
+pub const SIDEBAR_COMPACT: u64 = 1u64
+pub const SIDEBAR_HIDDEN: u64 = 2u64
+
+pub fn normalize_sidebar_mode(mode: u64) -> u64 {
+    if mode == SIDEBAR_COMPACT || mode == SIDEBAR_HIDDEN { mode } else { SIDEBAR_EXPANDED }
+}
+
+pub fn next_sidebar_mode(mode: u64) -> u64 {
+    if mode == SIDEBAR_EXPANDED { SIDEBAR_COMPACT }
+    else if mode == SIDEBAR_COMPACT { SIDEBAR_HIDDEN }
+    else { SIDEBAR_EXPANDED }
+}
+
+pub fn sidebar_mode_label(mode: u64) -> str {
+    if mode == SIDEBAR_COMPACT { "compact".clone() }
+    else if mode == SIDEBAR_HIDDEN { "hidden".clone() }
+    else { "expanded".clone() }
+}
+
+pub fn sidebar_mode_value(mode: u64) -> str {
+    if mode == SIDEBAR_COMPACT { "compact".clone() }
+    else if mode == SIDEBAR_HIDDEN { "hidden".clone() }
+    else { "expanded".clone() }
+}
+
+pub fn sidebar_mode_from_value(value: str) -> u64 {
+    let v = value.trim()
+    if v == "compact" { SIDEBAR_COMPACT }
+    else if v == "hidden" { SIDEBAR_HIDDEN }
+    else { SIDEBAR_EXPANDED }
+}
+
+pub fn sidebar_width(mode: u64) -> f32 {
+    if mode == SIDEBAR_COMPACT { 64.0 }
+    else if mode == SIDEBAR_HIDDEN { 0.0 }
+    else { 194.0 }
+}
+
+pub fn sidebar_width_i32(mode: u64) -> i32 {
+    if mode == SIDEBAR_COMPACT { 64i32 }
+    else if mode == SIDEBAR_HIDDEN { 0i32 }
+    else { 194i32 }
+}
+
 pub const SETTINGS_SEC_UPDATES: u64 = 0u64
 pub const SETTINGS_SEC_APP: u64 = 1u64
 pub const SETTINGS_SEC_STREAMYFIN: u64 = 2u64
@@ -796,6 +841,23 @@ test "date parsing" {
     let t = parse_unix_seconds("Tue, 29 Dec 2026 20:10:20 -0000")
     assert t > 1798000000u64
     assert parse_unix_seconds("") == 0u64
+}
+
+test "sidebar modes cycle and persist values" {
+    assert normalize_sidebar_mode(SIDEBAR_EXPANDED) == SIDEBAR_EXPANDED
+    assert normalize_sidebar_mode(99u64) == SIDEBAR_EXPANDED
+    assert next_sidebar_mode(SIDEBAR_EXPANDED) == SIDEBAR_COMPACT
+    assert next_sidebar_mode(SIDEBAR_COMPACT) == SIDEBAR_HIDDEN
+    assert next_sidebar_mode(SIDEBAR_HIDDEN) == SIDEBAR_EXPANDED
+    assert sidebar_mode_label(SIDEBAR_COMPACT) == "compact"
+    assert sidebar_mode_from_value("hidden") == SIDEBAR_HIDDEN
+    assert sidebar_mode_from_value(" compact ") == SIDEBAR_COMPACT
+    assert sidebar_mode_from_value("bogus") == SIDEBAR_EXPANDED
+    assert sidebar_width(SIDEBAR_EXPANDED) == 194.0
+    assert sidebar_width(SIDEBAR_COMPACT) == 64.0
+    assert sidebar_width(SIDEBAR_HIDDEN) == 0.0
+    assert sidebar_width_i32(SIDEBAR_EXPANDED) == 194i32
+    assert sidebar_width_i32(SIDEBAR_HIDDEN) == 0i32
 }
 
 test "filter and sort respects group and dead rows" {

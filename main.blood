@@ -1158,6 +1158,53 @@ fn stream_hover_reset(mut s: AppState) {
     s.stream_hover_media_opt = Option.None
 }
 
+fn nav_restore(mut s: AppState, snap: NavState, stream_sink: std.sync.Sink<StreamReq>) needs { std.sys.Env, std.sys.Fs } {
+    s.workspace = snap.workspace
+    s.screen = snap.screen
+    s.cat = snap.cat
+    s.stream_view = snap.stream_view
+    s.stream_return_view = snap.stream_return_view
+    s.stream_selected = snap.stream_selected.clone()
+    s.stream_person_return_view = snap.stream_person_return_view
+    s.stream_person_return_media = snap.stream_person_return_media.clone()
+    s.stream_person_details_return = snap.stream_person_details_return
+    s.stream_person_id = snap.stream_person_id
+    s.stream_person_cast = snap.stream_person_cast.clone()
+    s.local_filter = snap.local_filter.clone()
+    s.local_chip = snap.local_chip
+    s.local_machine = snap.local_machine.clone()
+    s.settings_section = snap.settings_section
+    s.settings_filter = snap.settings_filter.clone()
+    s.stream_details_ok = false
+    s.stream_details_loading = false
+    s.stream_details_cached = false
+    s.stream_details_collection_loading = false
+    s.stream_details_kinopoisk_loading = false
+    s.stream_details_error = "".clone()
+    s.stream_season_loading = false
+    s.stream_play_error = "".clone()
+    reset_stream_images(mut s)
+    if s.workspace == 1u64 && s.screen == CAT_STREAM {
+        if s.stream_view == STREAM_VIEW_DETAILS {
+            begin_stream_details(mut s, stream_sink)
+        } else if s.stream_view == STREAM_VIEW_PERSON {
+            begin_stream_person(mut s, stream_sink)
+        } else if s.stream_view == STREAM_VIEW_HOME {
+            if !s.stream_data.api_key.is_empty() && !s.stream_home_loaded && !s.stream_loading {
+                begin_stream_home(mut s, stream_sink)
+            }
+        } else if s.stream_view == STREAM_VIEW_MOVIES || s.stream_view == STREAM_VIEW_TV || s.stream_view == STREAM_VIEW_ANIME {
+            if !s.stream_data.api_key.is_empty() && s.stream_browse.is_empty() && !s.stream_loading {
+                begin_stream_browse(mut s, stream_sink, s.stream_view)
+            }
+        } else if s.stream_view == STREAM_VIEW_NETFLIX {
+            if !s.netflix_loaded && !s.netflix_loading {
+                begin_netflix_top10(mut s, stream_sink, false)
+            }
+        }
+    }
+}
+
 fn stream_apply_local_favorite(mut s: AppState, media: StreamMedia, on: bool) -> bool needs { std.sys.Env, std.sys.Fs, SecretSys } {
     let targets = stream_favorite_local_targets(s.local_items.clone(), media.clone())
     if targets.is_empty() { return false }
@@ -1345,6 +1392,11 @@ fn begin_stream_search(mut s: AppState, stream_sink: std.sync.Sink<StreamReq>, r
         set_notice(mut s, "Type a movie, TV show or anime to search.", 0u64)
         return
     }
+    let next = nav_capture(s)
+    next.workspace = 1u64
+    next.screen = CAT_STREAM
+    next.stream_view = STREAM_VIEW_SEARCH
+    nav_push(mut s, next)
     s.workspace = 1u64
     s.screen = CAT_STREAM
     s.stream_view = STREAM_VIEW_SEARCH
@@ -1687,7 +1739,7 @@ priv fn local_play_native(mut s: AppState, it: LocalItem, standalone: bool, star
     reset_stream_images(mut s)
     Mpv.clear_exit_fullscreen()
     Mpv.set_fullscreen(0i32)
-    if !standalone { Mpv.set_bounds(194i32, 111i32, 0i32, 90i32) }
+    if !standalone { Mpv.set_bounds(sidebar_width_i32(s.sidebar_mode), 111i32, 0i32, 90i32) }
     let mode_lbl = if standalone { "standalone mpv window" } else { "native player" }
     set_notice(mut s, "Playing from Local Library (${mode_lbl}): ${truncate(local_item_label(it), 40u64)}", 1u64)
     true
@@ -1755,7 +1807,7 @@ priv fn local_play_file(mut s: AppState, it: LocalItem, folder: str, file: str, 
         if standalone {
             WebPlayer.focus_window()
         } else {
-            WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+            WebPlayer.set_bounds(sidebar_width_i32(s.sidebar_mode), 111i32, 0i32, 90i32)
         }
         let mode_lbl = if standalone { "standalone window" } else { "Torlink theater" }
         set_notice(mut s, "Playing from Local Library (${mode_lbl}): ${truncate(local_item_label(it), 46u64)}", 1u64)
@@ -1839,7 +1891,7 @@ priv fn local_play_remote(mut s: AppState, it: LocalItem, standalone: bool, star
     reset_stream_images(mut s)
     Mpv.clear_exit_fullscreen()
     Mpv.set_fullscreen(0i32)
-    if !standalone { Mpv.set_bounds(194i32, 111i32, 0i32, 90i32) }
+    if !standalone { Mpv.set_bounds(sidebar_width_i32(s.sidebar_mode), 111i32, 0i32, 90i32) }
     let mode_lbl = if standalone { "standalone mpv window" } else { "native player" }
     set_notice(mut s, "Playing from ${source_lbl} (${mode_lbl}): ${truncate(local_item_label(it), 38u64)}", 1u64)
     true
@@ -2215,7 +2267,7 @@ fn start_stream_watch(mut s: AppState, season: u64, episode: u64, standalone: bo
         if standalone {
             WebPlayer.focus_window()
         } else {
-            WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+            WebPlayer.set_bounds(sidebar_width_i32(s.sidebar_mode), 111i32, 0i32, 90i32)
         }
         return
     }
@@ -2284,7 +2336,7 @@ fn start_trailer(mut s: AppState, standalone: bool) needs { WebPlayer, ui.deskto
             if standalone {
                 WebPlayer.focus_window()
             } else {
-                WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+                WebPlayer.set_bounds(sidebar_width_i32(s.sidebar_mode), 111i32, 0i32, 90i32)
             }
             let where_txt = if standalone { "standalone window" } else { "Torlink player" }
             set_notice(mut s, "Playing trailer in ${where_txt}: ${truncate(title, 44u64)}", 0u64)
@@ -2885,7 +2937,7 @@ fn handle_msg(
             if s.stream_view == STREAM_VIEW_PLAYER && s.player_active && s.player_embedded {
                 let closed_wnd = false
                 if s.player_native {
-                    if !s.player_standalone { Mpv.set_bounds(194i32, 111i32, 0i32, 90i32) }
+                    if !s.player_standalone { Mpv.set_bounds(sidebar_width_i32(s.sidebar_mode), 111i32, 0i32, 90i32) }
                     let fl = Mpv.flags()
                     if (fl & 512u32) != 0u32 { closed_wnd = true }
                     s.player_loading = (fl & 2u32) != 0u32
@@ -2902,7 +2954,7 @@ fn handle_msg(
                     s.player_time_ms = Mpv.time_ms()
                     s.player_duration_ms = Mpv.duration_ms()
                 } else {
-                    if !s.player_standalone { WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32) }
+                    if !s.player_standalone { WebPlayer.set_bounds(sidebar_width_i32(s.sidebar_mode), 111i32, 0i32, 90i32) }
                     WebPlayer.ensure_audio()
                     let fl = WebPlayer.flags()
                     if (fl & 512u32) != 0u32 { closed_wnd = true }
@@ -2998,6 +3050,9 @@ fn handle_msg(
                 .Some(m) => {
                     let dir = s.config.download_dir.clone()
                     if queue_download(mut s, m.info_hash.clone(), m.name.clone(), m.magnet.clone(), "".clone(), dir, s.config.sequential_download, eng_sink) {
+                        let next = nav_capture(s)
+                        next.screen = CAT_DOWNLOADS
+                        nav_push(mut s, next)
                         s.screen = CAT_DOWNLOADS
                         s.query = "".clone()
                     }
@@ -3012,6 +3067,10 @@ fn handle_msg(
             start_search(mut s, net_sink, "".clone())
         }
         Msg.PickNav(nav) => {
+            let next = nav_capture(s)
+            next.screen = nav
+            if nav <= CAT_ANIME { next.cat = nav }
+            nav_push(mut s, next)
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
@@ -3194,6 +3253,9 @@ fn handle_msg(
                 let h = s.history[i].clone()
                 let dir = s.config.download_dir.clone()
                 if queue_download(mut s, h.id.clone(), h.name.clone(), h.magnet.clone(), h.source.clone(), dir, s.config.sequential_download, eng_sink) {
+                    let next = nav_capture(s)
+                    next.screen = CAT_DOWNLOADS
+                    nav_push(mut s, next)
                     s.screen = CAT_DOWNLOADS
                 }
             }
@@ -3315,6 +3377,17 @@ fn handle_msg(
             }
         }
         Msg.SetWorkspace(w) => {
+            let next = nav_capture(s)
+            next.workspace = w
+            if w == 1u64 {
+                next.screen = CAT_STREAM
+                next.stream_view = STREAM_VIEW_HOME
+                next.stream_return_view = STREAM_VIEW_HOME
+            } else {
+                next.screen = s.cat
+                next.stream_view = STREAM_VIEW_HOME
+            }
+            nav_push(mut s, next)
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
@@ -3341,6 +3414,23 @@ fn handle_msg(
             }
         }
         Msg.PickStreamView(view) => {
+            let target = if view == STREAM_VIEW_LOCAL {
+                STREAM_VIEW_LOCAL
+            } else if view == STREAM_VIEW_NETFLIX {
+                STREAM_VIEW_NETFLIX
+            } else if s.stream_data.api_key.is_empty() {
+                STREAM_VIEW_HOME
+            } else if view == STREAM_VIEW_HOME || view == STREAM_VIEW_MOVIES || view == STREAM_VIEW_TV
+                || view == STREAM_VIEW_ANIME || view == STREAM_VIEW_LIBRARY || view == STREAM_VIEW_SEARCH {
+                view
+            } else {
+                s.stream_view
+            }
+            let next = nav_capture(s)
+            next.workspace = 1u64
+            next.screen = CAT_STREAM
+            next.stream_view = target
+            nav_push(mut s, next)
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
@@ -3377,6 +3467,11 @@ fn handle_msg(
             }
         }
         Msg.StreamRefreshHome => {
+            let next = nav_capture(s)
+            next.workspace = 1u64
+            next.screen = CAT_STREAM
+            next.stream_view = STREAM_VIEW_HOME
+            nav_push(mut s, next)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
             s.stream_source_menu_open = false
@@ -3398,6 +3493,11 @@ fn handle_msg(
             }
         }
         Msg.StreamRefreshNetflix => {
+            let next = nav_capture(s)
+            next.workspace = 1u64
+            next.screen = CAT_STREAM
+            next.stream_view = STREAM_VIEW_NETFLIX
+            nav_push(mut s, next)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
             s.stream_source_menu_open = false
@@ -3426,6 +3526,12 @@ fn handle_msg(
             begin_stream_search(mut s, stream_sink, q)
         }
         Msg.StreamOpenDetails(media) => {
+            let next = nav_capture(s)
+            next.workspace = 1u64
+            next.screen = CAT_STREAM
+            next.stream_view = STREAM_VIEW_DETAILS
+            next.stream_selected = media.clone()
+            nav_push(mut s, next)
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
@@ -3442,6 +3548,12 @@ fn handle_msg(
         }
         Msg.StreamOpenNetflixItem(item) => {
             if item.tmdb_matched && item.tmdb.id > 0u64 {
+                let next = nav_capture(s)
+                next.workspace = 1u64
+                next.screen = CAT_STREAM
+                next.stream_view = STREAM_VIEW_DETAILS
+                next.stream_selected = item.tmdb.clone()
+                nav_push(mut s, next)
                 stop_stream_player(mut s)
                 s.stream_ctx_open = false
                 s.ai_sug_ctx_open = false
@@ -3465,6 +3577,13 @@ fn handle_msg(
                 set_notice(mut s, "No TMDB profile is linked to this cast member.", 2u64)
                 return
             }
+            let next = nav_capture(s)
+            next.workspace = 1u64
+            next.screen = CAT_STREAM
+            next.stream_view = STREAM_VIEW_PERSON
+            next.stream_person_id = cast.id
+            next.stream_person_cast = cast.clone()
+            nav_push(mut s, next)
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
@@ -3500,17 +3619,37 @@ fn handle_msg(
             s.palette_open = false
             s.stream_source_menu_open = !s.stream_source_menu_open
         }
-        Msg.StreamBack => {
+        Msg.StreamBack | Msg.NavBack => {
+            if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_PLAYER {
+                s.play_menu_open = false
+                let was_local = !s.player_local_id.is_empty()
+                if s.player_duration_ms > 0u64 && !s.player_history_key.is_empty() {
+                    let _ = stream_history_update_progress(mut s.stream_data, s.player_history_key.clone(), s.player_time_ms, s.player_duration_ms)
+                    let _ = save_stream_data(s.stream_data.clone())
+                }
+                stop_stream_player(mut s)
+                s.stream_view = if was_local { STREAM_VIEW_LOCAL } else { STREAM_VIEW_DETAILS }
+                if was_local { s.local_scan_dirty = true }
+                reset_stream_images(mut s)
+                return
+            }
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
             s.play_menu_open = false
             s.stream_source_menu_open = false
+            s.local_ctx_open = false
+            s.palette_open = false
             stream_hover_reset(mut s)
-            if s.stream_view == STREAM_VIEW_PERSON {
+            let back = nav_take_back(mut s)
+            if back is .Some(snap) {
+                nav_restore(mut s, snap, stream_sink)
+                return
+            }
+            if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_PERSON {
                 s.stream_person_loading = false
-                let back = s.stream_person_return_view
-                if back == STREAM_VIEW_DETAILS && s.stream_person_return_media.id > 0u64 {
+                let back_view = s.stream_person_return_view
+                if back_view == STREAM_VIEW_DETAILS && s.stream_person_return_media.id > 0u64 {
                     s.stream_view = STREAM_VIEW_DETAILS
                     s.stream_selected = s.stream_person_return_media.clone()
                     s.stream_return_view = s.stream_person_details_return
@@ -3518,7 +3657,7 @@ fn handle_msg(
                     reset_stream_images(mut s)
                     begin_stream_details(mut s, stream_sink)
                 } else {
-                    s.stream_view = back
+                    s.stream_view = back_view
                     s.stream_details_ok = false
                     s.stream_details_loading = false
                     s.stream_details_cached = false
@@ -3531,16 +3670,106 @@ fn handle_msg(
                 }
                 return
             }
-            s.stream_view = s.stream_return_view
-            s.stream_details_ok = false
-            s.stream_details_loading = false
-            s.stream_details_cached = false
-            s.stream_details_collection_loading = false
-            s.stream_details_kinopoisk_loading = false
-            s.stream_details_error = "".clone()
-            s.stream_season_loading = false
-            s.stream_play_error = "".clone()
-            reset_stream_images(mut s)
+            if s.workspace == 1u64 && s.screen == CAT_STREAM && s.stream_view == STREAM_VIEW_DETAILS {
+                s.stream_view = s.stream_return_view
+                s.stream_details_ok = false
+                s.stream_details_loading = false
+                s.stream_details_cached = false
+                s.stream_details_collection_loading = false
+                s.stream_details_kinopoisk_loading = false
+                s.stream_details_error = "".clone()
+                s.stream_season_loading = false
+                s.stream_play_error = "".clone()
+                reset_stream_images(mut s)
+                return
+            }
+            set_notice(mut s, "Nothing to go back to.", 0u64)
+        }
+        Msg.RefreshCurrent => {
+            s.stream_ctx_open = false
+            s.ai_sug_ctx_open = false
+            s.stream_source_menu_open = false
+            if s.screen <= CAT_ANIME {
+                cmds.send(Msg.RefreshSearch)
+            } else if s.screen == CAT_DOWNLOADS || s.screen == CAT_SEEDING {
+                let _ = eng_sink.try_send(EngineReq.Poll)
+                s.peer_downloads = peer_load_remote_downloads()
+                s.peer_transfers = peer_load_transfers()
+                s.peers = peer_load_peers()
+                s.peer_sync_status = peer_load_sync_status()
+                set_notice(mut s, "Refreshing torrent status and peer transfers...", 2u64)
+            } else if s.screen == CAT_STREAM {
+                if s.stream_view == STREAM_VIEW_PLAYER {
+                    cmds.send(Msg.StreamPlayerReload)
+                } else if s.stream_view == STREAM_VIEW_LOCAL {
+                    cmds.send(Msg.LocalRefresh)
+                } else if s.stream_view == STREAM_VIEW_NETFLIX {
+                    cmds.send(Msg.StreamRefreshNetflix)
+                } else if s.stream_view == STREAM_VIEW_SEARCH {
+                    let q = if !s.stream_submitted.trim().is_empty() { s.stream_submitted.clone() } else { s.stream_query.trim().clone() }
+                    if q.trim().is_empty() { cmds.send(Msg.StreamSearchSubmit) }
+                    else { cmds.send(Msg.StreamSearchRecent(q)) }
+                } else if s.stream_view == STREAM_VIEW_DETAILS {
+                    cmds.send(Msg.StreamRetryDetails)
+                } else if s.stream_view == STREAM_VIEW_PERSON {
+                    cmds.send(Msg.StreamRetryPerson)
+                } else if s.stream_view == STREAM_VIEW_MOVIES || s.stream_view == STREAM_VIEW_TV || s.stream_view == STREAM_VIEW_ANIME {
+                    cmds.send(Msg.StreamRetryBrowse)
+                } else if s.stream_view == STREAM_VIEW_LIBRARY {
+                    s.stream_data = load_stream_data()
+                    reset_stream_images(mut s)
+                    set_notice(mut s, "My Library refreshed.", 1u64)
+                } else if s.stream_view == STREAM_VIEW_HOME {
+                    if s.stream_data.api_key.is_empty() {
+                        s.stream_data = load_stream_data()
+                        set_notice(mut s, "Streaming settings refreshed.", 0u64)
+                    } else {
+                        cmds.send(Msg.StreamRefreshHome)
+                    }
+                } else {
+                    s.stream_data = load_stream_data()
+                    set_notice(mut s, "Streaming settings refreshed.", 0u64)
+                }
+            } else if s.screen == CAT_STATS {
+                cmds.send(Msg.StatsRefresh)
+            } else {
+                s.serve_status = load_serve_status()
+                s.serve_autostart = serve_autostart_enabled()
+                s.tailscale = refresh_tailscale()
+                s.peers = peer_load_peers()
+                s.peer_sync_status = peer_load_sync_status()
+                s.peer_downloads = peer_load_remote_downloads()
+                s.peer_transfers = peer_load_transfers()
+                s.download_dest = peer_download_dest_get()
+                s.local_items = local_library_with_peers()
+                s.local_loaded = true
+                s.sys_info_tick = 0u64
+                s.serve_last_tick = 0u64
+                s.peer_refresh_tick = 0u64
+                set_notice(mut s, "Settings status refreshed.", 1u64)
+            }
+        }
+        Msg.CycleSidebarMode => {
+            let mode = next_sidebar_mode(s.sidebar_mode)
+            s.sidebar_mode = mode
+            let _ = save_sidebar_mode(mode)
+            if s.player_active && !s.player_standalone && s.player_embedded {
+                if s.player_native { Mpv.set_bounds(sidebar_width_i32(mode), 111i32, 0i32, 90i32) }
+                else { WebPlayer.set_bounds(sidebar_width_i32(mode), 111i32, 0i32, 90i32) }
+            }
+            set_notice(mut s, "Navigation sidebar: ${sidebar_mode_label(mode)}.", 0u64)
+        }
+        Msg.SetSidebarMode(mode) => {
+            let next_mode = normalize_sidebar_mode(mode)
+            if s.sidebar_mode != next_mode {
+                s.sidebar_mode = next_mode
+                let _ = save_sidebar_mode(next_mode)
+                if s.player_active && !s.player_standalone && s.player_embedded {
+                    if s.player_native { Mpv.set_bounds(sidebar_width_i32(next_mode), 111i32, 0i32, 90i32) }
+                    else { WebPlayer.set_bounds(sidebar_width_i32(next_mode), 111i32, 0i32, 90i32) }
+                }
+                set_notice(mut s, "Navigation sidebar: ${sidebar_mode_label(next_mode)}.", 0u64)
+            }
         }
         Msg.StreamRetryDetails => {
             reset_stream_images(mut s)
@@ -3651,6 +3880,14 @@ fn handle_msg(
             }
             match local_library_match_movie(s.local_items.clone(), media.clone()) {
                 .Some(it) => {
+                    let next = nav_capture(s)
+                    next.workspace = 1u64
+                    next.screen = CAT_STREAM
+                    next.stream_view = STREAM_VIEW_LOCAL
+                    next.local_filter = it.title.clone()
+                    next.local_chip = 0u64
+                    next.local_machine = "__local".clone()
+                    nav_push(mut s, next)
                     s.workspace = 1u64
                     s.screen = CAT_STREAM
                     s.stream_view = STREAM_VIEW_LOCAL
@@ -3662,6 +3899,11 @@ fn handle_msg(
                     set_notice(mut s, "Already in your Local Library: ${truncate(it.title.clone(), 48u64)}", 1u64)
                 },
                 .None => {
+                    let next = nav_capture(s)
+                    next.workspace = 0u64
+                    next.screen = CAT_ALL
+                    next.cat = CAT_ALL
+                    nav_push(mut s, next)
                     stop_stream_player(mut s)
                     s.stream_ctx_open = false
                     s.ai_sug_ctx_open = false
@@ -3688,13 +3930,18 @@ fn handle_msg(
             }
         }
         Msg.StreamFindTorrents => {
-            stop_stream_player(mut s)
-            s.stream_ctx_open = false
             if s.stream_selected.id == 0u64 { return }
             let media = s.stream_selected.clone()
             let title = media_title(media.clone())
             let year = media_year(media.clone())
             let q = if year.is_empty() { title.clone() } else { "${title} ${year}".clone() }
+            let next = nav_capture(s)
+            next.workspace = 0u64
+            next.screen = CAT_ALL
+            next.cat = CAT_ALL
+            nav_push(mut s, next)
+            stop_stream_player(mut s)
+            s.stream_ctx_open = false
             s.workspace = 0u64
             s.screen = CAT_ALL
             s.cat = CAT_ALL
@@ -3934,7 +4181,7 @@ fn handle_msg(
                     WebPlayer.focus_window()
                     set_notice(mut s, "Player opened in a standalone window.", 0u64)
                 } else {
-                    WebPlayer.set_bounds(194i32, 111i32, 0i32, 90i32)
+                    WebPlayer.set_bounds(sidebar_width_i32(s.sidebar_mode), 111i32, 0i32, 90i32)
                     set_notice(mut s, "Player moved back into Torlink.", 0u64)
                 }
             }
@@ -4019,6 +4266,11 @@ fn handle_msg(
         }
         Msg.StreamMediaTorrents(media) => {
             s.stream_ctx_open = false
+            let next = nav_capture(s)
+            next.workspace = 0u64
+            next.screen = CAT_ALL
+            next.cat = CAT_ALL
+            nav_push(mut s, next)
             stop_stream_player(mut s)
             let title = media_title(media.clone())
             let year = media_year(media.clone())
@@ -4563,6 +4815,11 @@ fn handle_msg(
         Msg.AiApplyExpansion(q) => {
             let query = q.trim().clone()
             if query.is_empty() { return }
+            let next = nav_capture(s)
+            next.workspace = 0u64
+            next.screen = CAT_ALL
+            next.cat = CAT_ALL
+            nav_push(mut s, next)
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_search_variants = []
@@ -4600,6 +4857,12 @@ fn handle_msg(
             ai_submit_question(mut s, ai_sink, p)
         }
         Msg.OpenAiSettings => {
+            let next = nav_capture(s)
+            next.workspace = 1u64
+            next.screen = CAT_SETTINGS
+            next.settings_section = SETTINGS_SEC_AI
+            next.settings_filter = "".clone()
+            nav_push(mut s, next)
             s.ai_overlay_open = false
             s.palette_open = false
             s.stream_ctx_open = false
@@ -4614,6 +4877,11 @@ fn handle_msg(
         Msg.TorrentSearchFor(q) => {
             let query = q.trim().clone()
             if query.is_empty() { return }
+            let next = nav_capture(s)
+            next.workspace = 0u64
+            next.screen = CAT_ALL
+            next.cat = CAT_ALL
+            nav_push(mut s, next)
             stop_stream_player(mut s)
             s.stream_ctx_open = false
             s.ai_sug_ctx_open = false
@@ -4725,6 +4993,11 @@ fn handle_msg(
             if idx < s.ai_suggestions.len() {
                 let sug = s.ai_suggestions[idx].clone()
                 let q = if sug.year > 0u64 { "${sug.title} ${sug.year}".clone() } else { sug.title.clone() }
+                let next = nav_capture(s)
+                next.workspace = 0u64
+                next.screen = CAT_ALL
+                next.cat = CAT_ALL
+                nav_push(mut s, next)
                 stop_stream_player(mut s)
                 s.stream_ctx_open = false
                 s.ai_sug_ctx_open = false
@@ -4910,7 +5183,14 @@ fn handle_msg(
             set_notice(mut s, "Full machine resync requested...", 2u64)
         }
         Msg.OpenMachines => {
+            let next = nav_capture(s)
+            next.screen = CAT_SETTINGS
+            next.workspace = 1u64
+            next.settings_section = SETTINGS_SEC_MACHINES
+            next.settings_filter = "".clone()
+            nav_push(mut s, next)
             s.screen = CAT_SETTINGS
+            s.workspace = 1u64
             s.settings_section = SETTINGS_SEC_MACHINES
             s.settings_filter = "".clone()
             s.peers = peer_load_peers()
@@ -5327,6 +5607,13 @@ fn handle_msg(
             set_notice(mut s, "Removed saved search: ${truncate(q.clone(), 42u64)}", 0u64)
         }
         Msg.SearchApplyLibrary(q) => {
+            let next = nav_capture(s)
+            next.workspace = 1u64
+            next.screen = CAT_STREAM
+            next.stream_view = STREAM_VIEW_LOCAL
+            next.local_filter = q.clone()
+            next.local_chip = 0u64
+            nav_push(mut s, next)
             s.workspace = 1u64
             s.screen = CAT_STREAM
             s.stream_view = STREAM_VIEW_LOCAL

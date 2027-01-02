@@ -418,6 +418,39 @@ fn icon_action_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, si
     v.describe_click_label(label)
 }
 
+priv fn shell_icon_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, enabled: bool, active: bool, size: f32, tone: ui.Color, move msg: Msg) {
+    let base = if active { ui.Color.over_srgb(c_card(), tone, 0.20) } else { c_card() }
+    let st = v.style(ui.Style {
+        bg: .Some(base),
+        hover_bg: .Some(if enabled { ui.Color.over_srgb(c_card(), tone, 0.28) } else { base }),
+        pressed_bg: .Some(if enabled { ui.Color.over_srgb(c_card(), tone, 0.36) } else { base }),
+        border_w: 1.0,
+        border: .Some(if active && enabled { tone.scale_alpha(0.65) } else { c_border() }),
+        hover_border: .Some(if enabled { tone.scale_alpha(0.72) } else { c_border() }),
+        radius: 9.0,
+        animate: true,
+        opacity: if enabled { 1.0 } else { 0.42 },
+    })
+    let fg = if !enabled { c_faint() } else if active { tone } else { c_text() }
+    v.row(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center, style: st }) { mut v =>
+        if enabled { v.on_click(msg) }
+        v.system_symbol("ic", symbol, size * 0.56, size * 0.44, 1u8, ui.IconTint.Color { color: fg })
+    }
+    v.describe_click_label(label)
+}
+
+fn shell_topbar_controls(s: AppState, mut v: ui.View<Msg>) {
+    let mode = s.sidebar_mode
+    let next_mode = next_sidebar_mode(mode)
+    let side_icon = if mode == SIDEBAR_COMPACT { "rectangle.split.2x1".clone() }
+        else if mode == SIDEBAR_HIDDEN { "line.3.horizontal".clone() }
+        else { "sidebar.left".clone() }
+    let side_label = "Navigation sidebar: ${sidebar_mode_label(mode)} - click for ${sidebar_mode_label(next_mode)}".clone()
+    shell_icon_button(mut v, "top_sidebar", side_icon, side_label, true, mode != SIDEBAR_EXPANDED, 42.0, c_accent2(), .CycleSidebarMode)
+    shell_icon_button(mut v, "top_back", "arrow.left", "Back", nav_can_go_back(s), false, 42.0, c_accent2(), .NavBack)
+    shell_icon_button(mut v, "top_refresh", "arrow.clockwise", "Refresh current screen", true, false, 42.0, c_accent2(), .RefreshCurrent)
+}
+
 fn card_header(mut v: ui.View<Msg>, key: str, symbol: str, title: str, subtitle: str) {
     let title_st = ts(mut v, 15.0, ui.FACE_SEMIBOLD, c_text())
     let desc_st = ts(mut v, 12.0, ui.FACE_REGULAR, c_muted())
@@ -436,8 +469,9 @@ fn screen_style(mut v: ui.View<Msg>) -> ui.StyleId {
 
 // ---------------- sidebar ----------------
 
-priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, nav: u64, selected: bool, badge: u64, update_flag: bool) {
+priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, nav: u64, selected: bool, badge: u64, update_flag: bool, compact: bool) {
     let tone = nav_color(nav)
+    let pad_x: f32 = if compact { 6.0 } else { 8.0 }
     let st = if selected {
         let sel_bg = ui.Color.over_srgb(c_sidebar(), tone, 0.18)
         v.style(ui.Style {
@@ -448,7 +482,7 @@ priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, nav: u64, selected: 
             border: .Some(tone.scale_alpha(0.45)),
             hover_border: .Some(tone.scale_alpha(0.65)),
             radius: 10.0,
-            pad: ui.Insets.xy(8.0, 6.0),
+            pad: ui.Insets.xy(pad_x, 6.0),
             animate: true,
         })
     } else {
@@ -457,7 +491,7 @@ priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, nav: u64, selected: 
             hover_bg: .Some(c_card()),
             pressed_bg: .Some(c_card_hover()),
             radius: 10.0,
-            pad: ui.Insets.xy(8.0, 6.0),
+            pad: ui.Insets.xy(pad_x, 6.0),
             animate: true,
         })
     }
@@ -467,28 +501,38 @@ priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, nav: u64, selected: 
     let badge_fg = ui.Color.mix_srgb(tone, c_text(), 0.35)
     let bdg_st = ts(mut v, 10.5, ui.FACE_SEMIBOLD, badge_fg)
     let bdg_box = v.style(ui.Style { bg: .Some(tone.scale_alpha(0.20)), radius: 8.0, pad: ui.Insets.xy(6.0, 1.0) })
-    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 9.0, style: st }) { mut v =>
+    let compact_dot = compact && (badge > 0u64 || update_flag)
+    let gap: f32 = if compact && compact_dot { 3.0 } else if compact { 0.0 } else { 9.0 }
+    let justify = if compact { ui.Justify.Center } else { ui.Justify.Start }
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap, justify, style: st }) { mut v =>
         v.on_click(Msg.PickNav(nav))
         nav_icon_tile(mut v, "nav_tile", nav_icon(nav), tone, selected)
-        v.text("label", label, lbl_st)
-        v.space()
-        if badge > 0u64 {
-            v.row("badge_box", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: bdg_box }) { mut v =>
-                v.text("badge", "${badge}", bdg_st)
+        if !compact {
+            v.text("label", label, lbl_st)
+            v.space()
+            if badge > 0u64 {
+                v.row("badge_box", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: bdg_box }) { mut v =>
+                    v.text("badge", "${badge}", bdg_st)
+                }
             }
-        }
-        if update_flag && badge == 0u64 {
-            let upd_st = ts(mut v, 9.0, ui.FACE_SEMIBOLD, c_on_accent())
-            let upd_box = v.style(ui.Style { bg: .Some(c_accent()), radius: 8.0, pad: ui.Insets.xy(6.0, 2.0), animate: true })
-            v.row("update_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: upd_box }) { mut v =>
-                v.text("t", "UPDATE", upd_st)
+            if update_flag && badge == 0u64 {
+                let upd_st = ts(mut v, 9.0, ui.FACE_SEMIBOLD, c_on_accent())
+                let upd_box = v.style(ui.Style { bg: .Some(c_accent()), radius: 8.0, pad: ui.Insets.xy(6.0, 2.0), animate: true })
+                v.row("update_badge", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: upd_box }) { mut v =>
+                    v.text("t", "UPDATE", upd_st)
+                }
             }
+        } else if compact_dot {
+            let dot_c = if update_flag && badge == 0u64 { c_accent() } else { tone }
+            let dot_st = v.style(ui.Style { bg: .Some(dot_c), radius: 3.0 })
+            v.rect("nav_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
         }
     }
 }
 
-fn workspace_tab(mut v: ui.View<Msg>, key: str, label: str, symbol: str, target: u64, active: bool) {
+priv fn workspace_tab(mut v: ui.View<Msg>, key: str, label: str, symbol: str, target: u64, active: bool, compact: bool) {
     let tone = if target == 0u64 { ui.Color.srgb(56u8, 189u8, 248u8, 1.0) } else { ui.Color.srgb(167u8, 139u8, 250u8, 1.0) }
+    let pad_x: f32 = if compact { 2.0 } else { 6.0 }
     let st = if active {
         let top = ui.Color.over_srgb(c_sidebar(), tone, 0.34)
         let bot = ui.Color.over_srgb(c_sidebar(), tone, 0.10)
@@ -499,7 +543,7 @@ fn workspace_tab(mut v: ui.View<Msg>, key: str, label: str, symbol: str, target:
             border_w: 1.0,
             border: .Some(tone.scale_alpha(0.6)),
             radius: 9.0,
-            pad: ui.Insets.xy(6.0, 5.0),
+            pad: ui.Insets.xy(pad_x, 5.0),
             animate: true,
         })
     } else {
@@ -510,7 +554,7 @@ fn workspace_tab(mut v: ui.View<Msg>, key: str, label: str, symbol: str, target:
             border_w: 1.0,
             border: .Some(c_border()),
             radius: 9.0,
-            pad: ui.Insets.xy(6.0, 5.0),
+            pad: ui.Insets.xy(pad_x, 5.0),
             animate: true,
         })
     }
@@ -518,12 +562,15 @@ fn workspace_tab(mut v: ui.View<Msg>, key: str, label: str, symbol: str, target:
     v.row(key, ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Center, gap: 5.0, style: st }) { mut v =>
         v.on_click(Msg.SetWorkspace(target))
         v.system_symbol("ic", symbol, 15.0, 12.0, 1u8, ui.IconTint.Color { color: fg })
-        v.text("t", label, ts(mut v, 11.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if active { c_text() } else { c_muted() }))
+        if !compact {
+            v.text("t", label, ts(mut v, 11.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, if active { c_text() } else { c_muted() }))
+        }
     }
 }
 
-priv fn stream_nav_item(mut v: ui.View<Msg>, key: str, label: str, symbol: str, view: u64, selected: bool, badge: u64) {
+priv fn stream_nav_item(mut v: ui.View<Msg>, key: str, label: str, symbol: str, view: u64, selected: bool, badge: u64, compact: bool) {
     let tone = stream_view_color(view)
+    let pad_x: f32 = if compact { 6.0 } else { 8.0 }
     let st = if selected {
         let sel_bg = ui.Color.over_srgb(c_sidebar(), tone, 0.18)
         v.style(ui.Style {
@@ -534,7 +581,7 @@ priv fn stream_nav_item(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
             border: .Some(tone.scale_alpha(0.45)),
             hover_border: .Some(tone.scale_alpha(0.65)),
             radius: 10.0,
-            pad: ui.Insets.xy(8.0, 6.0),
+            pad: ui.Insets.xy(pad_x, 6.0),
             animate: true,
         })
     } else {
@@ -543,7 +590,7 @@ priv fn stream_nav_item(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
             hover_bg: .Some(c_card()),
             pressed_bg: .Some(c_card_hover()),
             radius: 10.0,
-            pad: ui.Insets.xy(8.0, 6.0),
+            pad: ui.Insets.xy(pad_x, 6.0),
             animate: true,
         })
     }
@@ -552,22 +599,31 @@ priv fn stream_nav_item(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
     let badge_fg = ui.Color.mix_srgb(tone, c_text(), 0.35)
     let bdg_st = ts(mut v, 10.5, ui.FACE_SEMIBOLD, badge_fg)
     let bdg_box = v.style(ui.Style { bg: .Some(tone.scale_alpha(0.20)), radius: 8.0, pad: ui.Insets.xy(6.0, 1.0) })
-    v.row(key, ui.Box { h: .Hug, align: .Center, gap: 9.0, style: st }) { mut v =>
+    let compact_dot = compact && badge > 0u64
+    let gap: f32 = if compact && compact_dot { 3.0 } else if compact { 0.0 } else { 9.0 }
+    let justify = if compact { ui.Justify.Center } else { ui.Justify.Start }
+    v.row(key, ui.Box { h: .Hug, align: .Center, gap, justify, style: st }) { mut v =>
         v.on_click(Msg.PickStreamView(view))
         nav_icon_tile(mut v, "nav_tile", symbol, tone, selected)
-        v.text("label", label, ts(mut v, 13.5, lbl_face, lbl_c))
-        v.space()
-        if badge > 0u64 {
-            v.row("badge_box", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: bdg_box }) { mut v =>
-                v.text("badge", "${badge}", bdg_st)
+        if !compact {
+            v.text("label", label, ts(mut v, 13.5, lbl_face, lbl_c))
+            v.space()
+            if badge > 0u64 {
+                v.row("badge_box", ui.Box { w: .Hug, h: .Hug, align: .Center, justify: .Center, style: bdg_box }) { mut v =>
+                    v.text("badge", "${badge}", bdg_st)
+                }
             }
+        } else if compact_dot {
+            let dot_st = v.style(ui.Style { bg: .Some(tone), radius: 3.0 })
+            v.rect("nav_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: dot_st })
         }
     }
 }
 
-fn ai_sidebar_item(s: AppState, mut v: ui.View<Msg>) {
+fn ai_sidebar_item(s: AppState, mut v: ui.View<Msg>, compact: bool) {
     let ready = !s.config.ai_provider.trim().is_empty()
     let tone = if ready { c_accent2() } else { c_warn() }
+    let pad_x: f32 = if compact { 4.0 } else { 8.0 }
     let st = if s.ai_overlay_open {
         v.style(ui.Style {
             bg: .Some(ui.Color.over_srgb(c_sidebar(), c_accent2(), 0.20)),
@@ -575,7 +631,7 @@ fn ai_sidebar_item(s: AppState, mut v: ui.View<Msg>) {
             border_w: 1.0,
             border: .Some(c_accent2().scale_alpha(0.5)),
             radius: 10.0,
-            pad: ui.Insets.xy(8.0, 6.0),
+            pad: ui.Insets.xy(pad_x, 6.0),
             animate: true,
         })
     } else {
@@ -584,7 +640,7 @@ fn ai_sidebar_item(s: AppState, mut v: ui.View<Msg>) {
             hover_bg: .Some(c_card()),
             pressed_bg: .Some(c_card_hover()),
             radius: 10.0,
-            pad: ui.Insets.xy(8.0, 6.0),
+            pad: ui.Insets.xy(pad_x, 6.0),
             animate: true,
         })
     }
@@ -592,21 +648,28 @@ fn ai_sidebar_item(s: AppState, mut v: ui.View<Msg>) {
     let lbl_c = if ready { c_text() } else { c_muted() }
     let dot_c = if ready { c_accent2() } else { c_warn() }
     let dot_st = v.style(ui.Style { bg: .Some(dot_c), radius: 4.0 })
-    v.row("nav_ai", ui.Box { h: .Hug, align: .Center, gap: 9.0, style: st }) { mut v =>
+    let gap: f32 = if compact { 3.0 } else { 9.0 }
+    let justify = if compact { ui.Justify.Center } else { ui.Justify.Start }
+    v.row("nav_ai", ui.Box { h: .Hug, align: .Center, gap, justify, style: st }) { mut v =>
         v.on_click(Msg.AiOverlayOpen)
         nav_icon_tile(mut v, "nav_tile", "sparkles", tone, s.ai_overlay_open)
-        v.text("label", "AI Assistant", ts(mut v, 13.0, lbl_face, lbl_c))
-        v.space()
+        if !compact {
+            v.text("label", "AI Assistant", ts(mut v, 13.0, lbl_face, lbl_c))
+            v.space()
+        }
         if s.ai_busy {
-            ui.kit.spinner(mut v, "ai_nav_spin", 14.0, c_warn())
+            ui.kit.spinner(mut v, "ai_nav_spin", if compact { 11.0 } else { 14.0 }, c_warn())
         } else {
-            v.rect("ai_nav_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+            let dot_sz: f32 = if compact { 6.0 } else { 7.0 }
+            v.rect("ai_nav_dot", ui.Box { w: .Fixed { pt: dot_sz }, h: .Fixed { pt: dot_sz }, style: dot_st })
         }
     }
 }
 
 fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
-    let root = v.style(ui.Style { bg: .Some(c_sidebar()), pad: ui.Insets.xy(12.0, 12.0) })
+    let compact = s.sidebar_mode == SIDEBAR_COMPACT
+    let side_pad: f32 = if compact { 8.0 } else { 12.0 }
+    let root = v.style(ui.Style { bg: .Some(c_sidebar()), pad: ui.Insets.xy(side_pad, 12.0) })
     let mark_box = v.style(ui.Style {
         gradient: .Some(ui.Gradient {
             from: ui.Color.srgb(167u8, 139u8, 250u8, 1.0),
@@ -622,53 +685,67 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
     let sub_st = ts(mut v, 9.0, ui.FACE_SEMIBOLD, c_faint())
     let section_st = ts(mut v, 9.5, ui.FACE_SEMIBOLD, c_faint())
     let div_st = v.style(ui.Style { bg: .Some(c_border()) })
-    v.col("sidebar", ui.Box { w: .Fixed { pt: 194.0 }, h: .Fill, style: root, gap: 5.0 }) { mut v =>
-        v.row("brand", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+    let brand_justify = if compact { ui.Justify.Center } else { ui.Justify.Start }
+    v.col("sidebar", ui.Box { w: .Fixed { pt: sidebar_width(s.sidebar_mode) }, h: .Fill, style: root, gap: 5.0 }) { mut v =>
+        v.row("brand", ui.Box { h: .Hug, align: .Center, gap: 10.0, justify: brand_justify }) { mut v =>
             v.row("mark", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 38.0 }, align: .Center, justify: .Center, style: mark_box }) { mut v =>
                 v.text("letter", "t", t_st)
             }
-            v.col("wordmark", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
-                v.text("name", "torlink", brand_st)
-                v.text("sub", "DESKTOP · BLOOD", sub_st)
+            if !compact {
+                v.col("wordmark", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                    v.text("name", "torlink", brand_st)
+                    v.text("sub", "DESKTOP · BLOOD", sub_st)
+                }
             }
         }
         v.spacer("sp_ws", .Fill, .Fixed { pt: 5.0 })
-        v.row("ws_toggle", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
-            workspace_tab(mut v, "ws_torrents", "Torrents", "arrow.down.circle", 0u64, s.workspace == 0u64)
-            workspace_tab(mut v, "ws_stream", "Stream", "play.circle", 1u64, s.workspace == 1u64)
+        if compact {
+            v.col("ws_toggle", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                workspace_tab(mut v, "ws_torrents", "Torrents", "arrow.down.circle", 0u64, s.workspace == 0u64, true)
+                workspace_tab(mut v, "ws_stream", "Stream", "play.circle", 1u64, s.workspace == 1u64, true)
+            }
+        } else {
+            v.row("ws_toggle", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+                workspace_tab(mut v, "ws_torrents", "Torrents", "arrow.down.circle", 0u64, s.workspace == 0u64, false)
+                workspace_tab(mut v, "ws_stream", "Stream", "play.circle", 1u64, s.workspace == 1u64, false)
+            }
         }
         v.spacer("sp1", .Fill, .Fixed { pt: 6.0 })
         if s.workspace == 0u64 {
-            v.text("browse_lbl", "BROWSE", section_st)
-            nav_item(mut v, "nav_all", "All torrents", CAT_ALL, s.screen == CAT_ALL, 0u64, false)
-            nav_item(mut v, "nav_games", "Games", CAT_GAMES, s.screen == CAT_GAMES, 0u64, false)
-            nav_item(mut v, "nav_movies", "Movies", CAT_MOVIES, s.screen == CAT_MOVIES, 0u64, false)
-            nav_item(mut v, "nav_tv", "TV shows", CAT_TV, s.screen == CAT_TV, 0u64, false)
-            nav_item(mut v, "nav_anime", "Anime", CAT_ANIME, s.screen == CAT_ANIME, 0u64, false)
-            v.spacer("sp2", .Fill, .Fixed { pt: 8.0 })
-            v.text("library_lbl", "LIBRARY", section_st)
-            nav_item(mut v, "nav_dl", "Downloads", CAT_DOWNLOADS, s.screen == CAT_DOWNLOADS, active_download_count(s), false)
-            nav_item(mut v, "nav_seed", "Seeding", CAT_SEEDING, s.screen == CAT_SEEDING, active_seed_count(s), false)
+            if compact { v.rect("browse_lbl_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st }) }
+            else { v.text("browse_lbl", "BROWSE", section_st) }
+            nav_item(mut v, "nav_all", "All torrents", CAT_ALL, s.screen == CAT_ALL, 0u64, false, compact)
+            nav_item(mut v, "nav_games", "Games", CAT_GAMES, s.screen == CAT_GAMES, 0u64, false, compact)
+            nav_item(mut v, "nav_movies", "Movies", CAT_MOVIES, s.screen == CAT_MOVIES, 0u64, false, compact)
+            nav_item(mut v, "nav_tv", "TV shows", CAT_TV, s.screen == CAT_TV, 0u64, false, compact)
+            nav_item(mut v, "nav_anime", "Anime", CAT_ANIME, s.screen == CAT_ANIME, 0u64, false, compact)
+            v.spacer("sp2", .Fill, .Fixed { pt: if compact { 4.0 } else { 8.0 } })
+            if compact { v.rect("library_lbl_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st }) }
+            else { v.text("library_lbl", "LIBRARY", section_st) }
+            nav_item(mut v, "nav_dl", "Downloads", CAT_DOWNLOADS, s.screen == CAT_DOWNLOADS, active_download_count(s), false, compact)
+            nav_item(mut v, "nav_seed", "Seeding", CAT_SEEDING, s.screen == CAT_SEEDING, active_seed_count(s), false, compact)
         } else {
-            v.text("browse_lbl", "STREAM", section_st)
+            if compact { v.rect("browse_lbl_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st }) }
+            else { v.text("browse_lbl", "STREAM", section_st) }
             let in_stream = s.screen == CAT_STREAM
-            stream_nav_item(mut v, "nav_discover", "Discover", "sparkles", STREAM_VIEW_HOME, in_stream && s.stream_view == STREAM_VIEW_HOME, 0u64)
-            stream_nav_item(mut v, "nav_netflix", "Netflix Top 10", "chart.bar.fill", STREAM_VIEW_NETFLIX, in_stream && s.stream_view == STREAM_VIEW_NETFLIX, 0u64)
-            stream_nav_item(mut v, "nav_str_movies", "Movies", "video.fill", STREAM_VIEW_MOVIES, in_stream && s.stream_view == STREAM_VIEW_MOVIES, 0u64)
-            stream_nav_item(mut v, "nav_str_tv", "TV shows", "display", STREAM_VIEW_TV, in_stream && s.stream_view == STREAM_VIEW_TV, 0u64)
-            stream_nav_item(mut v, "nav_str_anime", "Anime", "star.fill", STREAM_VIEW_ANIME, in_stream && s.stream_view == STREAM_VIEW_ANIME, 0u64)
-            v.spacer("sp2", .Fill, .Fixed { pt: 6.0 })
-            v.text("library_lbl", "LIBRARY", section_st)
-            stream_nav_item(mut v, "nav_str_local", "Local Library", "folder", STREAM_VIEW_LOCAL, in_stream && s.stream_view == STREAM_VIEW_LOCAL, s.local_items.len())
-            stream_nav_item(mut v, "nav_str_lib", "My Library", "clock.arrow.circlepath", STREAM_VIEW_LIBRARY, in_stream && s.stream_view == STREAM_VIEW_LIBRARY, 0u64)
-            nav_item(mut v, "nav_dl", "Downloads", CAT_DOWNLOADS, s.screen == CAT_DOWNLOADS, active_download_count(s), false)
-            nav_item(mut v, "nav_seed", "Seeding", CAT_SEEDING, s.screen == CAT_SEEDING, active_seed_count(s), false)
+            stream_nav_item(mut v, "nav_discover", "Discover", "sparkles", STREAM_VIEW_HOME, in_stream && s.stream_view == STREAM_VIEW_HOME, 0u64, compact)
+            stream_nav_item(mut v, "nav_netflix", "Netflix Top 10", "chart.bar.fill", STREAM_VIEW_NETFLIX, in_stream && s.stream_view == STREAM_VIEW_NETFLIX, 0u64, compact)
+            stream_nav_item(mut v, "nav_str_movies", "Movies", "video.fill", STREAM_VIEW_MOVIES, in_stream && s.stream_view == STREAM_VIEW_MOVIES, 0u64, compact)
+            stream_nav_item(mut v, "nav_str_tv", "TV shows", "display", STREAM_VIEW_TV, in_stream && s.stream_view == STREAM_VIEW_TV, 0u64, compact)
+            stream_nav_item(mut v, "nav_str_anime", "Anime", "star.fill", STREAM_VIEW_ANIME, in_stream && s.stream_view == STREAM_VIEW_ANIME, 0u64, compact)
+            v.spacer("sp2", .Fill, .Fixed { pt: if compact { 4.0 } else { 6.0 } })
+            if compact { v.rect("library_lbl_line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st }) }
+            else { v.text("library_lbl", "LIBRARY", section_st) }
+            stream_nav_item(mut v, "nav_str_local", "Local Library", "folder", STREAM_VIEW_LOCAL, in_stream && s.stream_view == STREAM_VIEW_LOCAL, s.local_items.len(), compact)
+            stream_nav_item(mut v, "nav_str_lib", "My Library", "clock.arrow.circlepath", STREAM_VIEW_LIBRARY, in_stream && s.stream_view == STREAM_VIEW_LIBRARY, 0u64, compact)
+            nav_item(mut v, "nav_dl", "Downloads", CAT_DOWNLOADS, s.screen == CAT_DOWNLOADS, active_download_count(s), false, compact)
+            nav_item(mut v, "nav_seed", "Seeding", CAT_SEEDING, s.screen == CAT_SEEDING, active_seed_count(s), false, compact)
         }
         v.space()
         v.rect("divider", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
-        nav_item(mut v, "nav_stats", "Stats", CAT_STATS, s.screen == CAT_STATS, 0u64, false)
-        ai_sidebar_item(s, mut v)
-        nav_item(mut v, "nav_settings", "Settings", CAT_SETTINGS, s.screen == CAT_SETTINGS, 0u64, s.update_available)
+        nav_item(mut v, "nav_stats", "Stats", CAT_STATS, s.screen == CAT_STATS, 0u64, false, compact)
+        ai_sidebar_item(s, mut v, compact)
+        nav_item(mut v, "nav_settings", "Settings", CAT_SETTINGS, s.screen == CAT_SETTINGS, 0u64, s.update_available, compact)
         if !s.peers.is_empty() {
             let sync_lbl_side = machines_sync_label(s)
             let sync_tone_side = machines_sync_tone(sync_lbl_side.clone())
@@ -680,16 +757,23 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                 border_w: 1.0,
                 border: .Some(sync_tone_side.scale_alpha(0.20)),
                 radius: 8.0,
-                pad: ui.Insets.xy(9.0, 5.0),
+                pad: ui.Insets.xy(if compact { 4.0 } else { 9.0 }, 5.0),
                 animate: true,
             })
-            v.row("sync_state", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: sync_box }) { mut v =>
-                v.on_click(Msg.OpenMachines)
-                v.system_symbol("sync_ic", sync_sym_side, 14.0, 11.5, 1u8, ui.IconTint.Color { color: sync_tone_side })
-                let side_txt = "Sync: ${sync_lbl_side}".clone()
-                v.text("sync_txt", truncate(side_txt, 22u64), ts(mut v, 10.5, ui.FACE_MEDIUM, sync_tone_side))
-                v.space()
-                v.text("sync_n", "${peer_online_count(s.peers.clone())}/${s.peers.len()}", ts(mut v, 9.5, ui.FACE_SEMIBOLD, sync_tone_side))
+            if compact {
+                v.row("sync_state", ui.Box { h: .Hug, align: .Center, justify: .Center, style: sync_box }) { mut v =>
+                    v.on_click(Msg.OpenMachines)
+                    v.system_symbol("sync_ic", sync_sym_side, 16.0, 12.0, 1u8, ui.IconTint.Color { color: sync_tone_side })
+                }
+            } else {
+                v.row("sync_state", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: sync_box }) { mut v =>
+                    v.on_click(Msg.OpenMachines)
+                    v.system_symbol("sync_ic", sync_sym_side, 14.0, 11.5, 1u8, ui.IconTint.Color { color: sync_tone_side })
+                    let side_txt = "Sync: ${sync_lbl_side}".clone()
+                    v.text("sync_txt", truncate(side_txt, 22u64), ts(mut v, 10.5, ui.FACE_MEDIUM, sync_tone_side))
+                    v.space()
+                    v.text("sync_n", "${peer_online_count(s.peers.clone())}/${s.peers.len()}", ts(mut v, 9.5, ui.FACE_SEMIBOLD, sync_tone_side))
+                }
             }
         }
         let eng_c = if s.engine_ready { c_good() } else { c_warn() }
@@ -699,7 +783,7 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
             border_w: 1.0,
             border: .Some(eng_c.scale_alpha(0.2)),
             radius: 8.0,
-            pad: ui.Insets.xy(9.0, 5.0),
+            pad: ui.Insets.xy(if compact { 4.0 } else { 9.0 }, 5.0),
             animate: true,
         })
         let pulse_phase = s.ticks % 16u64
@@ -707,12 +791,19 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
             if pulse_phase < 8u64 { 0.45 + pulse_phase.to_f32() * 0.065 } else { 0.97 - (pulse_phase - 8u64).to_f32() * 0.065 }
         } else { 1.0 }
         let live_dot = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(eng_c, pulse)), radius: 3.0 })
-        v.row("engine_state", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: eng_box }) { mut v =>
-            v.system_symbol("eng_ic", "bolt.fill", 14.0, 11.5, 1u8, ui.IconTint.Color { color: eng_c })
-            let lbl = if s.engine_ready { "Engine online".clone() } else if s.engine_message.contains("starting") { "Engine starting".clone() } else { "Engine offline".clone() }
-            v.text("etxt", lbl, eng_txt)
-            v.space()
-            v.rect("live_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: live_dot })
+        if compact {
+            v.row("engine_state", ui.Box { h: .Hug, align: .Center, justify: .Center, gap: 3.0, style: eng_box }) { mut v =>
+                v.system_symbol("eng_ic", "bolt.fill", 14.0, 11.5, 1u8, ui.IconTint.Color { color: eng_c })
+                v.rect("live_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: live_dot })
+            }
+        } else {
+            v.row("engine_state", ui.Box { h: .Hug, align: .Center, gap: 6.0, style: eng_box }) { mut v =>
+                v.system_symbol("eng_ic", "bolt.fill", 14.0, 11.5, 1u8, ui.IconTint.Color { color: eng_c })
+                let lbl = if s.engine_ready { "Engine online".clone() } else if s.engine_message.contains("starting") { "Engine starting".clone() } else { "Engine offline".clone() }
+                v.text("etxt", lbl, eng_txt)
+                v.space()
+                v.rect("live_dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: live_dot })
+            }
         }
     }
 }
@@ -724,14 +815,7 @@ fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
     if s.workspace == 1u64 {
         v.col("topbar_outer", ui.Box { h: .Hug, style: bar, gap: 10.0 }) { mut v =>
             v.row("search_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-                if s.screen == CAT_STREAM && (s.stream_view == STREAM_VIEW_DETAILS || s.stream_view == STREAM_VIEW_PERSON) {
-                    icon_action_button(mut v, "top_back", "arrow.left", "Back", 42.0, c_accent2(), false, .StreamBack)
-                    if s.stream_view == STREAM_VIEW_PERSON {
-                        icon_action_button(mut v, "top_reload", "arrow.clockwise", "Reload person", 42.0, c_accent2(), false, .StreamRetryPerson)
-                    } else {
-                        icon_action_button(mut v, "top_reload", "arrow.clockwise", "Reload details", 42.0, c_accent2(), false, .StreamRetryDetails)
-                    }
-                }
+                shell_topbar_controls(s, mut v)
                 let field_st = field_style(mut v)
                 let spec = ui.FieldSpec { h: .Fixed { pt: 42.0 }, style: field_st, font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)) }
                 v.field("stream_q", "Search movies, TV shows and anime on TMDB", s.stream_query.clone(), spec, |move text| Msg.StreamQueryChanged(text))
@@ -745,6 +829,7 @@ fn draw_topbar(s: AppState, mut v: ui.View<Msg>) {
     } else {
         v.col("topbar_outer", ui.Box { h: .Hug, style: bar, gap: 10.0 }) { mut v =>
             v.row("search_row", ui.Box { h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                shell_topbar_controls(s, mut v)
                 let field_st = field_style(mut v)
                 let spec = ui.FieldSpec { h: .Fixed { pt: 42.0 }, style: field_st, font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)) }
                 v.field("search_q", "Search torrents, or paste a magnet link / info hash", s.query.clone(), spec, |move text| Msg.QueryChanged(text))
@@ -1051,7 +1136,6 @@ fn draw_search(s: AppState, mut v: ui.View<Msg>) {
                 action_button(mut v, "sort_btn", "arrow.up.and.down", sort_lbl, .Hug, 32.0, 3u64, .CycleSort)
                 let hide_lbl = if s.hide_dead { "Hide dead: on".clone() } else { "Hide dead: off".clone() }
                 action_button(mut v, "hide_btn", if s.hide_dead { "checkmark.circle.fill" } else { "eye.slash" }, hide_lbl, .Hug, 32.0, if s.hide_dead { 4u64 } else { 3u64 }, .ToggleHideDead)
-                action_button(mut v, "refresh_btn", "arrow.clockwise", "Refresh", .Hug, 32.0, 3u64, .RefreshSearch)
             }
             draw_source_chips(s, mut v)
         }
@@ -1713,6 +1797,14 @@ fn draw_app_system_card(s: AppState, mut v: ui.View<Msg>) {
             v.text("cas_tray_txt", "Tray icon stays in the notification area; right-click it to Open or Quit. When close-to-tray is on, closing the window keeps downloads, seeding and the Streamyfin server running in the background.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
             v.space()
             action_button(mut v, "cas_tray_btn", if s.config.close_to_tray { "xmark" } else { "checkmark" }, if s.config.close_to_tray { "Disable" } else { "Enable" }, .Hug, 32.0, 1u64, .ToggleCloseToTray)
+        }
+        v.row("cas_sidebar", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            icon_pill(mut v, "cas_sidebar_pill", "sidebar.left", "Sidebar: ${sidebar_mode_label(s.sidebar_mode)}".clone(), c_accent2(), 10.5)
+            v.text("cas_sidebar_txt", "Navigation pane mode: expanded with labels, compact icon rail or hidden. Use the topbar button or Ctrl+B to cycle.".clone(), ts(mut v, 11.0, ui.FACE_REGULAR, c_muted()))
+            v.space()
+            action_button(mut v, "cas_sidebar_exp", "sidebar.left", "Expanded", .Hug, 32.0, if s.sidebar_mode == SIDEBAR_EXPANDED { 4u64 } else { 1u64 }, .SetSidebarMode(SIDEBAR_EXPANDED))
+            action_button(mut v, "cas_sidebar_cmp", "rectangle.split.2x1", "Compact", .Hug, 32.0, if s.sidebar_mode == SIDEBAR_COMPACT { 4u64 } else { 1u64 }, .SetSidebarMode(SIDEBAR_COMPACT))
+            action_button(mut v, "cas_sidebar_hid", "line.3.horizontal", "Hidden", .Hug, 32.0, if s.sidebar_mode == SIDEBAR_HIDDEN { 4u64 } else { 1u64 }, .SetSidebarMode(SIDEBAR_HIDDEN))
         }
     }
 }
@@ -2734,6 +2826,10 @@ fn draw_palette_overlay(s: AppState, mut v: ui.View<Msg>) {
                     if q.is_empty() || local_contains_ci("Settings preferences".clone(), q.clone()) {
                         palette_row(mut v, "pal_settings", "gearshape", "Settings".clone(), "Server, streaming, organizer, FFmpeg and OpenSubtitles".clone(), c_muted(), Msg.PickNav(CAT_SETTINGS))
                     }
+                    if q.is_empty() || local_contains_ci("Navigation sidebar compact expanded hidden".clone(), q.clone()) {
+                        let sb_sub = "Currently ${sidebar_mode_label(s.sidebar_mode)} - click to cycle expanded / compact / hidden".clone()
+                        palette_row(mut v, "pal_sidebar", "sidebar.left", "Navigation sidebar mode".clone(), sb_sub, c_accent2(), Msg.CycleSidebarMode)
+                    }
                     if local_hits.len() == 0u64 && !natural_shown && !q.is_empty()
                         && !local_contains_ci("Discover Netflix Top 10 Local Library Rescan Downloads Seeding Torrents Stream My Library Settings".clone(), q.clone()) {
                         v.text("pal_none", "No matching actions or local titles. Try \"play next episode\", \"find a comedy under 2 hours\", \"library gaps\" or \"ai <question>\".".clone(), ts(mut v, 12.0, ui.FACE_REGULAR, c_faint()))
@@ -3623,7 +3719,9 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(c_bg()) })
     v.stack("app_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
-            draw_sidebar(s, mut v)
+            if s.sidebar_mode != SIDEBAR_HIDDEN {
+                draw_sidebar(s, mut v)
+            }
             v.col("main", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
                 draw_topbar(s, mut v)
                 let line_st = v.style(ui.Style { bg: .Some(c_border()) })
@@ -3675,6 +3773,7 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         }
         draw_scrollbars(s, mut v)
         v.on_key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, Msg.PaletteOpen)
+        v.on_key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { ctrl: true }, Msg.CycleSidebarMode)
     }
     // Root wheel interception attaches after app_root closes: intercept mouse
     // wheel / precision-trackpad input globally so scrolling glides on the
